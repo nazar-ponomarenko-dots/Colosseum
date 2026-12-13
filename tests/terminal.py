@@ -954,16 +954,19 @@ def keyboard_only_workflow(exe, root, env):
         os.write(master, b'\r')
         until('\x1b[?2026l')
 
-        # 3. Full keyboard /connect -> Alt+2 (Anthropic) -> Shift+Tab -> Enter -> /model -> claude -> Enter
+        # 3. Full keyboard /connect -> Alt+2 (Anthropic) -> Alt+3 (Google) -> Shift+Tab -> Ctrl+C -> localhost -> /model
         os.write(master, b'/connect\r')
         until('Add provider')
         os.write(master, b'\x1b2')  # Alt+2 preset -> Anthropic
         until('api.anthropic.com')
+        os.write(master, b'\x1b3')  # Alt+3 preset -> Google
+        until('generativelanguage.googleapis.com')
         os.write(master, b'\x1b[Z')  # Shift+Tab -> previous field (URL)
-        os.write(master, b'\r')  # Save -> opens /model automatically
-        until('Models · Anthropic')
-        os.write(master, b'claude-sonnet-4-6\r')
-        until('Model set to claude-sonnet-4-6')
+        os.write(master, b'\x03')    # Ctrl+C clears URL field
+        os.write(master, b'http://127.0.0.1:1/v1\r')  # Save -> opens /model without hitting external network
+        until('Models · Google')
+        os.write(master, b'gemini-2.5-pro\r')
+        until('Model set to gemini-2.5-pro')
         until('Esc or click to close')
         until('\x1b[?2026l')
         pending.clear()
@@ -972,7 +975,7 @@ def keyboard_only_workflow(exe, root, env):
 
         # 4. /providers -> 'd' delete -> 'n' cancel -> 'd' delete -> Enter confirm -> Esc close
         os.write(master, b'/providers\r')
-        until('Anthropic')
+        until('Google')
         os.write(master, b'd')
         until('Delete provider')
         os.write(master, b'n')

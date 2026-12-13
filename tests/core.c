@@ -2272,11 +2272,8 @@ typedef struct {
 static gpointer mock_native_apis_thread(gpointer data) {
     MockNativeApisServer *srv = data;
     while (!g_atomic_int_get(&srv->stop)) {
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(srv->listen_fd, &rfds);
-        struct timeval tv = {.tv_sec = 0, .tv_usec = 50000};
-        if (select((int)(srv->listen_fd + 1), &rfds, NULL, NULL, &tv) <= 0) {
+        struct pollfd pfd = {.fd = srv->listen_fd, .events = TEST_POLLIN};
+        if (test_sock_poll(&pfd, 1, 50) <= 0) {
             continue;
         }
         test_sock_t cfd = accept(srv->listen_fd, NULL, NULL);
@@ -2287,7 +2284,7 @@ static gpointer mock_native_apis_thread(gpointer data) {
         size_t used = 0;
         size_t need_total = 0;
         while (used < sizeof(buf) - 1) {
-            int n = recv(cfd, buf + used, (int)(sizeof(buf) - 1 - used), 0);
+            ssize_t n = test_sock_read(cfd, buf + used, sizeof(buf) - 1 - used);
             if (n <= 0) {
                 break;
             }
@@ -2314,6 +2311,7 @@ static gpointer mock_native_apis_thread(gpointer data) {
         }
         buf[used] = '\0';
         g_autofree char *low = g_ascii_strdown(buf, -1);
+        g_autofree char *resp = NULL;
 
         if (g_str_has_prefix(buf, "POST /v1/messages ")) {
             if (strstr(low, "x-api-key: sk-ant-mock") &&
@@ -2332,11 +2330,10 @@ static gpointer mock_native_apis_thread(gpointer data) {
                 "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":25}}\n\n"
                 "event: message_stop\n"
                 "data: {\"type\":\"message_stop\"}\n\n";
-            g_autofree char *resp = g_strdup_printf(
+            resp = g_strdup_printf(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
                 "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
                 strlen(sse), sse);
-            (void)send(cfd, resp, (int)strlen(resp), 0);
         } else if (g_str_has_prefix(buf, "GET /v1/models")) {
             if (strstr(low, "x-api-key: sk-ant-mock") &&
                 strstr(low, "anthropic-version: 2023-06-01")) {
@@ -2344,11 +2341,10 @@ static gpointer mock_native_apis_thread(gpointer data) {
             }
             const char *body =
                 "{\"data\":[{\"id\":\"claude-sonnet-4-6\",\"display_name\":\"Claude Sonnet 4.6\"}]}";
-            g_autofree char *resp = g_strdup_printf(
+            resp = g_strdup_printf(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                 "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
                 strlen(body), body);
-            (void)send(cfd, resp, (int)strlen(resp), 0);
         } else if (g_str_has_prefix(buf, "POST /v1beta/models/gemini-2.5-pro:streamGenerateContent")) {
             if (strstr(low, "x-goog-api-key: aiza-mock") &&
                 strstr(buf, "\"systemInstruction\"") && strstr(buf, "\"thinkingConfig\"")) {
@@ -2357,11 +2353,10 @@ static gpointer mock_native_apis_thread(gpointer data) {
             const char *sse =
                 "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Gemini thinking\",\"thought\":true}]}}]}\n\n"
                 "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"&say GOO_OK\\n&end\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":120,\"candidatesTokenCount\":18,\"totalTokenCount\":138,\"cachedContentTokenCount\":30,\"thoughtsTokenCount\":9}}\n\n";
-            g_autofree char *resp = g_strdup_printf(
+            resp = g_strdup_printf(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
                 "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
                 strlen(sse), sse);
-            (void)send(cfd, resp, (int)strlen(resp), 0);
         } else if (g_str_has_prefix(buf, "GET /v1beta/models")) {
             if (strstr(low, "x-goog-api-key: aiza-mock")) {
                 g_atomic_int_inc(&srv->goo_models_ok);
@@ -2371,15 +2366,15 @@ static gpointer mock_native_apis_thread(gpointer data) {
                 "{\"name\":\"models/gemini-2.5-pro\",\"displayName\":\"Gemini 2.5 Pro\",\"supportedGenerationMethods\":[\"generateContent\"]},"
                 "{\"name\":\"models/text-embedding-004\",\"displayName\":\"Embedding\",\"supportedGenerationMethods\":[\"embedContent\"]}"
                 "]}";
-            g_autofree char *resp = g_strdup_printf(
+            resp = g_strdup_printf(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                 "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
                 strlen(body), body);
-            (void)send(cfd, resp, (int)strlen(resp), 0);
         } else {
-            const char *nf = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            (void)send(cfd, nf, (int)strlen(nf), 0);
+            resp = g_strdup("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         }
+        ssize_t wr = test_sock_write(cfd, resp, strlen(resp));
+        (void)wr;
         test_sock_close(cfd);
     }
     return NULL;
