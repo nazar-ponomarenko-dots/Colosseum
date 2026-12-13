@@ -13,19 +13,15 @@ Type `/` or press `Ctrl+P` to open the live command palette (`↑`/`↓` to pick
 | Command | Description |
 | --- | --- |
 | `/providers [name]` | Open the provider manager (`Enter` use, `A` add, `E` edit, `M` models, `D`/`Del` delete) or switch directly by name. Alias: `/provider`. |
-| `/connect [url] [key] [model]` | Add an OpenAI-compatible provider or Gladius Arena.ai (`Alt+1..6` / `Ctrl+1..6` presets: OpenAI, OpenRouter, TokenHarbor, DeepSeek, Ollama, **6:Gladius**). |
-| `/gladius [subcmd]` | Open the Gladius Arena.ai dashboard (server status, active Arena session, accounts/quotas, prepared pool, live `/prepare` log), or run inline: `connect [url] [token]`, `accounts [refresh]`, `frontier`, `battle [a\|b]`, `account <id\|auto>`, `bin <path>`, `stop`. |
-| `/prepare [N] [--parallel P] [--no-undo] [--account ID]` | Launch a background `gladius prepare` job with live progress in the footer and `/gladius` dashboard (`/prepare cancel` to stop). |
-| `/prepared [all\|list\|prune\|remove <id> [keep]]` | Browse unused prepared frontier chats (sorted by ZeBench score), prune consumed entries, or remove a session. |
-| `/recycle [account_id] [--yes] [--timeout N]` | Refresh an account's anonymous frontier battle pool via `gladius account recycle` (deletes Arena account & remote chats, prunes local prepared labels, and re-signs in; runs headless with `google-password.txt` or opens a browser window). Without `--yes` prints a safe dry-run preview; `/recycle cancel` stops a running job. |
-| `/model [role] [id\|inherit]` | Open the model picker with clickable/`Alt+1..5` **role tabs** (`1:Main`, `2:Explore`, `3:Work`, `4:Review`, `5:Title`) for **all** providers. On Gladius, shows curated prepared frontier chats (with ZeBench scores & siblings), `frontier`, `battle:a`/`b`, and direct models (`Ctrl+R` refresh, `Ctrl+P` prepare). One-shot `prepared:<uuid>:<ch>` chats are single-session (`Main` only) and auto-roll to `frontier` once claimed. Alias: `/models`. |
-| `/effort [off\|low\|medium\|high]` | Set reasoning effort depth (OpenAI-compatible providers). |
+| `/connect [url\|openai\|anthropic\|google] [key] [model]` | Add an OpenAI-compatible, Anthropic Messages API, or Google Gemini API provider (`Alt+1..3` / `Ctrl+1..3` presets: OpenAI, Anthropic, Google). |
+| `/model [role] [id\|inherit]` | Open the model picker with clickable/`Alt+1..5` **role tabs** (`1:Main`, `2:Explore`, `3:Work`, `4:Review`, `5:Title`). Alias: `/models`. |
+| `/effort [off\|low\|medium\|high]` | Set reasoning effort / thinking depth. |
 
 ### Conversation & Workspace
 
 | Command | Description |
 | --- | --- |
-| `/undo [force]` | Roll back the last turn, restore or remove files touched by that turn (copy-on-write `.colosseum/undo/`), and return the prompt to the composer. On Gladius, syncs Arena.ai's 1-message undo natively; on pinned frontier/battle sessions beyond 1 message, protects the session and requires `/undo force` (keeps the frontier model and sends a `§undo` notice on next turn). |
+| `/undo` | Roll back the last turn, restore or remove files touched by that turn (copy-on-write `.colosseum/undo/`), and return the prompt to the composer. |
 | `/redo` | Re-apply workspace files backed up by the latest `/undo`. |
 | `/compact` | Compact the conversation into a fresh KV-cache epoch via warm `§compact` → `&handover`. |
 | `/thinking`, `/thoughts [on\|hidden\|protocol]` | Show or hide model reasoning/thoughts in chat (`thoughts:on/hidden` in the top bar), or toggle protocol `&thoughts`. |
@@ -34,7 +30,8 @@ Type `/` or press `Ctrl+P` to open the live command palette (`↑`/`↓` to pick
 | `/rename <title>` | Set a custom title for the current session (overrides auto-titling). |
 | `/status` | Display active provider, model, effort, thoughts state, epoch, token counts, and KV-cache hit rate. |
 | `/read <path>[:from-to]` | Inspect a file or directory directly from the composer. |
-| `/todo` | Open the current task checklist overlay. Alias: `/plan`. |
+| `/plan` | Open the agent's detailed execution plan overlay (`T` switches to `/todo`). |
+| `/todo` | Open the current task checklist overlay (`P` switches to `/plan`). |
 | `/activity` | Expand or collapse the latest activity status trace. |
 | `/diff` | Inspect workspace Git changes (excludes `.env*` and `.colosseum/**`). |
 
@@ -90,12 +87,11 @@ All `Ctrl+...` and modal letter shortcuts work identically in both English and R
 
 | Context | Keys |
 | --- | --- |
-| `/connect` | `Tab` / `↓` next field · `Shift+Tab` / `↑` previous field · `Alt+1..6` / `Ctrl+1..6` presets (`6:Gladius`) · `Ctrl+V` paste · `Ctrl+C` clear field · `Enter` save · `Esc` cancel. |
+| `/connect` | `Tab` / `↓` next field · `Shift+Tab` / `↑` previous field · `Alt+1..3` / `Ctrl+1..3` presets (OpenAI, Anthropic, Google) · `Ctrl+V` paste · `Ctrl+C` clear field · `Enter` save · `Esc` cancel. |
 | `/providers` | `↑`/`↓` or `j`/`k` navigate · `Home`/`End` jump · `Enter` select · `A`/`+` add · `E` edit · `M` models · `D`/`Del` delete · `Esc` close. |
-| `/model` | `Alt+1..5` (or `←`/`→` on empty filter) switch role tab (`Main`/`Explore`/`Work`/`Review`/`Title`) · Type to filter or enter custom ID · `↑`/`↓` select · `PageUp`/`PageDown` page · `Ctrl+R` refresh · `Ctrl+P` prepare (Gladius) · `Tab` switch provider · `Ctrl+C` clear filter · `Enter` confirm. |
-| `/gladius` | `M` models · `P` prepare +1 · `C` cancel prepare · `F` frontier · `B` single-channel `battle:a` · `R` refresh accounts/quotas · `X` prune used prepared · `↑`/`↓` scroll · `Esc` close. |
+| `/model` | `Alt+1..5` (or `←`/`→` on empty filter) switch role tab (`Main`/`Explore`/`Work`/`Review`/`Title`) · Type to filter or enter custom ID · `↑`/`↓` select · `PageUp`/`PageDown` page · `Tab` switch provider · `Ctrl+C` clear filter · `Enter` confirm. |
 | `/sessions`, `/theme`, `/effort` | `↑`/`↓` or `j`/`k` navigate · `Home`/`End` jump · `D`/`Del` delete session · `Enter` confirm · `Esc` cancel. |
-| `/todo`, `/diff` | `↑`/`↓` or `j`/`k` scroll · `PageUp`/`PageDown` page · `Home`/`End` jump · `Esc` close. |
+| `/plan`, `/todo`, `/diff` | `↑`/`↓` or `j`/`k` scroll · `PageUp`/`PageDown` page · `Home`/`End` jump · `P`/`T` switch plan/todo · `Esc` close. |
 | Delete confirmation | `Y` or `Enter` confirm · `N` or `Esc` cancel. |
 | `&ask` dock | `1`–`6` pick option · `↑`/`↓` move · `Space` toggle multi-select · type or `Ctrl+V` for custom answer · `Enter` submit · `Esc` dismiss. |
 

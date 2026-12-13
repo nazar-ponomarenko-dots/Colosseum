@@ -48,6 +48,7 @@ int blend(int a, int b, double amount);
 typedef enum {
     CHAT,
     TODO,
+    PLAN,
     ACTIVITY,
     DIFF,
     SESSIONS,
@@ -200,7 +201,7 @@ typedef struct {
     bool host_clipboard, clipboard_serving, clipboard_reading;
     ot_handle clipboard_op, clipboard_read_op;
     char *clipboard_text, *clipboard_next;
-    char *todo, *status, *notice, *project, *draft, *title;
+    char *todo, *plan, *status, *notice, *project, *draft, *title;
     char *live_say, *live_reasoning;
     Page page;
     GPtrArray *subagents;       // SubAgentSnapshot* (live + archived + session history)
@@ -237,6 +238,7 @@ typedef struct {
     ModelFetchJob *model_fetch;
     char *model_fetch_error;
     // Gladius dashboard & background prepare job state
+    bool gladius_available;
     PrepareWork *prepare_work;
     char *prepare_status;
     GPtrArray *prepare_log; // char* recent prepare progress lines

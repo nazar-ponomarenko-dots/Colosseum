@@ -5,8 +5,8 @@
 #include <sys/stat.h>
 
 const Command commands[] = {
-    {"/providers", "Manage & switch LLM & Gladius providers", false},
-    {"/connect", "Add an OpenAI provider or Gladius Arena.ai", false},
+    {"/providers", "Manage & switch LLM providers", false},
+    {"/connect", "Add an OpenAI, Anthropic, or Google provider", false},
     {"/gladius", "Gladius Arena.ai dashboard, accounts & routing", false},
     {"/prepare", "Prepare frontier Arena.ai battles (ZeBench)", false},
     {"/prepared", "List, prune, or remove prepared frontier chats", false},
@@ -14,7 +14,7 @@ const Command commands[] = {
     {"/model", "Pick main, subagent (explore/work/review) & title models", false},
     {"/models", "Pick main, subagent (explore/work/review) & title models", false},
     {"/effort", "Set reasoning effort (off, low, medium, high)", false},
-    {"/undo", "Undo last turn & files (/undo force on frontier)", false},
+    {"/undo", "Undo last turn & restore modified workspace files", false},
     {"/redo", "Restore workspace files from last /undo", false},
     {"/compact", "Compact conversation context into a new epoch (/compact [new])", false},
     {"/subagents", "Inspect active and completed subagents", false},
@@ -26,6 +26,7 @@ const Command commands[] = {
     {"/thoughts", "Show or hide model thinking & thoughts", false},
     {"/thinking", "Show or hide model thinking & thoughts", false},
     {"/read", "Read a file or directory", true},
+    {"/plan", "View the agent's detailed plan", false},
     {"/todo", "Open the current checklist", false},
     {"/activity", "Inspect the latest commands and results", false},
     {"/diff", "Review workspace Git changes", false},
@@ -49,10 +50,8 @@ typedef struct {
 
 static const ProviderPreset PROVIDER_PRESETS[] = {
     {"OpenAI", "https://api.openai.com/v1"},
-    {"OpenRouter", "https://openrouter.ai/api/v1"},
-    {"TokenHarbor", "https://tokenharbor.ai/v1"},
-    {"DeepSeek", "https://api.deepseek.com/v1"},
-    {"Ollama", "http://localhost:11434/v1"},
+    {"Anthropic", "https://api.anthropic.com/v1"},
+    {"Google", "https://generativelanguage.googleapis.com/v1beta"},
     {"Gladius", ""},
 };
 
@@ -66,6 +65,11 @@ void pasted_chunk_free(gpointer data) {
     g_free(c);
 }
 
+static bool is_gladius_cmd(const char *name) {
+    return g_str_equal(name, "/gladius") || g_str_equal(name, "/prepare") ||
+           g_str_equal(name, "/prepared") || g_str_equal(name, "/recycle");
+}
+
 int palette(UI *u, int *matches) {
     const char *s = u->input->str;
     if (*s != '/' || strpbrk(s, " \t\n")) {
@@ -74,6 +78,9 @@ int palette(UI *u, int *matches) {
     int n = 0;
     bool gladius = config_is_gladius(u->config);
     for (int i = 0; commands[i].name && n < 48; i++) {
+        if (!u->gladius_available && is_gladius_cmd(commands[i].name)) {
+            continue;
+        }
         if (gladius && g_str_equal(commands[i].name, "/effort")) {
             continue;
         }
@@ -461,8 +468,12 @@ static void refresh_subagents(UI *u) {
 }
 
 static void ui_set_todo(UI *u, const char *todo_text) {
+    const char *next = todo_text ? todo_text : "";
+    if (u->todo && g_str_equal(u->todo, next)) {
+        return;
+    }
     g_free(u->todo);
-    u->todo = g_strdup(todo_text);
+    u->todo = g_strdup(next);
     u->done_count = 0;
     u->todo_count = 0;
     for (const char *line = u->todo; line && *line;) {
@@ -481,15 +492,31 @@ static void refresh_todo(UI *u) {
     ui_set_todo(u, latest);
 }
 
+static void ui_set_plan(UI *u, const char *plan_text) {
+    const char *next = plan_text ? plan_text : "";
+    if (u->plan && g_str_equal(u->plan, next)) {
+        return;
+    }
+    g_free(u->plan);
+    u->plan = g_strdup(next);
+}
+
+static void refresh_plan(UI *u) {
+    g_autofree char *latest = session_latest(u->session, "plan");
+    ui_set_plan(u, latest);
+}
+
 void refresh(UI *u) {
     int previous_question = u->question ? u->question->id : 0;
     u->question = NULL;
     g_clear_pointer(&u->events, g_ptr_array_unref);
     g_clear_pointer(&u->rows, g_ptr_array_unref);
     g_clear_pointer(&u->chat_rows, g_ptr_array_unref);
-    g_clear_pointer(&u->sidebar_rows, g_ptr_array_unref);
     int conversation = u->session->id;
     bool same = u->conversation == conversation;
+    if (!same) {
+        g_clear_pointer(&u->sidebar_rows, g_ptr_array_unref);
+    }
     g_autofree char *title = session_title(u->session);
     if (!same || g_strcmp0(title, u->title)) {
         g_free(u->title);
@@ -536,6 +563,10 @@ void refresh(UI *u) {
     chat_project(u, same);
     refresh_subagents(u);
     refresh_todo(u);
+    refresh_plan(u);
+    if (!same) {
+        u->todo_progress = u->todo_count ? (double)u->done_count / u->todo_count : 0.0;
+    }
     if (!u->work) {
         g_clear_pointer(&u->status, g_free);
         g_clear_pointer(&u->live_say, g_free);
@@ -567,6 +598,7 @@ struct TurnWork {
     Batch *batch;
     char *live_status;
     char *live_say;
+    char *live_plan;
     char *live_todo;
     char *live_reasoning;
     char *summary;
@@ -632,6 +664,14 @@ static void cb_on_say(const char *say, void *userdata) {
     g_mutex_unlock(&w->lock);
 }
 
+static void cb_on_plan(const char *plan, void *userdata) {
+    TurnWork *w = userdata;
+    g_mutex_lock(&w->lock);
+    g_free(w->live_plan);
+    w->live_plan = g_strdup(plan);
+    g_mutex_unlock(&w->lock);
+}
+
 static void cb_on_todo(const char *todo, void *userdata) {
     TurnWork *w = userdata;
     g_mutex_lock(&w->lock);
@@ -652,6 +692,7 @@ static void cb_on_step_done(void *userdata) {
     TurnWork *w = userdata;
     g_mutex_lock(&w->lock);
     g_clear_pointer(&w->live_say, g_free);
+    g_clear_pointer(&w->live_plan, g_free);
     g_clear_pointer(&w->live_todo, g_free);
     g_clear_pointer(&w->live_reasoning, g_free);
     g_free(w->live_status);
@@ -665,6 +706,7 @@ static gpointer run_work_thread(gpointer data) {
     AgentCallbacks cb = {
         .on_status = cb_on_status,
         .on_say_stream = cb_on_say,
+        .on_plan_stream = cb_on_plan,
         .on_todo_stream = cb_on_todo,
         .on_reasoning_stream = cb_on_reasoning,
         .on_step_done = cb_on_step_done,
@@ -1461,7 +1503,9 @@ void work_tick(UI *u, gint64 now) {
     bool need_refresh = false;
     bool stream_changed = false;
     bool todo_changed = false;
+    bool plan_changed = false;
     bool reset_todo = false;
+    bool reset_plan = false;
     g_mutex_lock(&u->work->lock);
     if (u->work->live_status && g_strcmp0(u->status, u->work->live_status)) {
         g_free(u->status);
@@ -1472,6 +1516,18 @@ void work_tick(UI *u, gint64 now) {
         g_free(u->live_say);
         u->live_say = g_strdup(u->work->live_say);
         stream_changed = true;
+    }
+    if (u->work->live_plan) {
+        if (*u->work->live_plan) {
+            if (g_strcmp0(u->plan, u->work->live_plan)) {
+                ui_set_plan(u, u->work->live_plan);
+                plan_changed = true;
+            }
+        } else {
+            g_clear_pointer(&u->work->live_plan, g_free);
+            reset_plan = true;
+            plan_changed = true;
+        }
     }
     if (u->work->live_todo) {
         if (*u->work->live_todo) {
@@ -1498,9 +1554,15 @@ void work_tick(UI *u, gint64 now) {
 
     if (need_refresh) {
         refresh(u);
-    } else if (stream_changed || todo_changed) {
+    } else if (stream_changed || todo_changed || plan_changed) {
         if (reset_todo) {
             refresh_todo(u);
+        }
+        if (reset_plan) {
+            refresh_plan(u);
+        }
+        if ((todo_changed && u->page == TODO) || (plan_changed && u->page == PLAN)) {
+            g_clear_pointer(&u->rows, g_ptr_array_unref);
         }
         if (stream_changed) {
             g_clear_pointer(&u->chat_rows, g_ptr_array_unref);
@@ -1533,6 +1595,7 @@ void finish_work(UI *u) {
     g_free(work->ask_title);
     g_free(work->live_status);
     g_free(work->live_say);
+    g_free(work->live_plan);
     g_free(work->live_todo);
     g_free(work->live_reasoning);
     if (work->batch) {
@@ -1629,6 +1692,9 @@ static void open_connect_modal(UI *u, const ProviderConfig *edit) {
 }
 
 static void open_page(UI *u, Page page) {
+    if (page == GLADIUS && !u->gladius_available) {
+        return;
+    }
     if (page == EFFORT && config_is_gladius(u->config)) {
         notice(u, "Reasoning effort is not configurable on Gladius (Arena.ai controls model reasoning).");
         return;
@@ -1688,6 +1754,8 @@ static void open_page(UI *u, Page page) {
                 break;
             }
         }
+    } else if (page == PLAN) {
+        refresh_plan(u);
     } else if (page == SUBAGENTS) {
         u->subagent_detail_idx = -1;
         refresh_subagents(u);
@@ -1867,8 +1935,12 @@ static void show_status_notice(UI *u) {
         notice(u, msg);
         return;
     }
+    const char *api_lbl = config_is_anthropic(u->config)
+                              ? "Anthropic Messages API"
+                              : (config_is_google(u->config) ? "Google Gemini API"
+                                                             : "OpenAI-compatible");
     g_autofree char *msg = g_strdup_printf(
-        "Session status\n"
+        "Session status (%s)\n"
         "Provider:  %s (%s)\n"
         "Model:     %s   Effort: %s\n"
         "%s"
@@ -1877,7 +1949,7 @@ static void show_status_notice(UI *u) {
         "Tokens:    in %" G_GINT64_FORMAT " · out %" G_GINT64_FORMAT " · cached %" G_GINT64_FORMAT
         " (%d%%)\n"
         "Workspace: %s",
-        prov ? prov->name : "(none — run /connect)",
+        api_lbl, prov ? prov->name : "(none — run /connect)",
         *u->config->base_url ? u->config->base_url : "not connected",
         *u->config->model ? u->config->model : "(not set — run /model)", u->config->effort,
         roles_line, u->config->show_thoughts ? "on" : "hidden",
@@ -2025,11 +2097,15 @@ void submit(UI *u) {
                 open_page(u, PROVIDERS);
             }
         } else if (!strcmp(copy, "/gladius")) {
-            if (!arg || !*arg || g_ascii_strcasecmp(arg, "status") == 0) {
+            g_autoptr(GPtrArray) toks = (arg && *arg) ? tools_tokenize(arg) : NULL;
+            const char *sub = (toks && toks->len >= 1) ? toks->pdata[0] : "";
+            bool explicit_connect =
+                g_ascii_strcasecmp(sub, "connect") == 0 && toks && toks->len >= 2;
+            if (!u->gladius_available && !explicit_connect) {
+                notice(u, "Unknown command or missing argument. Type / to browse commands.");
+            } else if (!arg || !*arg || g_ascii_strcasecmp(arg, "status") == 0) {
                 open_page(u, GLADIUS);
             } else {
-                g_autoptr(GPtrArray) toks = tools_tokenize(arg);
-                const char *sub = toks->len >= 1 ? toks->pdata[0] : "";
                 if (g_ascii_strcasecmp(sub, "connect") == 0) {
                     const char *url = toks->len >= 2 ? toks->pdata[1] : "";
                     const char *tok = toks->len >= 3 ? toks->pdata[2] : "";
@@ -2037,6 +2113,7 @@ void submit(UI *u) {
                     ProviderConfig *p = config_upsert_gladius(u->config, NULL, "Gladius", url, tok,
                                                               "", NULL, NULL, auto_start);
                     if (p) {
+                        u->gladius_available = true;
                         config_select_provider(u->config, p->id);
                         agent_clear_gladius_session(u->agent);
                         agent_sync_profile(u->agent);
@@ -2103,6 +2180,8 @@ void submit(UI *u) {
                               "<path> | stop]");
                 }
             }
+        } else if (!strcmp(copy, "/prepare") && !u->gladius_available) {
+            notice(u, "Unknown command or missing argument. Type / to browse commands.");
         } else if (!strcmp(copy, "/prepare")) {
             int count = 1;
             int parallel = 1;
@@ -2153,6 +2232,8 @@ void submit(UI *u) {
                     count, no_undo ? ", --no-undo" : "");
                 notice(u, msg);
             }
+        } else if (!strcmp(copy, "/prepared") && !u->gladius_available) {
+            notice(u, "Unknown command or missing argument. Type / to browse commands.");
         } else if (!strcmp(copy, "/prepared")) {
             if (!arg || !*arg) {
                 if (config_is_gladius(u->config)) {
@@ -2227,6 +2308,8 @@ void submit(UI *u) {
                     notice(u, "Usage: /prepared [all | list | prune | remove <session-id> [keep]]");
                 }
             }
+        } else if (!strcmp(copy, "/recycle") && !u->gladius_available) {
+            notice(u, "Unknown command or missing argument. Type / to browse commands.");
         } else if (!strcmp(copy, "/recycle")) {
             g_autofree char *acc = NULL;
             bool confirmed = false;
@@ -2337,13 +2420,15 @@ void submit(UI *u) {
                 const char *url = toks->len >= 1 ? toks->pdata[0] : "";
                 const char *key = toks->len >= 2 ? toks->pdata[1] : "";
                 const char *mod = toks->len >= 3 ? toks->pdata[2] : "";
-                if (g_ascii_strcasecmp(url, "gladius") == 0) {
+                if (g_ascii_strcasecmp(url, "gladius") == 0 &&
+                    (u->gladius_available || toks->len >= 2)) {
                     const char *gurl = toks->len >= 2 ? toks->pdata[1] : "";
                     const char *gtok = toks->len >= 3 ? toks->pdata[2] : "";
                     bool auto_start = (*gurl == '\0');
                     ProviderConfig *p = config_upsert_gladius(u->config, NULL, "Gladius", gurl,
                                                               gtok, "", NULL, NULL, auto_start);
                     if (p) {
+                        u->gladius_available = true;
                         config_select_provider(u->config, p->id);
                         agent_clear_gladius_session(u->agent);
                         agent_sync_profile(u->agent);
@@ -2352,7 +2437,21 @@ void submit(UI *u) {
                         open_page(u, MODELS);
                     }
                 } else {
-                    ProviderConfig *p = config_upsert_provider(u->config, NULL, NULL, url, key, mod);
+                    const char *resolved_url = url;
+                    const char *resolved_name = NULL;
+                    if (g_ascii_strcasecmp(url, "openai") == 0) {
+                        resolved_url = "https://api.openai.com/v1";
+                        resolved_name = "OpenAI";
+                    } else if (g_ascii_strcasecmp(url, "anthropic") == 0) {
+                        resolved_url = "https://api.anthropic.com/v1";
+                        resolved_name = "Anthropic";
+                    } else if (g_ascii_strcasecmp(url, "google") == 0 ||
+                               g_ascii_strcasecmp(url, "gemini") == 0) {
+                        resolved_url = "https://generativelanguage.googleapis.com/v1beta";
+                        resolved_name = "Google";
+                    }
+                    ProviderConfig *p =
+                        config_upsert_provider(u->config, NULL, resolved_name, resolved_url, key, mod);
                     if (p) {
                         config_select_provider(u->config, p->id);
                         agent_clear_gladius_session(u->agent);
@@ -2590,8 +2689,10 @@ void submit(UI *u) {
             }
         } else if (arg && *arg) {
             notice(u, "Unexpected argument. Type / to browse commands.");
-        } else if (!strcmp(copy, "/todo") || !strcmp(copy, "/plan")) {
+        } else if (!strcmp(copy, "/todo")) {
             open_page(u, TODO);
+        } else if (!strcmp(copy, "/plan")) {
+            open_page(u, PLAN);
         } else if (!strcmp(copy, "/activity")) {
             if (!toggle_activity(u, 0, -1)) {
                 notice(u, "No recorded activity yet.");
@@ -2625,18 +2726,33 @@ void submit(UI *u) {
         } else if (!strcmp(copy, "/quit") || !strcmp(copy, "/exit")) {
             u->quit = true;
         } else if (!strcmp(copy, "/help")) {
-            notice(u,
-                   "Controls & Commands (full keyboard + mouse)\n"
-                   "/ or Ctrl+P    Command palette     @file          Autocomplete workspace file\n"
-                   "Ctrl+V         Paste clipboard     Shift+Enter    New line\n"
-                   "Ctrl+Bksp/Del  Delete word ← / →   Ctrl+C         Clear input / queue\n"
-                   "Ctrl+A / E / K Line start/end/kill Esc twice      Stop running turn\n"
-                   "Alt+↑/↓ PgUp/Dn Scroll chat        Home / End / ↓ Jump top / bottom\n"
-                   "/providers     Switch/add/edit     /model         Models + ZeBench prepared\n"
-                   "/gladius       Arena.ai dashboard  /prepare [N]   Prepare frontier battles\n"
-                   "/prepared      List/prune prepared /undo [force]  Rollback + Arena 1-step undo\n"
-                   "/thinking      Show/hide thoughts  /compact [new] Compact context\n"
-                   "/subagents     Inspect subagents   /copy /export  Copy or save MD   Ctrl+Q Quit");
+            if (u->gladius_available) {
+                notice(u,
+                       "Controls & Commands (full keyboard + mouse)\n"
+                       "/ or Ctrl+P    Command palette     @file          Autocomplete workspace file\n"
+                       "Ctrl+V         Paste clipboard     Shift+Enter    New line\n"
+                       "Ctrl+Bksp/Del  Delete word ← / →   Ctrl+C         Clear input / queue\n"
+                       "Ctrl+A / E / K Line start/end/kill Esc twice      Stop running turn\n"
+                       "Alt+↑/↓ PgUp/Dn Scroll chat        Home / End / ↓ Jump top / bottom\n"
+                       "/providers     Switch/add/edit     /model         Models & role slots\n"
+                       "/plan /todo    View plan / tasks   /undo /redo    Rollback & restore files\n"
+                       "/gladius       Arena.ai dashboard  /prepare [N]   Prepare frontier battles\n"
+                       "/thinking      Show/hide thoughts  /compact [new] Compact context\n"
+                       "/subagents     Inspect subagents   /copy /export  Copy or save MD   Ctrl+Q Quit");
+            } else {
+                notice(u,
+                       "Controls & Commands (full keyboard + mouse)\n"
+                       "/ or Ctrl+P    Command palette     @file          Autocomplete workspace file\n"
+                       "Ctrl+V         Paste clipboard     Shift+Enter    New line\n"
+                       "Ctrl+Bksp/Del  Delete word ← / →   Ctrl+C         Clear input / queue\n"
+                       "Ctrl+A / E / K Line start/end/kill Esc twice      Stop running turn\n"
+                       "Alt+↑/↓ PgUp/Dn Scroll chat        Home / End / ↓ Jump top / bottom\n"
+                       "/providers     Switch/add/edit     /model         Models & role slots\n"
+                       "/plan /todo    View plan / tasks   /undo /redo    Rollback & restore files\n"
+                       "/effort        Reasoning depth     /compact [new] Compact context\n"
+                       "/thinking      Show/hide thoughts  /diff          Workspace Git changes\n"
+                       "/subagents     Inspect subagents   /copy /export  Copy or save MD   Ctrl+Q Quit");
+            }
         } else {
             notice(u, "Unknown command or missing argument. Type / to browse commands.");
         }
@@ -3073,10 +3189,12 @@ static void edit_key(UI *u, GString *input, size_t *cursor, ot_input_event e,
 }
 
 static void connect_apply_preset(UI *u, int idx) {
-    if (idx < 0 || idx >= (int)G_N_ELEMENTS(PROVIDER_PRESETS)) {
+    int max_presets = u->gladius_available ? (int)G_N_ELEMENTS(PROVIDER_PRESETS)
+                                           : (int)G_N_ELEMENTS(PROVIDER_PRESETS) - 1;
+    if (idx < 0 || idx >= max_presets) {
         return;
     }
-    if (idx == 5) {
+    if (idx == 3 && u->gladius_available) {
         ProviderConfig *p = config_upsert_gladius(u->config, u->connect_edit_id, "Gladius", "", "",
                                                   "", NULL, NULL, true);
         if (p) {
@@ -3142,7 +3260,9 @@ static void connect_modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
         open_page(u, CHAT);
         return;
     }
-    if ((ctrl || alt) && e.code >= '1' && e.code <= '6') {
+    int max_presets = u->gladius_available ? (int)G_N_ELEMENTS(PROVIDER_PRESETS)
+                                           : (int)G_N_ELEMENTS(PROVIDER_PRESETS) - 1;
+    if ((ctrl || alt) && e.code >= '1' && e.code < (uint32_t)('1' + max_presets)) {
         connect_apply_preset(u, (int)(e.code - '1'));
         return;
     }
@@ -3368,6 +3488,14 @@ static void modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
     }
     if (code == OT_INPUT_KEY_ESCAPE) {
         open_page(u, CHAT);
+        return;
+    }
+    if (u->page == PLAN && lkey == 't') {
+        open_page(u, TODO);
+        return;
+    }
+    if (u->page == TODO && lkey == 'p') {
+        open_page(u, PLAN);
         return;
     }
     if (u->page == GLADIUS) {

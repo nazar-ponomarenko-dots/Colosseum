@@ -182,6 +182,7 @@ int main(int argc, char **argv) {
     const char *profile_path = NULL, *agent_name = NULL, *agent_role = NULL;
     const char *packs_csv = NULL, *enable_csv = NULL, *disable_csv = NULL;
     const char *cli_url = NULL, *cli_key = NULL, *cli_model = NULL, *cli_effort = NULL;
+    const char *cli_api = NULL;
     const char *cli_model_explore = NULL, *cli_model_work = NULL;
     const char *cli_model_review = NULL, *cli_model_title = NULL;
     const char *cli_gladius_bin = NULL, *cli_gladius_account = NULL;
@@ -208,6 +209,7 @@ int main(int argc, char **argv) {
         OPT_PRINT_PROMPT,
         OPT_BASE_URL,
         OPT_API_KEY,
+        OPT_API,
         OPT_EFFORT,
         OPT_PROMPT,
         OPT_COMPACT_BETWEEN,
@@ -235,6 +237,7 @@ int main(int argc, char **argv) {
         {"model-title", 1, NULL, OPT_MODEL_TITLE},
         {"base-url", 1, NULL, OPT_BASE_URL},
         {"api-key", 1, NULL, OPT_API_KEY},
+        {"api", 1, NULL, OPT_API},
         {"effort", 1, NULL, OPT_EFFORT},
         {"prompt", 1, NULL, OPT_PROMPT},
         {"compact-between", 0, NULL, OPT_COMPACT_BETWEEN},
@@ -266,6 +269,9 @@ int main(int argc, char **argv) {
             break;
         case OPT_API_KEY:
             cli_key = optarg;
+            break;
+        case OPT_API:
+            cli_api = optarg;
             break;
         case OPT_EFFORT:
             cli_effort = optarg;
@@ -363,17 +369,17 @@ int main(int argc, char **argv) {
         case 'h':
             puts("Colosseum (colo) " COLOSSEUM_VERSION " · composable AI coding agent harness\n"
                  "colo [--root DIR] [--memory] [--no-motion] [--no-auto-title] [--version]\n"
-                 "     [--base-url URL] [--api-key KEY] [--model ID] [--effort off|low|medium|high]\n"
+                 "     [--api openai|anthropic|google] [--base-url URL] [--api-key KEY]\n"
+                 "     [--model ID] [--effort off|low|medium|high]\n"
                  "     [--model-explore ID] [--model-work ID] [--model-review ID] [--model-title ID]\n"
-                 "     [--gladius] [--gladius-bin PATH] [--gladius-account ID]\n"
                  "colo --prompt TEXT [--prompt TEXT ...] [--compact-between] [--verbose]\n"
                  "colo --replay FILE|- [--verbose] [--finish complete|length|error|filter|unknown]\n"
                  "colo --print-prompt [--profile FILE] [--name NAME] [--role ROLE]\n"
                  "                    [--packs core,fs,exec,web,vision,subagents,skills|none]\n"
                  "                    [--enable CMD,...] [--disable CMD,...]\n"
                  "                    [--no-thoughts|--with-thoughts] [--no-status] [--no-say]\n\n"
-                 "Inside the TUI: /connect sets endpoint & API key, /gladius connects Arena.ai,\n"
-                 "/prepare prepares frontier chats, /model picks direct or prepared models,\n"
+                 "Inside the TUI: /connect sets endpoint & API key (OpenAI, Anthropic, Google),\n"
+                 "/model picks models per role, /plan views the agent's plan, /todo views tasks,\n"
                  "/effort sets reasoning effort, /compact compacts context, Ctrl+Q quits.");
             return 0;
         default:
@@ -404,6 +410,25 @@ int main(int argc, char **argv) {
     } else {
         if (cli_url) {
             config_set_base_url(cfg, cli_url);
+        }
+        if (cli_api) {
+            if (g_ascii_strcasecmp(cli_api, "openai") != 0 &&
+                g_ascii_strcasecmp(cli_api, "anthropic") != 0 &&
+                g_ascii_strcasecmp(cli_api, "google") != 0 &&
+                g_ascii_strcasecmp(cli_api, "gemini") != 0) {
+                fputs("Unknown --api. Expected: openai, anthropic, or google.\n", stderr);
+                config_free(cfg);
+                return 2;
+            }
+            if (!*cfg->base_url) {
+                if (g_ascii_strcasecmp(cli_api, "anthropic") == 0) {
+                    config_set_base_url(cfg, "https://api.anthropic.com/v1");
+                } else if (g_ascii_strcasecmp(cli_api, "google") == 0 ||
+                           g_ascii_strcasecmp(cli_api, "gemini") == 0) {
+                    config_set_base_url(cfg, "https://generativelanguage.googleapis.com/v1beta");
+                }
+            }
+            config_set_provider_kind(cfg, cli_api);
         }
         if (cli_key) {
             config_set_api_key(cfg, cli_key);

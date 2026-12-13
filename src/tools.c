@@ -1442,8 +1442,8 @@ static char *do_rm(ToolContext *tc, const char *arg, const char **kind) {
 #ifdef _WIN32
 static char **build_scrubbed_win_env(void) {
     static const char *const secrets[] = {"OPENAI_API_KEY", "COLOSSEUM_API_KEY",
-                                          "TOKENHARBOR_API_KEY", "ANTHROPIC_API_KEY",
-                                          "GEMINI_API_KEY"};
+                                          "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
+                                          "GOOGLE_API_KEY"};
     char **envp = g_get_environ();
     for (size_t i = 0; i < G_N_ELEMENTS(secrets); i++) {
         envp = g_environ_unsetenv(envp, secrets[i]);
@@ -1513,8 +1513,8 @@ static bool win_spawn_shell_to_log(const char *cwd, const char *body, const char
 #else
 static void scrub_child_env(void) {
     static const char *const secrets[] = {"OPENAI_API_KEY", "COLOSSEUM_API_KEY",
-                                          "TOKENHARBOR_API_KEY", "ANTHROPIC_API_KEY",
-                                          "GEMINI_API_KEY"};
+                                          "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
+                                          "GOOGLE_API_KEY"};
     for (size_t i = 0; i < G_N_ELEMENTS(secrets); i++) {
         unsetenv(secrets[i]);
     }

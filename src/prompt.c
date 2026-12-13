@@ -195,10 +195,15 @@ char *prompt_build(const ProtocolProfile *p) {
             "No modes: act directly on trivial 1-2 step tasks. For any multi-step task (3+ steps, "
             "including a new follow-up request in the same session after an older `[x]` list), "
             "inspect first with read-only commands if needed, then batch `&plan`/`&todo` with the "
-            "first actions in one kickoff message. Keep `&plan` in English and `&todo` in the "
-            "user's language. Keep at most one `[~]` item in `&todo`, include an updated `&todo` "
-            "in the same batch whenever a step finishes and the next begins so live progress stays "
-            "accurate, and mark all items `[x]` before final `&say`.\n\n");
+            "first actions in one kickoff message. Write `&plan` in English as a **detailed, "
+            "actionable execution blueprint for yourself** (it guides your work and carries into "
+            "compaction handovers): specify the goal and design approach, exact files and symbols "
+            "to inspect or modify, ordered concrete implementation steps, key invariants/edge "
+            "cases to preserve, and exact verification/test commands to run. Update `&plan` "
+            "whenever major discoveries change the approach. Keep `&todo` concise in the user's "
+            "language with at most one `[~]` item, include an updated `&todo` in the same batch "
+            "whenever a step finishes and the next begins so live progress stays accurate, and "
+            "mark all items `[x]` before final `&say`.\n\n");
     }
 
     // # Commands

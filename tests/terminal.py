@@ -71,6 +71,7 @@ def exercise(exe, root, env):
         assert b'/model' in received
         assert b'/effort' in received
         assert b'/demo' not in received, '/demo should be removed'
+        assert b'/gladius' not in received, '/gladius should be hidden when not installed'
         assert b'\x1b[?1003h' in received, 'terminal did not enable pointer motion'
         assert b'Conversation' not in received and b'Todo  0/0' not in received
         # Dragging across non-selectable welcome screen / header chrome must NOT copy anything.
@@ -377,6 +378,7 @@ def animated_modals(exe, root, env):
             ('/effort\r', 'Reasoning effort'),
             ('/theme\r', 'Color theme'),
             ('/sessions\r', 'Workspace sessions'),
+            ('/plan\r', 'Plan'),
             ('/todo\r', 'Todo'),
             ('/diff\r', 'Workspace changes'),
         ):
@@ -952,16 +954,16 @@ def keyboard_only_workflow(exe, root, env):
         os.write(master, b'\r')
         until('\x1b[?2026l')
 
-        # 3. Full keyboard /connect -> Alt+5 (Ollama) -> Shift+Tab -> Enter -> /model -> llama3 -> Enter
+        # 3. Full keyboard /connect -> Alt+2 (Anthropic) -> Shift+Tab -> Enter -> /model -> claude -> Enter
         os.write(master, b'/connect\r')
         until('Add provider')
-        os.write(master, b'\x1b5')  # Alt+5 preset -> Ollama
-        until('11434')
+        os.write(master, b'\x1b2')  # Alt+2 preset -> Anthropic
+        until('api.anthropic.com')
         os.write(master, b'\x1b[Z')  # Shift+Tab -> previous field (URL)
         os.write(master, b'\r')  # Save -> opens /model automatically
-        until('Models · Ollama')
-        os.write(master, b'llama3\r')
-        until('Model set to llama3')
+        until('Models · Anthropic')
+        os.write(master, b'claude-sonnet-4-6\r')
+        until('Model set to claude-sonnet-4-6')
         until('Esc or click to close')
         until('\x1b[?2026l')
         pending.clear()
@@ -970,7 +972,7 @@ def keyboard_only_workflow(exe, root, env):
 
         # 4. /providers -> 'd' delete -> 'n' cancel -> 'd' delete -> Enter confirm -> Esc close
         os.write(master, b'/providers\r')
-        until('Ollama')
+        until('Anthropic')
         os.write(master, b'd')
         until('Delete provider')
         os.write(master, b'n')
@@ -1226,7 +1228,10 @@ def gladius_ui_workflow(exe, root, env):
 
     cfg_dir = pathlib.Path(env['XDG_CONFIG_HOME'], 'gladius-ui-cfg')
     cfg_dir.mkdir(exist_ok=True)
-    test_env = {**env, 'XDG_CONFIG_HOME': str(cfg_dir)}
+    fake_gladius = cfg_dir / 'gladius'
+    fake_gladius.write_text('#!/bin/sh\nexit 0\n')
+    fake_gladius.chmod(0o755)
+    test_env = {**env, 'XDG_CONFIG_HOME': str(cfg_dir), 'GLADIUS_BIN': str(fake_gladius)}
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 34, 112, 0, 0))
     proc = subprocess.Popen([exe, '--root', root, '--memory', '--no-motion'], stdin=slave,
@@ -1253,9 +1258,9 @@ def gladius_ui_workflow(exe, root, env):
     try:
         until('Welcome aboard, Captain!')
 
-        # 1. /connect displays 6:Gladius preset
+        # 1. /connect displays 4:Gladius preset when Gladius binary is present
         os.write(master, b'/connect\r')
-        until('6:Gladius')
+        until('4:Gladius')
         until('Cancel')
         escape()
 
@@ -1341,8 +1346,9 @@ def main():
         env = {**os.environ, 'TERM': 'xterm-256color', 'XDG_STATE_HOME': tmp,
                'XDG_CONFIG_HOME': tmp, 'COLOSSEUM_NO_HOST_CLIPBOARD': '1'}
         for k in ('COLOSSEUM_REDUCED_MOTION', 'COLOSSEUM_BASE_URL', 'OPENAI_BASE_URL',
-                  'COLOSSEUM_API_KEY', 'OPENAI_API_KEY', 'TOKENHARBOR_API_KEY',
-                  'COLOSSEUM_MODEL', 'COLOSSEUM_EFFORT',
+                  'COLOSSEUM_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL',
+                  'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GEMINI_BASE_URL', 'GOOGLE_BASE_URL',
+                  'COLOSSEUM_GLADIUS_BIN', 'GLADIUS_BIN', 'COLOSSEUM_MODEL', 'COLOSSEUM_EFFORT',
                   'WAYLAND_DISPLAY', 'WAYLAND_SOCKET', 'DISPLAY'):
             env.pop(k, None)
         steps = [

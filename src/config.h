@@ -14,7 +14,7 @@ typedef enum {
 typedef struct {
     char *id;
     char *name;
-    char *kind; // "openai" (default) or "gladius"
+    char *kind; // "openai" (default), "anthropic", "google", or "gladius"
     char *base_url;
     char *api_key;
     char *model;
@@ -29,7 +29,7 @@ typedef struct {
 } ProviderConfig;
 
 typedef struct ColoConfig {
-    char *provider_kind; // "openai" or "gladius" (synced with active provider)
+    char *provider_kind; // "openai", "anthropic", "google", or "gladius" (synced with active provider)
     char *base_url;
     char *api_key;
     char *model;
@@ -70,6 +70,8 @@ bool config_delete_provider(ColoConfig *cfg, const char *id);
 
 void config_set_base_url(ColoConfig *cfg, const char *url);
 void config_set_api_key(ColoConfig *cfg, const char *key);
+void config_set_provider_kind(ColoConfig *cfg, const char *kind);
+const char *config_detect_provider_kind(const char *base_url);
 void config_set_model(ColoConfig *cfg, const char *model);
 const char *config_slot_name(ModelSlot slot);
 bool config_parse_model_slot(const char *name, ModelSlot *out);
@@ -80,6 +82,8 @@ bool config_consume_oneshot_prepared(ColoConfig *cfg, const char *claimed_sessio
 void config_set_gladius_bin(ColoConfig *cfg, const char *bin);
 void config_set_gladius_account(ColoConfig *cfg, const char *account);
 bool config_set_effort(ColoConfig *cfg, const char *effort);
+bool config_is_anthropic(const ColoConfig *cfg);
+bool config_is_google(const ColoConfig *cfg);
 bool config_is_gladius(const ColoConfig *cfg);
 bool config_is_connected(const ColoConfig *cfg);
 

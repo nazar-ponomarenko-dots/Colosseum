@@ -1042,14 +1042,14 @@ static void welcome(UI *u, int x, int y, int w, int h, gint64 now, bool empty) {
         const char *cmd;
         const char *desc;
     } hints[] = {
-        {"/providers", "Switch, edit or add OpenAI / Gladius providers"},
-        {"/connect", "Add a provider (OpenAI, OpenRouter, Ollama, Gladius…)"},
+        {"/providers", "Switch, edit or add LLM providers"},
+        {"/connect", "Add a provider (OpenAI, Anthropic, Google, custom…)"},
         {"/gladius", "Arena.ai native API, accounts & prepared frontiers"},
-        {"/model", "Browse live models & ZeBench prepared frontier chats"},
+        {"/model", "Browse and select models per role"},
         {"/effort", "Set reasoning effort (off · low · medium · high)"},
         {"/compact", "Compact conversation context into a new epoch"},
         {"/sessions", "Resume or manage workspace sessions"},
-        {"/help", "Controls, @files, paste & shortcuts"},
+        {"/help", "Controls, /plan, @files, paste & shortcuts"},
     };
     bool stacked = w < 88;
     int left = x + (stacked ? 1 : MAX(2, w / 16));
@@ -1090,6 +1090,9 @@ static void welcome(UI *u, int x, int y, int w, int h, gint64 now, bool empty) {
     bool is_gladius = config_is_gladius(u->config);
     int visible_hints = 0;
     for (size_t i = 0; i < G_N_ELEMENTS(hints); i++) {
+        if (!u->gladius_available && g_str_equal(hints[i].cmd, "/gladius")) {
+            continue;
+        }
         if (is_gladius && g_str_equal(hints[i].cmd, "/effort")) {
             continue;
         }
@@ -1108,6 +1111,9 @@ static void welcome(UI *u, int x, int y, int w, int h, gint64 now, bool empty) {
     int list_top = top + (connected ? 2 : 3);
     int row_idx = 0;
     for (size_t i = 0; i < G_N_ELEMENTS(hints); i++) {
+        if (!u->gladius_available && g_str_equal(hints[i].cmd, "/gladius")) {
+            continue;
+        }
         if (is_gladius && g_str_equal(hints[i].cmd, "/effort")) {
             continue;
         }
@@ -1813,14 +1819,15 @@ static void modal(UI *u, gint64 now) {
         {"medium", "Balanced reasoning depth"},
         {"high", "Deep reasoning for complex tasks"},
     };
-    static const char *const preset_labels[] = {"OpenAI", "OpenRouter", "TokenHarbor", "DeepSeek",
-                                                "Ollama", "Gladius"};
+    static const char *const preset_labels[] = {"OpenAI", "Anthropic", "Google", "Gladius"};
+    int preset_count = u->gladius_available ? (int)G_N_ELEMENTS(preset_labels)
+                                            : (int)G_N_ELEMENTS(preset_labels) - 1;
     bool is_gladius_models = (u->page == MODELS && config_is_gladius(u->config));
     int max_w = u->page == DIFF ? 96
                 : (is_gladius_models || u->page == CONNECT ? 96
                    : (u->page == GLADIUS
                           ? 94
-                          : (u->page == SUBAGENTS
+                          : (u->page == SUBAGENTS || u->page == PLAN
                                  ? 92
                                  : (u->page == MODELS || u->page == PROVIDERS ? 82 : 74))));
     int w = MIN(u->chat_area.w, max_w);
@@ -1836,7 +1843,9 @@ static void modal(UI *u, gint64 now) {
     if (u->page == CONNECT) {
         count = 12;
         title = u->connect_edit_id ? "Edit provider" : "Add provider";
-        hint = "Tab/↑↓ field   Alt+1..6 preset (6:Gladius)   Ctrl+V paste   Enter save";
+        hint = u->gladius_available
+                   ? "Tab/↑↓ field   Alt+1..4 preset   Ctrl+V paste   Enter save"
+                   : "Tab/↑↓ field   Alt+1..3 preset   Ctrl+V paste   Enter save";
     } else if (u->page == MODELS) {
         int nmodels = u->filtered_models ? (int)u->filtered_models->len : 0;
         count = CLAMP(nmodels, 1, is_gladius_models ? 13 : 11) + (is_gladius_models ? 6 : 5);
@@ -1893,6 +1902,15 @@ static void modal(UI *u, gint64 now) {
             if (u->page == TODO) {
                 todo_rows(u, u->rows, body, true);
             }
+            if (u->page == PLAN) {
+                if (u->plan && *u->plan) {
+                    formatted(u->rows, u->plan, body, (Style){.selectable = true}, true);
+                } else {
+                    wrap(u->rows,
+                         "No plan yet. The agent creates a detailed plan for multi-step tasks.",
+                         body, (Style){.color = MUTED});
+                }
+            }
             if (u->page == SUBAGENTS && sub_detail) {
                 subagent_detail_rows(u, u->subagents->pdata[u->subagent_detail_idx], u->rows, body,
                                      now);
@@ -1907,6 +1925,10 @@ static void modal(UI *u, gint64 now) {
         count = (int)u->rows->len;
         if (u->page == TODO) {
             heading = g_strdup_printf("Todo   %d/%d", u->done_count, u->todo_count);
+            hint = "↑↓/PgUp/PgDn scroll   P plan   Esc close";
+        } else if (u->page == PLAN) {
+            heading = g_strdup("Plan");
+            hint = "↑↓/PgUp/PgDn scroll   T todo   Esc close";
         } else if (sub_detail) {
             const SubAgentSnapshot *sub = u->subagents->pdata[u->subagent_detail_idx];
             heading = g_strdup_printf("Subagent · %s [%s]", sub->name,
@@ -1963,7 +1985,7 @@ static void modal(UI *u, gint64 now) {
             int px = x + 3;
             label(c, px, py, 6, MUTED, false, "Quick:");
             px += 7;
-            for (int p = 0; p < (int)G_N_ELEMENTS(preset_labels); p++) {
+            for (int p = 0; p < preset_count; p++) {
                 g_autofree char *plbl = g_strdup_printf("%d:%s", p + 1, preset_labels[p]);
                 int plen = (int)strlen(plbl) + 2;
                 if (px + plen >= x + w - 2) {
@@ -1977,8 +1999,8 @@ static void modal(UI *u, gint64 now) {
             }
         }
         static const char *const labels[3] = {
-            "Provider Name (e.g. TokenHarbor, OpenAI, Local)",
-            "Base URL (e.g. https://api.openai.com/v1)",
+            "Provider Name (e.g. OpenAI, Anthropic, Google, Local)",
+            "Base URL (OpenAI-compatible, Anthropic, or Google API)",
             "API Key (optional for local servers; Ctrl+V to paste)"};
         for (int f = 0; f < 3; f++) {
             int fy = y + 4 + f * 3;
@@ -2123,13 +2145,15 @@ static void modal(UI *u, gint64 now) {
         if (status_y < content_bottom) {
             if (u->model_fetch) {
                 static const char *const sp[] = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
+                ProviderConfig *prov = config_active_provider(u->config);
                 g_autofree char *loading =
                     is_gladius_models
                         ? g_strdup_printf("%s Loading Gladius prepared chats & Arena catalog…",
                                           sp[u->motion ? (now / 80000) % G_N_ELEMENTS(sp) : 0])
-                        : g_strdup_printf("%s Fetching %s/models…",
+                        : g_strdup_printf("%s Fetching models from %s…",
                                           sp[u->motion ? (now / 80000) % G_N_ELEMENTS(sp) : 0],
-                                          u->config->base_url);
+                                          (prov && prov->name && *prov->name) ? prov->name
+                                                                              : u->config->base_url);
                 label(c, x + 3, status_y, body, ACCENT, false, loading);
             } else if (u->model_fetch_error &&
                        (!u->fetched_models || u->fetched_models->len == 0)) {
@@ -2567,7 +2591,7 @@ static void sidebar(UI *u, int x, int y, int w, int h, bool compact, gint64 now)
         label(c, x + inset, y + 1, inner, MUTED, false, "Conversation");
     }
     decode_title(u, x + inset, title_y, inner, now);
-    int heading = title_y + (compact ? 1 : 3);
+    int heading = title_y + (compact ? 1 : 4);
     if (!compact && u->agent && u->agent->stats.total_prompt_tokens > 0) {
         const AgentStats *st = &u->agent->stats;
         int pct = (int)((st->total_cached_tokens * 100) / MAX(1, st->total_prompt_tokens));
@@ -2578,11 +2602,19 @@ static void sidebar(UI *u, int x, int y, int w, int h, bool compact, gint64 now)
                 : g_strdup_printf("%.1fk tok · %d%% cache", st->last_prompt_tokens / 1000.0, pct);
         add_hit(u, x + inset, title_y + 2, inner, HIT_SHOW_STATUS, 0, NULL, true, false);
         label(c, x + inset, title_y + 2, inner, MUTED, false, meta);
-        heading = title_y + 4;
     }
     g_autofree char *progress = g_strdup_printf("Todo  %d/%d", u->done_count, u->todo_count);
-    add_hit(u, x, heading, compact ? 14 : w, HIT_OPEN_PAGE, TODO, NULL, true, false);
-    label(c, x + inset, heading, inner, ACCENT, true, progress);
+    bool show_plan_btn = !compact && u->plan && *u->plan && inner >= 20;
+    int plan_btn_w = show_plan_btn ? 6 : 0;
+    add_hit(u, x, heading, compact ? 14 : w - (show_plan_btn ? plan_btn_w + inset : 0),
+            HIT_OPEN_PAGE, TODO, NULL, true, false);
+    label(c, x + inset, heading, inner - plan_btn_w, ACCENT, true, progress);
+    if (show_plan_btn) {
+        int px = x + inset + inner - plan_btn_w;
+        bool phov = hovered(u, px, heading, plan_btn_w);
+        add_hit(u, px, heading, plan_btn_w, HIT_OPEN_PAGE, PLAN, NULL, true, false);
+        label(c, px, heading, plan_btn_w, phov ? ACCENT : MUTED, phov, "[Plan]");
+    }
     int first_y = heading + 2, item_x = x + inset, item_w = inner;
     if (compact) {
         first_y = heading;
@@ -2616,7 +2648,15 @@ static void sidebar(UI *u, int x, int y, int w, int h, bool compact, gint64 now)
         for (guint i = 0; i < u->sidebar_rows->len; i++) {
             Row *r = u->sidebar_rows->pdata[i];
             if (r->style.mark && r->style.ink == ACCENT) {
-                u->active_task = (int)i;
+                guint end_i = i;
+                while (end_i + 1 < u->sidebar_rows->len) {
+                    Row *nr = u->sidebar_rows->pdata[end_i + 1];
+                    if (nr->style.mark) {
+                        break;
+                    }
+                    end_i++;
+                }
+                u->active_task = (int)end_i;
                 break;
             }
         }
@@ -2636,7 +2676,8 @@ static void sidebar(UI *u, int x, int y, int w, int h, bool compact, gint64 now)
         sub_reserve = CLAMP(live_count * 2 + 2, 4, MAX(4, h / 3));
     }
     int available = MAX(0, y + h - first_y - sub_reserve);
-    int start = MAX(0, u->active_task - available + 1);
+    int max_start = MAX(0, (int)u->sidebar_rows->len - available);
+    int start = CLAMP(u->active_task - available + 1, 0, max_start);
     for (int i = 0; i < available && start + i < (int)u->sidebar_rows->len; i++) {
         add_hit(u, item_x, first_y + i, item_w, HIT_OPEN_PAGE, TODO, NULL, true, false);
         paint_row(u, u->sidebar_rows->pdata[start + i], item_x, first_y + i, item_w, false);

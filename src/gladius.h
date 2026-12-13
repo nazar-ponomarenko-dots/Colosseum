@@ -62,6 +62,9 @@ void gladius_recycle_preview_free(GladiusRecyclePreview *p);
 // Locate the `gladius` executable (config override, env, PATH, cargo/local bin, sibling repo).
 char *gladius_find_binary(const ColoConfig *cfg);
 
+// Returns true if Gladius is installed locally or already configured in `cfg`.
+bool gladius_is_available(const ColoConfig *cfg);
+
 // Ensure a Gladius API server is reachable (auto-starting managed `gladius serve` when configured).
 bool gladius_ensure_ready(const ColoConfig *cfg, char **url_out, char **token_out, char **err_out);
 

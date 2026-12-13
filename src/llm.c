@@ -664,9 +664,47 @@ static char *format_http_error(LlmErrorKind kind, long status, const char *msg) 
     return g_strdup_printf("%s: %s", lbl, msg && *msg ? msg : "request failed");
 }
 
-static char *build_chat_payload(const ColoConfig *cfg, GPtrArray *messages,
-                                const char *prompt_cache_key, bool send_stream_opts,
-                                bool send_cache_key, bool send_effort, int max_tokens) {
+typedef enum { LLM_PROTO_OPENAI = 0, LLM_PROTO_ANTHROPIC, LLM_PROTO_GOOGLE } LlmProto;
+
+static LlmProto proto_from_cfg(const ColoConfig *cfg) {
+    if (config_is_anthropic(cfg)) {
+        return LLM_PROTO_ANTHROPIC;
+    }
+    if (config_is_google(cfg)) {
+        return LLM_PROTO_GOOGLE;
+    }
+    return LLM_PROTO_OPENAI;
+}
+
+static bool parse_data_uri(const char *url, char **mime_out, const char **b64_out) {
+    if (!url || !g_str_has_prefix(url, "data:")) {
+        return false;
+    }
+    const char *semi = strstr(url + 5, ";base64,");
+    if (!semi || semi == url + 5) {
+        return false;
+    }
+    const char *b64 = semi + strlen(";base64,");
+    if (!*b64) {
+        return false;
+    }
+    *mime_out = g_strndup(url + 5, (size_t)(semi - (url + 5)));
+    *b64_out = b64;
+    return true;
+}
+
+static char *json_builder_finish_str(JsonBuilder *b) {
+    g_autoptr(JsonGenerator) gen = json_generator_new();
+    JsonNode *root = json_builder_get_root(b);
+    json_generator_set_root(gen, root);
+    char *json_str = json_generator_to_data(gen, NULL);
+    json_node_unref(root);
+    return json_str;
+}
+
+static char *build_openai_payload(const ColoConfig *cfg, GPtrArray *messages,
+                                  const char *prompt_cache_key, bool send_stream_opts,
+                                  bool send_cache_key, bool send_effort, int max_tokens) {
     g_autoptr(JsonBuilder) b = json_builder_new();
     json_builder_begin_object(b);
 
@@ -740,16 +778,395 @@ static char *build_chat_payload(const ColoConfig *cfg, GPtrArray *messages,
     json_builder_end_array(b);
 
     json_builder_end_object(b);
+    return json_builder_finish_str(b);
+}
 
-    g_autoptr(JsonGenerator) gen = json_generator_new();
-    JsonNode *root = json_builder_get_root(b);
-    json_generator_set_root(gen, root);
-    char *json_str = json_generator_to_data(gen, NULL);
-    json_node_unref(root);
-    return json_str;
+static char *build_anthropic_payload(const ColoConfig *cfg, GPtrArray *messages,
+                                     bool send_cache_control, bool send_effort, int max_tokens) {
+    g_autoptr(GString) sys = g_string_new(NULL);
+    for (guint i = 0; i < messages->len; i++) {
+        const LlmMessage *m = messages->pdata[i];
+        if (g_str_equal(m->role, "system") && m->content && *m->content) {
+            if (sys->len > 0) {
+                g_string_append(sys, "\n\n");
+            }
+            g_string_append(sys, m->content);
+        }
+    }
+
+    int eff_max = max_tokens > 0 ? max_tokens : 8192;
+    int budget = 0;
+    if (send_effort && cfg->effort && *cfg->effort && !g_str_equal(cfg->effort, "off")) {
+        budget = g_str_equal(cfg->effort, "high")
+                     ? 16384
+                     : (g_str_equal(cfg->effort, "medium") ? 8192 : 2048);
+        if (eff_max <= budget) {
+            budget = eff_max > 2048 ? eff_max / 2 : 0;
+        }
+    }
+
+    g_autoptr(JsonBuilder) b = json_builder_new();
+    json_builder_begin_object(b);
+
+    json_builder_set_member_name(b, "model");
+    json_builder_add_string_value(b, cfg->model);
+
+    json_builder_set_member_name(b, "stream");
+    json_builder_add_boolean_value(b, TRUE);
+
+    json_builder_set_member_name(b, "max_tokens");
+    json_builder_add_int_value(b, eff_max);
+
+    if (budget >= 1024) {
+        json_builder_set_member_name(b, "thinking");
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "type");
+        json_builder_add_string_value(b, "enabled");
+        json_builder_set_member_name(b, "budget_tokens");
+        json_builder_add_int_value(b, budget);
+        json_builder_end_object(b);
+    }
+
+    if (sys->len > 0) {
+        json_builder_set_member_name(b, "system");
+        json_builder_begin_array(b);
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "type");
+        json_builder_add_string_value(b, "text");
+        json_builder_set_member_name(b, "text");
+        json_builder_add_string_value(b, sys->str);
+        if (send_cache_control) {
+            json_builder_set_member_name(b, "cache_control");
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "type");
+            json_builder_add_string_value(b, "ephemeral");
+            json_builder_end_object(b);
+        }
+        json_builder_end_object(b);
+        json_builder_end_array(b);
+    }
+
+    // Collect non-system indices grouped into alternating user/assistant turns.
+    int last_user_idx = -1;
+    for (guint i = 0; i < messages->len; i++) {
+        const LlmMessage *m = messages->pdata[i];
+        if (!g_str_equal(m->role, "system") && !g_str_equal(m->role, "assistant")) {
+            last_user_idx = (int)i;
+        }
+    }
+
+    json_builder_set_member_name(b, "messages");
+    json_builder_begin_array(b);
+    bool emitted_any = false;
+    guint i = 0;
+    while (i < messages->len) {
+        const LlmMessage *m = messages->pdata[i];
+        if (g_str_equal(m->role, "system")) {
+            i++;
+            continue;
+        }
+        const char *role = g_str_equal(m->role, "assistant") ? "assistant" : "user";
+        if (!emitted_any && g_str_equal(role, "assistant")) {
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "role");
+            json_builder_add_string_value(b, "user");
+            json_builder_set_member_name(b, "content");
+            json_builder_add_string_value(b, "Continue.");
+            json_builder_end_object(b);
+            emitted_any = true;
+        }
+
+        // Group consecutive messages with the same mapped role.
+        guint end = i + 1;
+        while (end < messages->len) {
+            const LlmMessage *nm = messages->pdata[end];
+            if (g_str_equal(nm->role, "system")) {
+                end++;
+                continue;
+            }
+            const char *nrole = g_str_equal(nm->role, "assistant") ? "assistant" : "user";
+            if (!g_str_equal(nrole, role)) {
+                break;
+            }
+            end++;
+        }
+
+        bool is_last_user_group = false;
+        for (guint k = i; k < end; k++) {
+            if ((int)k == last_user_idx) {
+                is_last_user_group = true;
+            }
+        }
+
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "role");
+        json_builder_add_string_value(b, role);
+        json_builder_set_member_name(b, "content");
+        json_builder_begin_array(b);
+        bool added_block = false;
+        for (guint k = i; k < end; k++) {
+            const LlmMessage *mk = messages->pdata[k];
+            if (g_str_equal(mk->role, "system")) {
+                continue;
+            }
+            bool is_final_in_group = true;
+            for (guint r = k + 1; r < end; r++) {
+                const LlmMessage *mr = messages->pdata[r];
+                if (!g_str_equal(mr->role, "system")) {
+                    is_final_in_group = false;
+                    break;
+                }
+            }
+            bool has_imgs = mk->images && mk->images->len > 0 && g_str_equal(role, "user");
+            const char *txt = (mk->content && *mk->content) ? mk->content : (has_imgs ? "" : " ");
+            if (*txt || !has_imgs) {
+                json_builder_begin_object(b);
+                json_builder_set_member_name(b, "type");
+                json_builder_add_string_value(b, "text");
+                json_builder_set_member_name(b, "text");
+                json_builder_add_string_value(b, txt);
+                if (send_cache_control && is_last_user_group && is_final_in_group && !has_imgs) {
+                    json_builder_set_member_name(b, "cache_control");
+                    json_builder_begin_object(b);
+                    json_builder_set_member_name(b, "type");
+                    json_builder_add_string_value(b, "ephemeral");
+                    json_builder_end_object(b);
+                }
+                json_builder_end_object(b);
+                added_block = true;
+            }
+            if (has_imgs) {
+                for (guint j = 0; j < mk->images->len; j++) {
+                    const ToolImage *img = mk->images->pdata[j];
+                    g_autofree char *mime = NULL;
+                    const char *b64 = NULL;
+                    json_builder_begin_object(b);
+                    json_builder_set_member_name(b, "type");
+                    json_builder_add_string_value(b, "image");
+                    json_builder_set_member_name(b, "source");
+                    json_builder_begin_object(b);
+                    if (parse_data_uri(img->url, &mime, &b64)) {
+                        json_builder_set_member_name(b, "type");
+                        json_builder_add_string_value(b, "base64");
+                        json_builder_set_member_name(b, "media_type");
+                        json_builder_add_string_value(b, mime);
+                        json_builder_set_member_name(b, "data");
+                        json_builder_add_string_value(b, b64);
+                    } else {
+                        json_builder_set_member_name(b, "type");
+                        json_builder_add_string_value(b, "url");
+                        json_builder_set_member_name(b, "url");
+                        json_builder_add_string_value(b, img->url ? img->url : "");
+                    }
+                    json_builder_end_object(b);
+                    if (send_cache_control && is_last_user_group && is_final_in_group &&
+                        j + 1 == mk->images->len) {
+                        json_builder_set_member_name(b, "cache_control");
+                        json_builder_begin_object(b);
+                        json_builder_set_member_name(b, "type");
+                        json_builder_add_string_value(b, "ephemeral");
+                        json_builder_end_object(b);
+                    }
+                    json_builder_end_object(b);
+                    added_block = true;
+                }
+            }
+        }
+        if (!added_block) {
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "type");
+            json_builder_add_string_value(b, "text");
+            json_builder_set_member_name(b, "text");
+            json_builder_add_string_value(b, " ");
+            json_builder_end_object(b);
+        }
+        json_builder_end_array(b);
+        json_builder_end_object(b);
+        emitted_any = true;
+        i = end;
+    }
+    if (!emitted_any) {
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "role");
+        json_builder_add_string_value(b, "user");
+        json_builder_set_member_name(b, "content");
+        json_builder_add_string_value(b, "Hello.");
+        json_builder_end_object(b);
+    }
+    json_builder_end_array(b);
+    json_builder_end_object(b);
+    return json_builder_finish_str(b);
+}
+
+static char *build_google_payload(const ColoConfig *cfg, GPtrArray *messages, bool send_effort,
+                                  int max_tokens) {
+    g_autoptr(GString) sys = g_string_new(NULL);
+    for (guint i = 0; i < messages->len; i++) {
+        const LlmMessage *m = messages->pdata[i];
+        if (g_str_equal(m->role, "system") && m->content && *m->content) {
+            if (sys->len > 0) {
+                g_string_append(sys, "\n\n");
+            }
+            g_string_append(sys, m->content);
+        }
+    }
+
+    g_autoptr(JsonBuilder) b = json_builder_new();
+    json_builder_begin_object(b);
+
+    if (sys->len > 0) {
+        json_builder_set_member_name(b, "systemInstruction");
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "parts");
+        json_builder_begin_array(b);
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "text");
+        json_builder_add_string_value(b, sys->str);
+        json_builder_end_object(b);
+        json_builder_end_array(b);
+        json_builder_end_object(b);
+    }
+
+    json_builder_set_member_name(b, "contents");
+    json_builder_begin_array(b);
+    bool emitted_any = false;
+    guint i = 0;
+    while (i < messages->len) {
+        const LlmMessage *m = messages->pdata[i];
+        if (g_str_equal(m->role, "system")) {
+            i++;
+            continue;
+        }
+        const char *role = g_str_equal(m->role, "assistant") ? "model" : "user";
+        guint end = i + 1;
+        while (end < messages->len) {
+            const LlmMessage *nm = messages->pdata[end];
+            if (g_str_equal(nm->role, "system")) {
+                end++;
+                continue;
+            }
+            const char *nrole = g_str_equal(nm->role, "assistant") ? "model" : "user";
+            if (!g_str_equal(nrole, role)) {
+                break;
+            }
+            end++;
+        }
+
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "role");
+        json_builder_add_string_value(b, role);
+        json_builder_set_member_name(b, "parts");
+        json_builder_begin_array(b);
+        bool added_part = false;
+        for (guint k = i; k < end; k++) {
+            const LlmMessage *mk = messages->pdata[k];
+            if (g_str_equal(mk->role, "system")) {
+                continue;
+            }
+            if (mk->content && *mk->content) {
+                json_builder_begin_object(b);
+                json_builder_set_member_name(b, "text");
+                json_builder_add_string_value(b, mk->content);
+                json_builder_end_object(b);
+                added_part = true;
+            }
+            if (mk->images && mk->images->len > 0 && g_str_equal(role, "user")) {
+                for (guint j = 0; j < mk->images->len; j++) {
+                    const ToolImage *img = mk->images->pdata[j];
+                    g_autofree char *mime = NULL;
+                    const char *b64 = NULL;
+                    if (parse_data_uri(img->url, &mime, &b64)) {
+                        json_builder_begin_object(b);
+                        json_builder_set_member_name(b, "inlineData");
+                        json_builder_begin_object(b);
+                        json_builder_set_member_name(b, "mimeType");
+                        json_builder_add_string_value(b, mime);
+                        json_builder_set_member_name(b, "data");
+                        json_builder_add_string_value(b, b64);
+                        json_builder_end_object(b);
+                        json_builder_end_object(b);
+                        added_part = true;
+                    }
+                }
+            }
+        }
+        if (!added_part) {
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "text");
+            json_builder_add_string_value(b, " ");
+            json_builder_end_object(b);
+        }
+        json_builder_end_array(b);
+        json_builder_end_object(b);
+        emitted_any = true;
+        i = end;
+    }
+    if (!emitted_any) {
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "role");
+        json_builder_add_string_value(b, "user");
+        json_builder_set_member_name(b, "parts");
+        json_builder_begin_array(b);
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "text");
+        json_builder_add_string_value(b, "Hello.");
+        json_builder_end_object(b);
+        json_builder_end_array(b);
+        json_builder_end_object(b);
+    }
+    json_builder_end_array(b);
+
+    bool want_thinking = send_effort && cfg->effort && *cfg->effort && !g_str_equal(cfg->effort, "off");
+    if (max_tokens > 0 || want_thinking) {
+        json_builder_set_member_name(b, "generationConfig");
+        json_builder_begin_object(b);
+        if (max_tokens > 0) {
+            json_builder_set_member_name(b, "maxOutputTokens");
+            json_builder_add_int_value(b, max_tokens);
+        }
+        if (want_thinking) {
+            g_autofree char *low_m = g_ascii_strdown(cfg->model ? cfg->model : "", -1);
+            json_builder_set_member_name(b, "thinkingConfig");
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "includeThoughts");
+            json_builder_add_boolean_value(b, TRUE);
+            if (strstr(low_m, "gemini-3")) {
+                const char *lvl = g_str_equal(cfg->effort, "high")
+                                      ? "HIGH"
+                                      : (g_str_equal(cfg->effort, "medium") ? "MEDIUM" : "LOW");
+                json_builder_set_member_name(b, "thinkingLevel");
+                json_builder_add_string_value(b, lvl);
+            } else {
+                int budget = g_str_equal(cfg->effort, "high")
+                                 ? 24576
+                                 : (g_str_equal(cfg->effort, "medium") ? 8192 : 2048);
+                json_builder_set_member_name(b, "thinkingBudget");
+                json_builder_add_int_value(b, budget);
+            }
+            json_builder_end_object(b);
+        }
+        json_builder_end_object(b);
+    }
+
+    json_builder_end_object(b);
+    return json_builder_finish_str(b);
+}
+
+static char *build_chat_payload(LlmProto proto, const ColoConfig *cfg, GPtrArray *messages,
+                                const char *prompt_cache_key, bool send_stream_opts,
+                                bool send_cache_key, bool send_effort, int max_tokens) {
+    if (proto == LLM_PROTO_ANTHROPIC) {
+        return build_anthropic_payload(cfg, messages, send_cache_key, send_effort, max_tokens);
+    }
+    if (proto == LLM_PROTO_GOOGLE) {
+        return build_google_payload(cfg, messages, send_effort, max_tokens);
+    }
+    return build_openai_payload(cfg, messages, prompt_cache_key, send_stream_opts, send_cache_key,
+                                send_effort, max_tokens);
 }
 
 typedef struct {
+    LlmProto proto;
     GString *line_buf;
     GString *raw_error;
     GString *sse_error_raw;
@@ -817,16 +1234,215 @@ static Finish map_finish_reason(const char *fr) {
     if (!fr || !*fr) {
         return UNKNOWN;
     }
-    if (g_str_equal(fr, "stop") || g_str_equal(fr, "end_turn")) {
+    if (g_ascii_strcasecmp(fr, "stop") == 0 || g_ascii_strcasecmp(fr, "end_turn") == 0 ||
+        g_ascii_strcasecmp(fr, "stop_sequence") == 0 || g_ascii_strcasecmp(fr, "tool_use") == 0) {
         return COMPLETE;
     }
-    if (g_str_equal(fr, "length") || g_str_equal(fr, "max_tokens")) {
+    if (g_ascii_strcasecmp(fr, "length") == 0 || g_ascii_strcasecmp(fr, "max_tokens") == 0) {
         return LENGTH;
     }
-    if (g_str_equal(fr, "content_filter")) {
+    if (g_ascii_strcasecmp(fr, "content_filter") == 0 || g_ascii_strcasecmp(fr, "refusal") == 0 ||
+        g_ascii_strcasecmp(fr, "safety") == 0 || g_ascii_strcasecmp(fr, "recitation") == 0 ||
+        g_ascii_strcasecmp(fr, "blocklist") == 0 ||
+        g_ascii_strcasecmp(fr, "prohibited_content") == 0 || g_ascii_strcasecmp(fr, "spii") == 0) {
         return FILTER;
     }
     return COMPLETE;
+}
+
+static void parse_anthropic_usage_obj(JsonObject *u, LlmUsage *out) {
+    if (!u) {
+        return;
+    }
+    int base_in = 0, cache_read = 0, cache_create = 0;
+    bool got_in = false;
+    if (json_object_has_member(u, "input_tokens") && !json_object_get_null_member(u, "input_tokens")) {
+        base_in = (int)json_object_get_int_member(u, "input_tokens");
+        got_in = true;
+    }
+    if (json_object_has_member(u, "cache_read_input_tokens") &&
+        !json_object_get_null_member(u, "cache_read_input_tokens")) {
+        cache_read = (int)json_object_get_int_member(u, "cache_read_input_tokens");
+        if (cache_read > out->cached_tokens) {
+            out->cached_tokens = cache_read;
+        }
+        got_in = true;
+    }
+    if (json_object_has_member(u, "cache_creation_input_tokens") &&
+        !json_object_get_null_member(u, "cache_creation_input_tokens")) {
+        cache_create = (int)json_object_get_int_member(u, "cache_creation_input_tokens");
+        got_in = true;
+    }
+    if (got_in) {
+        out->prompt_tokens = base_in + cache_read + cache_create;
+    }
+    if (json_object_has_member(u, "output_tokens") &&
+        !json_object_get_null_member(u, "output_tokens")) {
+        out->completion_tokens = (int)json_object_get_int_member(u, "output_tokens");
+    }
+    out->total_tokens = out->prompt_tokens + out->completion_tokens;
+}
+
+static void parse_google_usage_obj(JsonObject *u, LlmUsage *out) {
+    if (!u) {
+        return;
+    }
+    if (json_object_has_member(u, "promptTokenCount") &&
+        !json_object_get_null_member(u, "promptTokenCount")) {
+        out->prompt_tokens = (int)json_object_get_int_member(u, "promptTokenCount");
+    }
+    if (json_object_has_member(u, "candidatesTokenCount") &&
+        !json_object_get_null_member(u, "candidatesTokenCount")) {
+        out->completion_tokens = (int)json_object_get_int_member(u, "candidatesTokenCount");
+    }
+    if (json_object_has_member(u, "totalTokenCount") &&
+        !json_object_get_null_member(u, "totalTokenCount")) {
+        out->total_tokens = (int)json_object_get_int_member(u, "totalTokenCount");
+    } else {
+        out->total_tokens = out->prompt_tokens + out->completion_tokens;
+    }
+    if (json_object_has_member(u, "cachedContentTokenCount") &&
+        !json_object_get_null_member(u, "cachedContentTokenCount")) {
+        int v = (int)json_object_get_int_member(u, "cachedContentTokenCount");
+        if (v > out->cached_tokens) {
+            out->cached_tokens = v;
+        }
+    }
+    if (json_object_has_member(u, "thoughtsTokenCount") &&
+        !json_object_get_null_member(u, "thoughtsTokenCount")) {
+        out->reasoning_tokens = (int)json_object_get_int_member(u, "thoughtsTokenCount");
+    }
+}
+
+static void handle_anthropic_sse_obj(StreamState *st, JsonObject *obj, const char *raw) {
+    const char *type = json_nonempty_str(obj, "type");
+    if (!type) {
+        return;
+    }
+    if (g_str_equal(type, "error")) {
+        if (st->sse_error_raw->len == 0) {
+            g_string_append(st->sse_error_raw, raw);
+        }
+        return;
+    }
+    if (g_str_equal(type, "message_start")) {
+        if (json_object_has_member(obj, "message") && !json_object_get_null_member(obj, "message")) {
+            JsonObject *msg = json_object_get_object_member(obj, "message");
+            if (msg && json_object_has_member(msg, "usage") &&
+                !json_object_get_null_member(msg, "usage")) {
+                parse_anthropic_usage_obj(json_object_get_object_member(msg, "usage"), &st->usage);
+            }
+        }
+        return;
+    }
+    if (g_str_equal(type, "content_block_delta")) {
+        if (json_object_has_member(obj, "delta") && !json_object_get_null_member(obj, "delta")) {
+            JsonObject *delta = json_object_get_object_member(obj, "delta");
+            const char *dtype = json_nonempty_str(delta, "type");
+            if (dtype && g_str_equal(dtype, "text_delta")) {
+                if (json_object_has_member(delta, "text") &&
+                    !json_object_get_null_member(delta, "text")) {
+                    const char *cc = json_object_get_string_member(delta, "text");
+                    if (cc && *cc) {
+                        size_t clen = strlen(cc);
+                        g_string_append_len(st->content, cc, (gssize)clen);
+                        if (st->cb && st->cb->on_content) {
+                            st->cb->on_content(cc, clen, st->cb->userdata);
+                        }
+                    }
+                }
+            } else if (dtype && g_str_equal(dtype, "thinking_delta")) {
+                if (json_object_has_member(delta, "thinking") &&
+                    !json_object_get_null_member(delta, "thinking")) {
+                    const char *rc = json_object_get_string_member(delta, "thinking");
+                    if (rc && *rc) {
+                        size_t rlen = strlen(rc);
+                        g_string_append_len(st->reasoning, rc, (gssize)rlen);
+                        if (st->cb && st->cb->on_reasoning) {
+                            st->cb->on_reasoning(rc, rlen, st->cb->userdata);
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if (g_str_equal(type, "message_delta")) {
+        if (json_object_has_member(obj, "usage") && !json_object_get_null_member(obj, "usage")) {
+            parse_anthropic_usage_obj(json_object_get_object_member(obj, "usage"), &st->usage);
+        }
+        if (json_object_has_member(obj, "delta") && !json_object_get_null_member(obj, "delta")) {
+            JsonObject *delta = json_object_get_object_member(obj, "delta");
+            const char *sr = json_nonempty_str(delta, "stop_reason");
+            if (sr) {
+                st->finish = map_finish_reason(sr);
+                st->saw_finish = true;
+            }
+        }
+        return;
+    }
+    if (g_str_equal(type, "message_stop")) {
+        st->saw_finish = true;
+    }
+}
+
+static void handle_google_sse_obj(StreamState *st, JsonObject *obj) {
+    if (json_object_has_member(obj, "usageMetadata") &&
+        !json_object_get_null_member(obj, "usageMetadata")) {
+        parse_google_usage_obj(json_object_get_object_member(obj, "usageMetadata"), &st->usage);
+    }
+    if (!json_object_has_member(obj, "candidates") ||
+        json_object_get_null_member(obj, "candidates")) {
+        return;
+    }
+    JsonArray *cands = json_object_get_array_member(obj, "candidates");
+    guint n = json_array_get_length(cands);
+    for (guint i = 0; i < n; i++) {
+        JsonObject *cand = json_array_get_object_element(cands, i);
+        if (!cand) {
+            continue;
+        }
+        if (json_object_has_member(cand, "content") &&
+            !json_object_get_null_member(cand, "content")) {
+            JsonObject *content = json_object_get_object_member(cand, "content");
+            if (content && json_object_has_member(content, "parts") &&
+                !json_object_get_null_member(content, "parts")) {
+                JsonArray *parts = json_object_get_array_member(content, "parts");
+                guint np = json_array_get_length(parts);
+                for (guint j = 0; j < np; j++) {
+                    JsonObject *part = json_array_get_object_element(parts, j);
+                    if (!part || !json_object_has_member(part, "text") ||
+                        json_object_get_null_member(part, "text")) {
+                        continue;
+                    }
+                    const char *txt = json_object_get_string_member(part, "text");
+                    if (!txt || !*txt) {
+                        continue;
+                    }
+                    bool is_thought = json_object_has_member(part, "thought") &&
+                                      !json_object_get_null_member(part, "thought") &&
+                                      json_object_get_boolean_member(part, "thought");
+                    size_t tlen = strlen(txt);
+                    if (is_thought) {
+                        g_string_append_len(st->reasoning, txt, (gssize)tlen);
+                        if (st->cb && st->cb->on_reasoning) {
+                            st->cb->on_reasoning(txt, tlen, st->cb->userdata);
+                        }
+                    } else {
+                        g_string_append_len(st->content, txt, (gssize)tlen);
+                        if (st->cb && st->cb->on_content) {
+                            st->cb->on_content(txt, tlen, st->cb->userdata);
+                        }
+                    }
+                }
+            }
+        }
+        const char *fr = json_nonempty_str(cand, "finishReason");
+        if (fr) {
+            st->finish = map_finish_reason(fr);
+            st->saw_finish = true;
+        }
+    }
 }
 
 static void handle_sse_json(StreamState *st, const char *data) {
@@ -861,6 +1477,14 @@ static void handle_sse_json(StreamState *st, const char *data) {
                 }
             }
         }
+        return;
+    }
+    if (st->proto == LLM_PROTO_ANTHROPIC) {
+        handle_anthropic_sse_obj(st, obj, data);
+        return;
+    }
+    if (st->proto == LLM_PROTO_GOOGLE) {
+        handle_google_sse_obj(st, obj);
         return;
     }
     if (json_object_has_member(obj, "usage") && !json_object_get_null_member(obj, "usage")) {
@@ -1029,8 +1653,9 @@ static bool is_retryable_curl_code(CURLcode rc) {
     }
 }
 
-static LlmResponse *run_stream_attempt(const ColoConfig *cfg, const char *url, const char *payload,
-                                       const LlmCallbacks *cb, CURLcode *curl_rc_out) {
+static LlmResponse *run_stream_attempt(LlmProto proto, const ColoConfig *cfg, const char *url,
+                                       const char *payload, const LlmCallbacks *cb,
+                                       CURLcode *curl_rc_out) {
     CURL *curl = curl_easy_init();
     LlmResponse *resp = g_new0(LlmResponse, 1);
     resp->finish = UNKNOWN;
@@ -1045,6 +1670,7 @@ static LlmResponse *run_stream_attempt(const ColoConfig *cfg, const char *url, c
         return resp;
     }
     StreamState st = {
+        .proto = proto,
         .line_buf = g_string_new(NULL),
         .raw_error = g_string_new(NULL),
         .sse_error_raw = g_string_new(NULL),
@@ -1060,7 +1686,18 @@ static LlmResponse *run_stream_attempt(const ColoConfig *cfg, const char *url, c
     headers = curl_slist_append(headers, "Content-Type: application/json");
     headers = curl_slist_append(headers, "Accept: text/event-stream");
     g_autofree char *auth = NULL;
-    if (cfg->api_key && *cfg->api_key) {
+    if (proto == LLM_PROTO_ANTHROPIC) {
+        headers = curl_slist_append(headers, "anthropic-version: 2023-06-01");
+        if (cfg->api_key && *cfg->api_key) {
+            auth = g_strdup_printf("x-api-key: %s", cfg->api_key);
+            headers = curl_slist_append(headers, auth);
+        }
+    } else if (proto == LLM_PROTO_GOOGLE) {
+        if (cfg->api_key && *cfg->api_key) {
+            auth = g_strdup_printf("x-goog-api-key: %s", cfg->api_key);
+            headers = curl_slist_append(headers, auth);
+        }
+    } else if (cfg->api_key && *cfg->api_key) {
         auth = g_strdup_printf("Authorization: Bearer %s", cfg->api_key);
         headers = curl_slist_append(headers, auth);
     }
@@ -1138,6 +1775,60 @@ static LlmResponse *run_stream_attempt(const ColoConfig *cfg, const char *url, c
                     resp->error_kind = llm_classify_error(0, msg, st.raw_error->str,
                                                           st.amzn_errortype->str, &resp->retryable);
                     resp->error = format_http_error(resp->error_kind, 0, msg);
+                    handled = true;
+                } else if (proto == LLM_PROTO_ANTHROPIC && json_object_has_member(obj, "content") &&
+                           !json_object_get_null_member(obj, "content")) {
+                    if (json_object_has_member(obj, "usage") &&
+                        !json_object_get_null_member(obj, "usage")) {
+                        parse_anthropic_usage_obj(json_object_get_object_member(obj, "usage"),
+                                                  &resp->usage);
+                    }
+                    JsonArray *arr = json_object_get_array_member(obj, "content");
+                    if (arr) {
+                        handled = true;
+                        g_autoptr(GString) txt = g_string_new(NULL);
+                        g_autoptr(GString) th = g_string_new(NULL);
+                        for (guint i = 0; i < json_array_get_length(arr); i++) {
+                            JsonObject *blk = json_array_get_object_element(arr, i);
+                            const char *bt = json_nonempty_str(blk, "type");
+                            if (bt && g_str_equal(bt, "text") && json_object_has_member(blk, "text") &&
+                                !json_object_get_null_member(blk, "text")) {
+                                g_string_append(txt, json_object_get_string_member(blk, "text"));
+                            } else if (bt && g_str_equal(bt, "thinking") &&
+                                       json_object_has_member(blk, "thinking") &&
+                                       !json_object_get_null_member(blk, "thinking")) {
+                                g_string_append(th, json_object_get_string_member(blk, "thinking"));
+                            }
+                        }
+                        g_free(resp->content);
+                        resp->content = g_strdup(txt->str);
+                        g_free(resp->reasoning);
+                        resp->reasoning = g_strdup(th->str);
+                        if (cb && cb->on_reasoning && *resp->reasoning) {
+                            cb->on_reasoning(resp->reasoning, strlen(resp->reasoning), cb->userdata);
+                        }
+                        if (cb && cb->on_content && *resp->content) {
+                            cb->on_content(resp->content, strlen(resp->content), cb->userdata);
+                        }
+                        const char *sr = json_nonempty_str(obj, "stop_reason");
+                        resp->finish = sr ? map_finish_reason(sr) : COMPLETE;
+                    }
+                } else if (proto == LLM_PROTO_GOOGLE && json_object_has_member(obj, "candidates") &&
+                           !json_object_get_null_member(obj, "candidates")) {
+                    StreamState tmp = {
+                        .proto = LLM_PROTO_GOOGLE,
+                        .content = g_string_new(NULL),
+                        .reasoning = g_string_new(NULL),
+                        .finish = UNKNOWN,
+                        .cb = cb,
+                    };
+                    handle_google_sse_obj(&tmp, obj);
+                    g_free(resp->content);
+                    resp->content = g_string_free(tmp.content, false);
+                    g_free(resp->reasoning);
+                    resp->reasoning = g_string_free(tmp.reasoning, false);
+                    resp->usage = tmp.usage;
+                    resp->finish = tmp.saw_finish ? tmp.finish : COMPLETE;
                     handled = true;
                 } else {
                     if (json_object_has_member(obj, "usage") &&
@@ -1252,7 +1943,7 @@ static void remember_no_effort_model(const char *url, const char *model) {
 static bool err_mentions_effort_or_thinking(const LlmResponse *resp) {
     return err_mentions_ci(resp, "reasoning_effort") || err_mentions_ci(resp, "reasoning") ||
            err_mentions_ci(resp, "thinking") || err_mentions_ci(resp, "think") ||
-           err_mentions_ci(resp, "effort");
+           err_mentions_ci(resp, "budget_tokens") || err_mentions_ci(resp, "effort");
 }
 
 static bool err_mentions_unknown_field(const LlmResponse *resp) {
@@ -1308,8 +1999,10 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
         return r;
     }
 
-    bool send_stream_opts = true;
-    bool send_cache_key = prompt_cache_key && *prompt_cache_key;
+    LlmProto proto = proto_from_cfg(cfg);
+    bool send_stream_opts = (proto == LLM_PROTO_OPENAI);
+    bool send_cache_key = (proto == LLM_PROTO_ANTHROPIC) ||
+                          (proto == LLM_PROTO_OPENAI && prompt_cache_key && *prompt_cache_key);
     bool send_effort = cfg->effort && *cfg->effort && !g_str_equal(cfg->effort, "off") &&
                        !is_no_effort_model(url, cfg->model);
     int max_tokens = cfg->max_tokens > 0 ? cfg->max_tokens : 32768;
@@ -1328,29 +2021,30 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
 
     for (;;) {
         g_autofree char *payload = build_chat_payload(
-            cfg, messages, prompt_cache_key, send_stream_opts, send_cache_key, send_effort,
+            proto, cfg, messages, prompt_cache_key, send_stream_opts, send_cache_key, send_effort,
             max_tokens);
         if (resp) {
             llm_response_free(resp);
         }
         CURLcode curl_rc = CURLE_OK;
-        resp = run_stream_attempt(cfg, url, payload, cb, &curl_rc);
+        resp = run_stream_attempt(proto, cfg, url, payload, cb, &curl_rc);
         if (!resp->error || resp->cancelled) {
             return resp;
         }
 
-        // Targeted HTTP 400/422 fallback for incompatible optional OpenAI parameters.
+        // Targeted HTTP 400/422 fallback for incompatible optional parameters.
         if (resp->error_kind == LLM_ERR_INVALID_REQUEST &&
             (resp->http_status == 400 || resp->http_status == 422) && param_fallbacks < 5) {
-            // Check explicit parameter errors first (e.g. Ollama's `"gemma3:270m" does not
-            // support thinking`) before generic unknown-field fallbacks.
+            // Check explicit parameter errors first (e.g. `"model" does not support thinking`)
+            // before generic unknown-field fallbacks.
             if (send_effort && err_mentions_effort_or_thinking(resp)) {
                 send_effort = false;
                 remember_no_effort_model(url, cfg->model);
                 param_fallbacks++;
                 continue;
             }
-            if (send_cache_key && err_mentions_ci(resp, "prompt_cache_key")) {
+            if (send_cache_key && (err_mentions_ci(resp, "prompt_cache_key") ||
+                                   err_mentions_ci(resp, "cache_control"))) {
                 send_cache_key = false;
                 param_fallbacks++;
                 continue;
@@ -1454,6 +2148,7 @@ bool llm_fetch_models(const ColoConfig *cfg, GPtrArray **models_out, char **err_
         }
         return false;
     }
+    LlmProto proto = proto_from_cfg(cfg);
     g_autoptr(GString) buf = g_string_new(NULL);
     CURLcode rc = CURLE_OK;
     long status = 0;
@@ -1469,7 +2164,18 @@ bool llm_fetch_models(const ColoConfig *cfg, GPtrArray **models_out, char **err_
         struct curl_slist *headers = NULL;
         headers = curl_slist_append(headers, "Accept: application/json");
         g_autofree char *auth = NULL;
-        if (cfg->api_key && *cfg->api_key) {
+        if (proto == LLM_PROTO_ANTHROPIC) {
+            headers = curl_slist_append(headers, "anthropic-version: 2023-06-01");
+            if (cfg->api_key && *cfg->api_key) {
+                auth = g_strdup_printf("x-api-key: %s", cfg->api_key);
+                headers = curl_slist_append(headers, auth);
+            }
+        } else if (proto == LLM_PROTO_GOOGLE) {
+            if (cfg->api_key && *cfg->api_key) {
+                auth = g_strdup_printf("x-goog-api-key: %s", cfg->api_key);
+                headers = curl_slist_append(headers, auth);
+            }
+        } else if (cfg->api_key && *cfg->api_key) {
             auth = g_strdup_printf("Authorization: Bearer %s", cfg->api_key);
             headers = curl_slist_append(headers, auth);
         }
@@ -1549,6 +2255,21 @@ bool llm_fetch_models(const ColoConfig *cfg, GPtrArray **models_out, char **err_
             continue;
         }
         JsonObject *o = json_node_get_object(elem);
+        if (proto == LLM_PROTO_GOOGLE && json_object_has_member(o, "supportedGenerationMethods") &&
+            !json_object_get_null_member(o, "supportedGenerationMethods")) {
+            JsonArray *methods = json_object_get_array_member(o, "supportedGenerationMethods");
+            bool supports_gen = false;
+            for (guint j = 0; methods && j < json_array_get_length(methods); j++) {
+                const char *m = json_array_get_string_element(methods, j);
+                if (m && g_str_equal(m, "generateContent")) {
+                    supports_gen = true;
+                    break;
+                }
+            }
+            if (!supports_gen) {
+                continue;
+            }
+        }
         const char *id = NULL;
         if (json_object_has_member(o, "id") && !json_object_get_null_member(o, "id")) {
             id = json_object_get_string_member(o, "id");
@@ -1558,13 +2279,26 @@ bool llm_fetch_models(const ColoConfig *cfg, GPtrArray **models_out, char **err_
         if (!id || !*id) {
             continue;
         }
+        if (proto == LLM_PROTO_GOOGLE && g_str_has_prefix(id, "models/")) {
+            id += 7;
+        }
         LlmModelInfo *info = g_new0(LlmModelInfo, 1);
         info->id = g_strdup(id);
         if (json_object_has_member(o, "label") && !json_object_get_null_member(o, "label")) {
             info->label = g_strdup(json_object_get_string_member(o, "label"));
+        } else if (json_object_has_member(o, "display_name") &&
+                   !json_object_get_null_member(o, "display_name")) {
+            info->label = g_strdup(json_object_get_string_member(o, "display_name"));
+        } else if (json_object_has_member(o, "displayName") &&
+                   !json_object_get_null_member(o, "displayName")) {
+            info->label = g_strdup(json_object_get_string_member(o, "displayName"));
         }
         if (json_object_has_member(o, "owned_by") && !json_object_get_null_member(o, "owned_by")) {
             info->owned_by = g_strdup(json_object_get_string_member(o, "owned_by"));
+        } else if (proto == LLM_PROTO_ANTHROPIC) {
+            info->owned_by = g_strdup("anthropic");
+        } else if (proto == LLM_PROTO_GOOGLE) {
+            info->owned_by = g_strdup("google");
         }
         g_ptr_array_add(list, info);
     }

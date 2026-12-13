@@ -307,6 +307,7 @@ static void composable_profiles(void) {
     g_assert_nonnull(strstr(prompt, "&look <path|url>"));
     g_assert_nonnull(strstr(prompt, ".colosseum/sketchpad/"));
     g_assert_nonnull(strstr(prompt, ".colosseum/tmp/"));
+    g_assert_nonnull(strstr(prompt, "detailed, actionable execution blueprint"));
 
     const char *look_msg = "&status Inspecting UI\n&look .colosseum/tmp/shot.png detail=high\n&end\n";
     Batch *b = protocol_parse_with_profile(look_msg, strlen(look_msg), COMPLETE, def);
@@ -407,7 +408,12 @@ static void config_persistence(void) {
     g_unsetenv("OPENAI_BASE_URL");
     g_unsetenv("COLOSSEUM_API_KEY");
     g_unsetenv("OPENAI_API_KEY");
-    g_unsetenv("TOKENHARBOR_API_KEY");
+    g_unsetenv("ANTHROPIC_API_KEY");
+    g_unsetenv("ANTHROPIC_BASE_URL");
+    g_unsetenv("GEMINI_API_KEY");
+    g_unsetenv("GOOGLE_API_KEY");
+    g_unsetenv("GEMINI_BASE_URL");
+    g_unsetenv("GOOGLE_BASE_URL");
     g_unsetenv("COLOSSEUM_MODEL");
     g_unsetenv("COLOSSEUM_EFFORT");
 
@@ -442,22 +448,47 @@ static void config_persistence(void) {
     g_assert_cmpuint(reloaded->recent_models->len, ==, 1);
     g_assert_cmpuint(reloaded->providers->len, ==, 1);
 
-    // Multi-provider add, switch, delete & persistence
-    ProviderConfig *p2 = config_upsert_provider(reloaded, NULL, "LocalOllama",
-                                                "http://localhost:11434/v1", "", "qwen2.5-coder");
+    // Multi-provider add, switch, delete & persistence (including Anthropic & Google auto-detect)
+    ProviderConfig *p2 = config_upsert_provider(reloaded, NULL, NULL,
+                                                "https://api.anthropic.com/v1/messages",
+                                                "sk-ant-test", "claude-sonnet-4-6");
     g_assert_nonnull(p2);
+    g_assert_cmpstr(p2->name, ==, "Anthropic");
+    g_assert_cmpstr(p2->kind, ==, "anthropic");
+    g_assert_cmpstr(p2->base_url, ==, "https://api.anthropic.com/v1");
     g_assert_cmpuint(reloaded->providers->len, ==, 2);
     g_assert_true(config_select_provider(reloaded, p2->id));
-    g_assert_cmpstr(reloaded->base_url, ==, "http://localhost:11434/v1");
-    g_assert_cmpstr(reloaded->model, ==, "qwen2.5-coder");
+    g_assert_true(config_is_anthropic(reloaded));
+    g_autofree char *ant_chat = config_chat_url(reloaded);
+    g_autofree char *ant_models = config_models_url(reloaded);
+    g_assert_cmpstr(ant_chat, ==, "https://api.anthropic.com/v1/messages");
+    g_assert_cmpstr(ant_models, ==, "https://api.anthropic.com/v1/models?limit=100");
+
+    ProviderConfig *p3 = config_upsert_provider(
+        reloaded, NULL, NULL, "https://generativelanguage.googleapis.com/v1beta", "AIza-test",
+        "gemini-2.5-pro");
+    g_assert_nonnull(p3);
+    g_assert_cmpstr(p3->name, ==, "Google");
+    g_assert_cmpstr(p3->kind, ==, "google");
+    g_assert_true(config_select_provider(reloaded, p3->id));
+    g_assert_true(config_is_google(reloaded));
+    g_autofree char *gem_chat = config_chat_url(reloaded);
+    g_autofree char *gem_models = config_models_url(reloaded);
+    g_assert_cmpstr(
+        gem_chat, ==,
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse");
+    g_assert_cmpstr(gem_models, ==,
+                    "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200");
+
     g_assert_true(config_save(reloaded, &err));
     config_free(reloaded);
 
     ColoConfig *reloaded2 = config_load();
-    g_assert_cmpuint(reloaded2->providers->len, ==, 2);
-    g_assert_cmpstr(reloaded2->base_url, ==, "http://localhost:11434/v1");
-    g_assert_cmpstr(reloaded2->model, ==, "qwen2.5-coder");
-    g_assert_true(config_delete_provider(reloaded2, "localollama"));
+    g_assert_cmpuint(reloaded2->providers->len, ==, 3);
+    g_assert_true(config_is_google(reloaded2));
+    g_assert_cmpstr(reloaded2->model, ==, "gemini-2.5-pro");
+    g_assert_true(config_delete_provider(reloaded2, "google"));
+    g_assert_true(config_delete_provider(reloaded2, "anthropic"));
     g_assert_cmpuint(reloaded2->providers->len, ==, 1);
     g_assert_cmpstr(reloaded2->base_url, ==, "https://example.test/v1");
     config_free(reloaded2);
@@ -2152,8 +2183,8 @@ static void llm_thinking_unsupported_fallback(void) {
 
     ColoConfig *cfg = g_new0(ColoConfig, 1);
     cfg->base_url = g_strdup_printf("http://127.0.0.1:%d/v1", srv.port);
-    cfg->api_key = g_strdup("ollama");
-    cfg->model = g_strdup("gemma3:270m");
+    cfg->api_key = g_strdup("local-key");
+    cfg->model = g_strdup("local-small-model");
     cfg->effort = g_strdup("low");
     cfg->max_tokens = 4096;
 
@@ -2185,6 +2216,224 @@ static void llm_thinking_unsupported_fallback(void) {
     test_sock_close(fd);
 }
 
+typedef struct {
+    test_sock_t listen_fd;
+    int port;
+    volatile gint stop;
+    volatile gint ant_chat_ok;
+    volatile gint ant_models_ok;
+    volatile gint goo_chat_ok;
+    volatile gint goo_models_ok;
+    GThread *thread;
+} MockNativeApisServer;
+
+static gpointer mock_native_apis_thread(gpointer data) {
+    MockNativeApisServer *srv = data;
+    while (!g_atomic_int_get(&srv->stop)) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(srv->listen_fd, &rfds);
+        struct timeval tv = {.tv_sec = 0, .tv_usec = 50000};
+        if (select((int)(srv->listen_fd + 1), &rfds, NULL, NULL, &tv) <= 0) {
+            continue;
+        }
+        test_sock_t cfd = accept(srv->listen_fd, NULL, NULL);
+        if (cfd == TEST_INVALID_SOCK) {
+            continue;
+        }
+        char buf[16384];
+        size_t used = 0;
+        size_t need_total = 0;
+        while (used < sizeof(buf) - 1) {
+            int n = recv(cfd, buf + used, (int)(sizeof(buf) - 1 - used), 0);
+            if (n <= 0) {
+                break;
+            }
+            used += (size_t)n;
+            buf[used] = '\0';
+            char *hdr_end = strstr(buf, "\r\n\r\n");
+            if (hdr_end) {
+                if (need_total == 0) {
+                    size_t hlen = (size_t)(hdr_end - buf) + 4;
+                    size_t clen = 0;
+                    const char *cl = strstr(buf, "Content-Length:");
+                    if (!cl) {
+                        cl = strstr(buf, "content-length:");
+                    }
+                    if (cl && cl < hdr_end) {
+                        clen = (size_t)strtoul(cl + 15, NULL, 10);
+                    }
+                    need_total = hlen + clen;
+                }
+                if (used >= need_total) {
+                    break;
+                }
+            }
+        }
+        buf[used] = '\0';
+        g_autofree char *low = g_ascii_strdown(buf, -1);
+
+        if (g_str_has_prefix(buf, "POST /v1/messages ")) {
+            if (strstr(low, "x-api-key: sk-ant-mock") &&
+                strstr(low, "anthropic-version: 2023-06-01") &&
+                strstr(buf, "\"thinking\"") && strstr(buf, "\"cache_control\"")) {
+                g_atomic_int_inc(&srv->ant_chat_ok);
+            }
+            const char *sse =
+                "event: message_start\n"
+                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":40,\"output_tokens\":0}}}\n\n"
+                "event: content_block_delta\n"
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Anthropic thinking\"}}\n\n"
+                "event: content_block_delta\n"
+                "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"&say ANT_OK\\n&end\"}}\n\n"
+                "event: message_delta\n"
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":25}}\n\n"
+                "event: message_stop\n"
+                "data: {\"type\":\"message_stop\"}\n\n";
+            g_autofree char *resp = g_strdup_printf(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                strlen(sse), sse);
+            (void)send(cfd, resp, (int)strlen(resp), 0);
+        } else if (g_str_has_prefix(buf, "GET /v1/models")) {
+            if (strstr(low, "x-api-key: sk-ant-mock") &&
+                strstr(low, "anthropic-version: 2023-06-01")) {
+                g_atomic_int_inc(&srv->ant_models_ok);
+            }
+            const char *body =
+                "{\"data\":[{\"id\":\"claude-sonnet-4-6\",\"display_name\":\"Claude Sonnet 4.6\"}]}";
+            g_autofree char *resp = g_strdup_printf(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                strlen(body), body);
+            (void)send(cfd, resp, (int)strlen(resp), 0);
+        } else if (g_str_has_prefix(buf, "POST /v1beta/models/gemini-2.5-pro:streamGenerateContent")) {
+            if (strstr(low, "x-goog-api-key: aiza-mock") &&
+                strstr(buf, "\"systemInstruction\"") && strstr(buf, "\"thinkingConfig\"")) {
+                g_atomic_int_inc(&srv->goo_chat_ok);
+            }
+            const char *sse =
+                "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Gemini thinking\",\"thought\":true}]}}]}\n\n"
+                "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"&say GOO_OK\\n&end\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":120,\"candidatesTokenCount\":18,\"totalTokenCount\":138,\"cachedContentTokenCount\":30,\"thoughtsTokenCount\":9}}\n\n";
+            g_autofree char *resp = g_strdup_printf(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                strlen(sse), sse);
+            (void)send(cfd, resp, (int)strlen(resp), 0);
+        } else if (g_str_has_prefix(buf, "GET /v1beta/models")) {
+            if (strstr(low, "x-goog-api-key: aiza-mock")) {
+                g_atomic_int_inc(&srv->goo_models_ok);
+            }
+            const char *body =
+                "{\"models\":["
+                "{\"name\":\"models/gemini-2.5-pro\",\"displayName\":\"Gemini 2.5 Pro\",\"supportedGenerationMethods\":[\"generateContent\"]},"
+                "{\"name\":\"models/text-embedding-004\",\"displayName\":\"Embedding\",\"supportedGenerationMethods\":[\"embedContent\"]}"
+                "]}";
+            g_autofree char *resp = g_strdup_printf(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                strlen(body), body);
+            (void)send(cfd, resp, (int)strlen(resp), 0);
+        } else {
+            const char *nf = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            (void)send(cfd, nf, (int)strlen(nf), 0);
+        }
+        test_sock_close(cfd);
+    }
+    return NULL;
+}
+
+static void llm_anthropic_and_google_native(void) {
+    test_sock_t fd = socket(AF_INET, SOCK_STREAM, 0);
+    g_assert_true(fd != TEST_INVALID_SOCK);
+    int opt = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof opt);
+    struct sockaddr_in addr = {.sin_family = AF_INET,
+                               .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+                               .sin_port = 0};
+    g_assert_cmpint(bind(fd, (struct sockaddr *)&addr, sizeof addr), ==, 0);
+    socklen_t alen = sizeof addr;
+    g_assert_cmpint(getsockname(fd, (struct sockaddr *)&addr, &alen), ==, 0);
+    g_assert_cmpint(listen(fd, 8), ==, 0);
+
+    MockNativeApisServer srv = {.listen_fd = fd, .port = ntohs(addr.sin_port)};
+    srv.thread = g_thread_new("mock-native-apis", mock_native_apis_thread, &srv);
+
+    GPtrArray *msgs = g_ptr_array_new_with_free_func(llm_message_free);
+    g_ptr_array_add(msgs, llm_message_new("system", "You are Colosseum."));
+    g_ptr_array_add(msgs, llm_message_new("user", "Hello"));
+
+    // 1. Anthropic Messages API streaming + models
+    ColoConfig *ant = g_new0(ColoConfig, 1);
+    ant->provider_kind = g_strdup("anthropic");
+    ant->base_url = g_strdup_printf("http://127.0.0.1:%d/v1", srv.port);
+    ant->api_key = g_strdup("sk-ant-mock");
+    ant->model = g_strdup("claude-sonnet-4-6");
+    ant->effort = g_strdup("low");
+    ant->max_tokens = 8192;
+
+    LlmResponse *ar = llm_chat_stream(ant, msgs, "k1", NULL);
+    g_assert_nonnull(ar);
+    g_assert_null(ar->error);
+    g_assert_cmpstr(ar->content, ==, "&say ANT_OK\n&end");
+    g_assert_cmpstr(ar->reasoning, ==, "Anthropic thinking");
+    g_assert_cmpint(ar->finish, ==, COMPLETE);
+    g_assert_cmpint(ar->usage.prompt_tokens, ==, 140);
+    g_assert_cmpint(ar->usage.cached_tokens, ==, 40);
+    g_assert_cmpint(ar->usage.completion_tokens, ==, 25);
+    g_assert_cmpint(g_atomic_int_get(&srv.ant_chat_ok), ==, 1);
+    llm_response_free(ar);
+
+    GPtrArray *amods = NULL;
+    g_autofree char *aerr = NULL;
+    g_assert_true(llm_fetch_models(ant, &amods, &aerr));
+    g_assert_cmpuint(amods->len, ==, 1);
+    LlmModelInfo *am0 = amods->pdata[0];
+    g_assert_cmpstr(am0->id, ==, "claude-sonnet-4-6");
+    g_assert_cmpstr(am0->owned_by, ==, "anthropic");
+    g_assert_cmpint(g_atomic_int_get(&srv.ant_models_ok), ==, 1);
+    g_ptr_array_unref(amods);
+    config_free(ant);
+
+    // 2. Google Gemini API streaming + models
+    ColoConfig *goo = g_new0(ColoConfig, 1);
+    goo->provider_kind = g_strdup("google");
+    goo->base_url = g_strdup_printf("http://127.0.0.1:%d/v1beta", srv.port);
+    goo->api_key = g_strdup("AIza-mock");
+    goo->model = g_strdup("gemini-2.5-pro");
+    goo->effort = g_strdup("low");
+    goo->max_tokens = 8192;
+
+    LlmResponse *gr = llm_chat_stream(goo, msgs, "k2", NULL);
+    g_assert_nonnull(gr);
+    g_assert_null(gr->error);
+    g_assert_cmpstr(gr->content, ==, "&say GOO_OK\n&end");
+    g_assert_cmpstr(gr->reasoning, ==, "Gemini thinking");
+    g_assert_cmpint(gr->finish, ==, COMPLETE);
+    g_assert_cmpint(gr->usage.prompt_tokens, ==, 120);
+    g_assert_cmpint(gr->usage.cached_tokens, ==, 30);
+    g_assert_cmpint(gr->usage.completion_tokens, ==, 18);
+    g_assert_cmpint(gr->usage.reasoning_tokens, ==, 9);
+    g_assert_cmpint(g_atomic_int_get(&srv.goo_chat_ok), ==, 1);
+    llm_response_free(gr);
+
+    GPtrArray *gmods = NULL;
+    g_autofree char *gerr = NULL;
+    g_assert_true(llm_fetch_models(goo, &gmods, &gerr));
+    g_assert_cmpuint(gmods->len, ==, 1);
+    LlmModelInfo *gm0 = gmods->pdata[0];
+    g_assert_cmpstr(gm0->id, ==, "gemini-2.5-pro");
+    g_assert_cmpstr(gm0->owned_by, ==, "google");
+    g_assert_cmpint(g_atomic_int_get(&srv.goo_models_ok), ==, 1);
+    g_ptr_array_unref(gmods);
+    config_free(goo);
+
+    g_ptr_array_unref(msgs);
+    g_atomic_int_set(&srv.stop, 1);
+    g_thread_join(srv.thread);
+    test_sock_close(fd);
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -2200,6 +2449,7 @@ int main(int argc, char **argv) {
     g_test_add_func("/config/persistence", config_persistence);
     g_test_add_func("/llm/error-classification", llm_error_classification);
     g_test_add_func("/llm/thinking-unsupported-fallback", llm_thinking_unsupported_fallback);
+    g_test_add_func("/llm/anthropic-and-google-native", llm_anthropic_and_google_native);
     g_test_add_func("/gladius/config-and-profile", gladius_config_and_profile);
     g_test_add_func("/gladius/prompt-and-errors", gladius_prompt_and_errors);
     g_test_add_func("/gladius/native-http-and-undo", gladius_native_http_and_undo);

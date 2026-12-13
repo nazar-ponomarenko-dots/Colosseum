@@ -255,22 +255,30 @@ static ot_status loop(UI *u) {
             }
         }
 #endif
-        if (resized) {
-            resized = 0;
-            u->selected = (TextSelection){0};
-            u->grabbing = false;
+        if (resized && phase == OT_TERMINAL_ACTIVE) {
+            int old_w = c->w, old_h = c->h;
             dimensions(c);
-            if ((err = ot_session_resize_renderer(c->ctx, &c->session, c->w, c->h))) {
+            err = ot_session_resize_renderer(c->ctx, &c->session, c->w, c->h);
+            if (err == OT_OUTPUT_BUSY) {
+                c->w = old_w;
+                c->h = old_h;
+                err = OT_OK;
+            } else if (err) {
                 return err;
+            } else {
+                resized = 0;
+                u->selected = (TextSelection){0};
+                u->grabbing = false;
+                if ((err = ot_buffer_resize(c->ctx, &c->buffer, c->w, c->h))) {
+                    return err;
+                }
+                if (c->px_w > 0 && c->px_h > 0) {
+                    ot_session_set_image_resolution(c->ctx, &c->session, (uint32_t)c->w,
+                                                    (uint32_t)c->h, (uint32_t)c->px_w,
+                                                    (uint32_t)c->px_h);
+                }
+                u->dirty = true;
             }
-            if ((err = ot_buffer_resize(c->ctx, &c->buffer, c->w, c->h))) {
-                return err;
-            }
-            if (c->px_w > 0 && c->px_h > 0) {
-                ot_session_set_image_resolution(c->ctx, &c->session, (uint32_t)c->w, (uint32_t)c->h,
-                                                (uint32_t)c->px_w, (uint32_t)c->px_h);
-            }
-            u->dirty = true;
         }
         if (!u->closing) {
             work_tick(u, now);
@@ -381,7 +389,7 @@ static ot_status loop(UI *u) {
         if (input_deadline) {
             wait = MIN(wait, 20);
         }
-        if (phase != OT_TERMINAL_ACTIVE || result.status == OT_PUMP_AGAIN || u->dirty) {
+        if (phase != OT_TERMINAL_ACTIVE || result.status == OT_PUMP_AGAIN || u->dirty || resized) {
             wait = 1;
         }
 #ifdef _WIN32
@@ -391,8 +399,8 @@ static ot_status loop(UI *u) {
             return OT_OUTPUT_FAILED;
         }
         if (wr == WAIT_OBJECT_0) {
-            // Drain any non-key console events (window resize, focus, menu) so ReadFile never
-            // blocks waiting for VT bytes when only a resize/focus record woke WaitForSingleObject.
+            // Drain any non-key console events (window resize, focus, menu, key-up, bare modifiers)
+            // so ReadFile never blocks waiting for VT bytes when no readable key woke us.
             bool have_key = false;
             for (;;) {
                 INPUT_RECORD rec;
@@ -401,8 +409,20 @@ static ot_status loop(UI *u) {
                     break;
                 }
                 if (rec.EventType == KEY_EVENT) {
-                    have_key = true;
-                    break;
+                    const KEY_EVENT_RECORD *ke = &rec.Event.KeyEvent;
+                    bool is_mod = ke->uChar.UnicodeChar == 0 &&
+                                  (ke->wVirtualKeyCode == VK_SHIFT ||
+                                   ke->wVirtualKeyCode == VK_CONTROL ||
+                                   ke->wVirtualKeyCode == VK_MENU ||
+                                   ke->wVirtualKeyCode == VK_LWIN ||
+                                   ke->wVirtualKeyCode == VK_RWIN ||
+                                   ke->wVirtualKeyCode == VK_CAPITAL ||
+                                   ke->wVirtualKeyCode == VK_NUMLOCK ||
+                                   ke->wVirtualKeyCode == VK_SCROLL);
+                    if (ke->bKeyDown && !is_mod) {
+                        have_key = true;
+                        break;
+                    }
                 }
                 if (rec.EventType == WINDOW_BUFFER_SIZE_EVENT) {
                     resized = 1;
@@ -518,6 +538,7 @@ int run_tui(Session *session, ColoConfig *config, ProtocolProfile *profile, bool
             .select_lines = g_array_new(false, false, sizeof(SelectLine)),
             .project = g_filename_display_name(name)};
     g_array_set_clear_func(u.visible_images, clear_visible_image);
+    u.gladius_available = gladius_is_available(config);
     u.canvas.theme = u.saved_theme = theme_load();
     refresh(&u);
     ot_status err = start(&u.canvas);
@@ -587,6 +608,7 @@ int run_tui(Session *session, ColoConfig *config, ProtocolProfile *profile, bool
     g_free(u.pending_delete_provider);
     g_byte_array_unref(u.paste);
     g_free(u.todo);
+    g_free(u.plan);
     g_free(u.status);
     g_free(u.live_say);
     g_free(u.live_reasoning);

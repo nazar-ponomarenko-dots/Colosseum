@@ -30,12 +30,30 @@ static char *normalize_base_url(const char *url) {
     while (len > 0 && s[len - 1] == '/') {
         s[--len] = '\0';
     }
-    const char *suffix = "/chat/completions";
-    size_t slen = strlen(suffix);
-    if (len > slen && !strcmp(s + len - slen, suffix)) {
-        s[len - slen] = '\0';
+    const char *suffixes[] = {"/chat/completions", "/messages"};
+    for (size_t i = 0; i < G_N_ELEMENTS(suffixes); i++) {
+        size_t slen = strlen(suffixes[i]);
+        if (len > slen && !strcmp(s + len - slen, suffixes[i])) {
+            s[len - slen] = '\0';
+            len -= slen;
+            break;
+        }
     }
     return s;
+}
+
+const char *config_detect_provider_kind(const char *base_url) {
+    if (!base_url || !*base_url) {
+        return "openai";
+    }
+    g_autofree char *low = g_ascii_strdown(base_url, -1);
+    if (strstr(low, "api.anthropic.com")) {
+        return "anthropic";
+    }
+    if (strstr(low, "generativelanguage.googleapis.com") && !strstr(low, "/openai")) {
+        return "google";
+    }
+    return "openai";
 }
 
 static void provider_free(gpointer data) {
@@ -113,20 +131,11 @@ static char *guess_provider_name(const char *url) {
     if (strstr(low, "api.openai.com")) {
         return g_strdup("OpenAI");
     }
-    if (strstr(low, "openrouter.ai")) {
-        return g_strdup("OpenRouter");
+    if (strstr(low, "api.anthropic.com")) {
+        return g_strdup("Anthropic");
     }
-    if (strstr(low, "tokenharbor.ai")) {
-        return g_strdup("TokenHarbor");
-    }
-    if (strstr(low, "api.deepseek.com")) {
-        return g_strdup("DeepSeek");
-    }
-    if (strstr(low, "api.groq.com")) {
-        return g_strdup("Groq");
-    }
-    if (strstr(low, "11434")) {
-        return g_strdup("Ollama");
+    if (strstr(low, "generativelanguage.googleapis.com")) {
+        return g_strdup("Google");
     }
     if (strstr(low, "localhost") || strstr(low, "127.0.0.1")) {
         return g_strdup("Local");
@@ -246,7 +255,7 @@ ProviderConfig *config_upsert_provider(ColoConfig *cfg, const char *id, const ch
     if (!p) {
         p = g_new0(ProviderConfig, 1);
         p->id = (id && *id) ? g_strdup(id) : slugify_unique(cfg, clean_name);
-        p->kind = g_strdup("openai");
+        p->kind = g_strdup(config_detect_provider_kind(norm_url));
         p->model_explore = g_strdup("");
         p->model_work = g_strdup("");
         p->model_review = g_strdup("");
@@ -257,7 +266,10 @@ ProviderConfig *config_upsert_provider(ColoConfig *cfg, const char *id, const ch
         g_ptr_array_add(cfg->providers, p);
     } else if (!p->kind || !*p->kind) {
         g_free(p->kind);
-        p->kind = g_strdup("openai");
+        p->kind = g_strdup(config_detect_provider_kind(norm_url));
+    } else if (!g_str_equal(p->kind, "gladius") && g_strcmp0(p->base_url, norm_url) != 0) {
+        g_free(p->kind);
+        p->kind = g_strdup(config_detect_provider_kind(norm_url));
     }
     g_free(p->name);
     p->name = g_strdup(clean_name);
@@ -414,6 +426,22 @@ ColoConfig *config_load(void) {
                                           gbin ? gbin : "", gacc ? gacc : "", gauto);
             } else {
                 p = config_upsert_provider(cfg, pid, name, url, key, model ? model : "");
+                if (p && kind && *kind) {
+                    if (g_ascii_strcasecmp(kind, "anthropic") == 0) {
+                        g_free(p->kind);
+                        p->kind = g_strdup("anthropic");
+                    } else if (g_ascii_strcasecmp(kind, "google") == 0 ||
+                               g_ascii_strcasecmp(kind, "gemini") == 0) {
+                        g_free(p->kind);
+                        p->kind = g_strdup("google");
+                    } else if (g_ascii_strcasecmp(kind, "openai") == 0) {
+                        g_free(p->kind);
+                        p->kind = g_strdup("openai");
+                    }
+                    if (cfg->active_provider && g_str_equal(cfg->active_provider, p->id)) {
+                        sync_from_active(cfg);
+                    }
+                }
             }
             if (p) {
                 g_autofree char *me = g_key_file_get_string(kf, *g, "model_explore", NULL);
@@ -529,11 +557,47 @@ ColoConfig *config_load(void) {
         if (!env_key || !*env_key) {
             env_key = g_getenv("OPENAI_API_KEY");
         }
-        if (!env_key || !*env_key) {
-            env_key = g_getenv("TOKENHARBOR_API_KEY");
-        }
         if (env_key && *env_key) {
             config_set_api_key(cfg, env_key);
+        }
+    }
+    // Native Anthropic / Google env auto-setup when no provider URL is configured yet.
+    if (!*cfg->base_url && !*cfg->api_key) {
+        const char *ant_key = g_getenv("ANTHROPIC_API_KEY");
+        const char *gem_key = g_getenv("GEMINI_API_KEY");
+        if (!gem_key || !*gem_key) {
+            gem_key = g_getenv("GOOGLE_API_KEY");
+        }
+        if (ant_key && *ant_key) {
+            const char *ant_url = g_getenv("ANTHROPIC_BASE_URL");
+            config_set_base_url(cfg, (ant_url && *ant_url) ? ant_url : "https://api.anthropic.com/v1");
+            config_set_provider_kind(cfg, "anthropic");
+            config_set_api_key(cfg, ant_key);
+        } else if (gem_key && *gem_key) {
+            const char *gem_url = g_getenv("GEMINI_BASE_URL");
+            if (!gem_url || !*gem_url) {
+                gem_url = g_getenv("GOOGLE_BASE_URL");
+            }
+            config_set_base_url(cfg, (gem_url && *gem_url)
+                                         ? gem_url
+                                         : "https://generativelanguage.googleapis.com/v1beta");
+            config_set_provider_kind(cfg, "google");
+            config_set_api_key(cfg, gem_key);
+        }
+    } else if (*cfg->base_url && !*cfg->api_key) {
+        if (config_is_anthropic(cfg)) {
+            const char *ant_key = g_getenv("ANTHROPIC_API_KEY");
+            if (ant_key && *ant_key) {
+                config_set_api_key(cfg, ant_key);
+            }
+        } else if (config_is_google(cfg)) {
+            const char *gem_key = g_getenv("GEMINI_API_KEY");
+            if (!gem_key || !*gem_key) {
+                gem_key = g_getenv("GOOGLE_API_KEY");
+            }
+            if (gem_key && *gem_key) {
+                config_set_api_key(cfg, gem_key);
+            }
         }
     }
     const char *env_model = g_getenv("COLOSSEUM_MODEL");
@@ -716,10 +780,39 @@ void config_set_base_url(ColoConfig *cfg, const char *url) {
         ProviderConfig *p = ensure_active_provider(cfg);
         g_free(p->base_url);
         p->base_url = g_strdup(cfg->base_url);
+        if (!p->kind || !g_str_equal(p->kind, "gladius")) {
+            const char *detected = config_detect_provider_kind(cfg->base_url);
+            g_free(p->kind);
+            p->kind = g_strdup(detected);
+            g_free(cfg->provider_kind);
+            cfg->provider_kind = g_strdup(detected);
+        }
         if (g_str_equal(p->name, "Default")) {
             g_free(p->name);
             p->name = guess_provider_name(p->base_url);
         }
+    }
+}
+
+void config_set_provider_kind(ColoConfig *cfg, const char *kind) {
+    if (!cfg || !kind || !*kind) {
+        return;
+    }
+    const char *norm = "openai";
+    if (g_ascii_strcasecmp(kind, "anthropic") == 0) {
+        norm = "anthropic";
+    } else if (g_ascii_strcasecmp(kind, "google") == 0 ||
+               g_ascii_strcasecmp(kind, "gemini") == 0) {
+        norm = "google";
+    } else if (g_ascii_strcasecmp(kind, "gladius") == 0) {
+        norm = "gladius";
+    }
+    g_free(cfg->provider_kind);
+    cfg->provider_kind = g_strdup(norm);
+    ProviderConfig *p = config_active_provider(cfg);
+    if (p) {
+        g_free(p->kind);
+        p->kind = g_strdup(norm);
     }
 }
 
@@ -983,6 +1076,14 @@ void config_set_gladius_account(ColoConfig *cfg, const char *account) {
     }
 }
 
+bool config_is_anthropic(const ColoConfig *cfg) {
+    return cfg && cfg->provider_kind && g_str_equal(cfg->provider_kind, "anthropic");
+}
+
+bool config_is_google(const ColoConfig *cfg) {
+    return cfg && cfg->provider_kind && g_str_equal(cfg->provider_kind, "google");
+}
+
 bool config_is_gladius(const ColoConfig *cfg) {
     return cfg && cfg->provider_kind && g_str_equal(cfg->provider_kind, "gladius");
 }
@@ -1001,12 +1102,42 @@ char *config_chat_url(const ColoConfig *cfg) {
     if (!cfg || !cfg->base_url || !*cfg->base_url) {
         return NULL;
     }
+    if (config_is_anthropic(cfg)) {
+        return strstr(cfg->base_url, "/v1")
+                   ? g_strdup_printf("%s/messages", cfg->base_url)
+                   : g_strdup_printf("%s/v1/messages", cfg->base_url);
+    }
+    if (config_is_google(cfg)) {
+        if (!cfg->model || !*cfg->model) {
+            return NULL;
+        }
+        const char *m = cfg->model;
+        if (g_str_has_prefix(m, "models/")) {
+            m += 7;
+        }
+        g_autofree char *esc = g_uri_escape_string(m, "-._~", FALSE);
+        return strstr(cfg->base_url, "/v1")
+                   ? g_strdup_printf("%s/models/%s:streamGenerateContent?alt=sse", cfg->base_url,
+                                     esc)
+                   : g_strdup_printf("%s/v1beta/models/%s:streamGenerateContent?alt=sse",
+                                     cfg->base_url, esc);
+    }
     return g_strdup_printf("%s/chat/completions", cfg->base_url);
 }
 
 char *config_models_url(const ColoConfig *cfg) {
     if (!cfg || !cfg->base_url || !*cfg->base_url) {
         return NULL;
+    }
+    if (config_is_anthropic(cfg)) {
+        return strstr(cfg->base_url, "/v1")
+                   ? g_strdup_printf("%s/models?limit=100", cfg->base_url)
+                   : g_strdup_printf("%s/v1/models?limit=100", cfg->base_url);
+    }
+    if (config_is_google(cfg)) {
+        return strstr(cfg->base_url, "/v1")
+                   ? g_strdup_printf("%s/models?pageSize=200", cfg->base_url)
+                   : g_strdup_printf("%s/v1beta/models?pageSize=200", cfg->base_url);
     }
     return g_strdup_printf("%s/models", cfg->base_url);
 }

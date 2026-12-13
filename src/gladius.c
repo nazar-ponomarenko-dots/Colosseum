@@ -174,6 +174,22 @@ char *gladius_find_binary(const ColoConfig *cfg) {
     return NULL;
 }
 
+bool gladius_is_available(const ColoConfig *cfg) {
+    if (cfg) {
+        if (config_is_gladius(cfg)) {
+            return true;
+        }
+        for (guint i = 0; cfg->providers && i < cfg->providers->len; i++) {
+            ProviderConfig *p = cfg->providers->pdata[i];
+            if (p->kind && g_ascii_strcasecmp(p->kind, "gladius") == 0) {
+                return true;
+            }
+        }
+    }
+    g_autofree char *bin = gladius_find_binary(cfg);
+    return bin != NULL;
+}
+
 static char *generate_random_token(void) {
     GString *s = g_string_sized_new(32);
     unsigned char buf[16];
