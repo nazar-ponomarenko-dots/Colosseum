@@ -960,7 +960,7 @@ def keyboard_only_workflow(exe, root, env):
         os.write(master, b'\x1b2')  # Alt+2 preset -> Anthropic
         until('api.anthropic.com')
         os.write(master, b'\x1b3')  # Alt+3 preset -> Google
-        until('generativelanguage.googleapis.com')
+        until('googleapis.com/v1beta')
         os.write(master, b'\x1b[Z')  # Shift+Tab -> previous field (URL)
         os.write(master, b'\x03')    # Ctrl+C clears URL field
         os.write(master, b'http://127.0.0.1:1/v1\r')  # Save -> opens /model without hitting external network
