@@ -188,6 +188,15 @@ ToolContext *tool_context_new(int root_fd, const char *root_path) {
             *p = '/';
         }
     }
+    if (tc->root_path[0] == '/' && g_ascii_isalpha(tc->root_path[1]) &&
+        (tc->root_path[2] == '/' || tc->root_path[2] == '\0')) {
+        char *conv = g_strdup_printf("%c:%s", g_ascii_toupper(tc->root_path[1]),
+                                     tc->root_path[2] ? tc->root_path + 2 : "/");
+        g_free(tc->root_path);
+        tc->root_path = conv;
+    } else if (g_ascii_isalpha(tc->root_path[0]) && tc->root_path[1] == ':') {
+        tc->root_path[0] = (char)g_ascii_toupper(tc->root_path[0]);
+    }
     size_t rlen = strlen(tc->root_path);
     while (rlen > 3 && tc->root_path[rlen - 1] == '/') {
         tc->root_path[--rlen] = '\0';
@@ -630,7 +639,13 @@ static char *normalize_abs_path(const char *abs_in) {
     char drive[3] = {0};
 #ifdef _WIN32
     if (g_ascii_isalpha(abs_in[0]) && abs_in[1] == ':') {
-        drive[0] = abs_in[0];
+        drive[0] = (char)g_ascii_toupper(abs_in[0]);
+        drive[1] = ':';
+        rest = abs_in + 2;
+    } else if ((abs_in[0] == '/' || abs_in[0] == '\\') && g_ascii_isalpha(abs_in[1]) &&
+               (abs_in[2] == '/' || abs_in[2] == '\\' || abs_in[2] == '\0')) {
+        // Translate MSYS2 / Git Bash `/c/Users/...` -> `C:/Users/...` to match bash.exe.
+        drive[0] = (char)g_ascii_toupper(abs_in[1]);
         drive[1] = ':';
         rest = abs_in + 2;
     }

@@ -237,10 +237,11 @@ char *prompt_build(const ProtocolProfile *p) {
         if (has_fs) {
             g_string_append(
                 out,
-                "- **Read once; do not loop:** Read existing files with `&read` before editing or "
-                "overwriting. Do not re-read unchanged files unless unsure of exact lines, "
-                "modified by shell, or on `§err stale`. Narrow large files (>300 lines) with "
-                "`&grep mode=files` and line ranges.\n"
+                "- **Read once; do not loop:** Read pre-existing files with `&read` before editing "
+                "or overwriting. Files you already read, wrote, or edited in this session stay "
+                "tracked automatically — do NOT re-read them just to avoid `§err stale` unless "
+                "they were modified by shell, you are unsure of exact lines, or you hit `§err "
+                "stale`. Narrow large files (>300 lines) with `&grep mode=files` and line ranges.\n"
                 "- **Paths:** Relative to `cwd` (preferred for project files) or absolute paths (`~/` expanded).\n"
                 "- **Code style & comments:** Match surrounding conventions and comment density; "
                 "add comments sparingly, only for non-obvious behavior.\n");

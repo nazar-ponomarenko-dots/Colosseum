@@ -580,6 +580,48 @@ static void tools_suite(void) {
     g_assert_true(g_str_has_prefix(ti->url, "data:image/png;base64,"));
     g_assert_cmpstr(ti->detail, ==, "high");
 
+    // 8. &write tracks hash so subsequent &edit/&write need no &read (and Windows MSYS /c/... paths normalize).
+    Block wr_blk = {.name = "write", .argument = "fresh.txt", .body = g_string_new("one\ntwo\n")};
+    g_autofree char *w1 = tool_execute(tc, &wr_blk, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    Block ed2_blk = {.name = "edit",
+                     .argument = "fresh.txt",
+                     .body = g_string_new("&search\ntwo\n&replace\nTWO")};
+    g_autofree char *ed2_res = tool_execute(tc, &ed2_blk, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(ed2_res);
+    g_string_free(wr_blk.body, true);
+    g_string_free(ed2_blk.body, true);
+#ifdef _WIN32
+    if (g_ascii_isalpha(dir[0]) && dir[1] == ':') {
+        g_autofree char *rest_slash = g_strdup(dir + 2);
+        for (char *p = rest_slash; *p; p++) {
+            if (*p == '\\') {
+                *p = '/';
+            }
+        }
+        g_autofree char *msys_path =
+            g_strdup_printf("/%c%s/msys_test.txt", g_ascii_tolower(dir[0]), rest_slash);
+        g_autofree char *win_low_path =
+            g_strdup_printf("%c:%s/msys_test.txt", g_ascii_tolower(dir[0]), rest_slash);
+        g_autofree char *real_path = g_build_filename(dir, "msys_test.txt", NULL);
+        Block mw = {.name = "write", .argument = msys_path, .body = g_string_new("hello\nworld\n")};
+        g_autofree char *mwr = tool_execute(tc, &mw, &kind);
+        g_assert_cmpstr(kind, ==, "out");
+        g_assert_true(g_file_test(real_path, G_FILE_TEST_IS_REGULAR));
+        Block me = {.name = "edit",
+                    .argument = win_low_path,
+                    .body = g_string_new("&search\nworld\n&replace\nMSYS_OK")};
+        g_autofree char *mer = tool_execute(tc, &me, &kind);
+        g_assert_cmpstr(kind, ==, "out");
+        g_autofree char *contents = NULL;
+        g_assert_true(g_file_get_contents(real_path, &contents, NULL, NULL));
+        g_assert_nonnull(strstr(contents, "MSYS_OK"));
+        g_string_free(mw.body, true);
+        g_string_free(me.body, true);
+    }
+#endif
+
     g_string_free(edit_blk.body, true);
     g_string_free(read_blk.body, true);
     g_string_free(find_blk.body, true);

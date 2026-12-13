@@ -134,6 +134,19 @@ static char *expand_tilde(const char *path) {
             return g_strconcat(home, path + 1, NULL);
         }
     }
+#ifdef _WIN32
+    // Normalize MSYS2 / Git Bash drive paths like `/c/Users/...` -> `C:/Users/...`
+    // so &read/&write/&edit agree with MSYS2 bash.exe instead of writing to `C:\c\...`.
+    if ((path[0] == '/' || path[0] == '\\') && g_ascii_isalpha(path[1]) &&
+        (path[2] == '/' || path[2] == '\\' || path[2] == '\0')) {
+        return g_strdup_printf("%c:%s", g_ascii_toupper(path[1]), path[2] ? path + 2 : "/");
+    }
+    if (g_ascii_isalpha(path[0]) && path[1] == ':') {
+        char *out = g_strdup(path);
+        out[0] = (char)g_ascii_toupper(out[0]);
+        return out;
+    }
+#endif
     return g_strdup(path);
 }
 
