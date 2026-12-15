@@ -114,6 +114,7 @@ typedef struct {
     int gladius_last_turn_steps;  // Arena turns used in the latest user prompt
     bool gladius_undone_once;     // Arena allows at most 1 undo on the latest turn
     bool gladius_config_dirty;    // true when a one-shot prepared:* rolled over to frontier
+    bool gladius_active;          // tracks whether profile defaults were synced for Gladius
     char *gladius_pending_notice; // optional §undo notice prepended on next prompt
 } Agent;
 

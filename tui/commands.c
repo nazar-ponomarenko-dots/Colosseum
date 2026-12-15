@@ -1760,6 +1760,8 @@ static void open_page(UI *u, Page page) {
     } else if (page == SUBAGENTS) {
         u->subagent_detail_idx = -1;
         refresh_subagents(u);
+    } else if (page == PACKS) {
+        g_clear_pointer(&u->pack_detail_name, g_free);
     }
     u->scroll = 0;
     g_array_set_size(u->hits, 0);
@@ -2663,15 +2665,7 @@ void submit(UI *u) {
             if (!prof) {
                 notice(u, "No active profile.");
             } else if (!arg || !*arg) {
-                g_autoptr(GString) msg = g_string_new("Packs: ");
-                for (guint i = 0; prof->packs && i < prof->packs->len; i++) {
-                    const PackInfo *pk = prof->packs->pdata[i];
-                    g_string_append_printf(msg, "%s%s[%s%s]", i ? ", " : "", pk->name,
-                                           pk->enabled ? "on" : "off",
-                                           pk->builtin ? "" : ",custom");
-                }
-                g_string_append(msg, " · /packs enable|disable|toggle <name> | reload");
-                notice(u, msg->str);
+                open_page(u, PACKS);
             } else if (g_ascii_strcasecmp(arg, "reload") == 0) {
                 profile_load_default_packs(prof, u->session ? u->session->path : ".");
                 agent_refresh_system_prompt(u->agent);
@@ -2879,6 +2873,113 @@ static bool scroll_mouse(UI *u, ot_input_event e) {
     return true;
 }
 
+static int pack_command_count(const ProtocolProfile *prof, const char *pack_name) {
+    if (!prof || !prof->commands || !pack_name || !*pack_name) {
+        return 0;
+    }
+    int n = 0;
+    for (guint i = 0; i < prof->commands->len; i++) {
+        const CommandSpec *c = prof->commands->pdata[i];
+        if (c->pack_name && g_ascii_strcasecmp(c->pack_name, pack_name) == 0 &&
+            !g_str_equal(c->name, "report")) {
+            n++;
+        }
+    }
+    return n;
+}
+
+static CommandSpec *pack_command_at(const ProtocolProfile *prof, const char *pack_name, int idx) {
+    if (!prof || !prof->commands || !pack_name || !*pack_name || idx < 0) {
+        return NULL;
+    }
+    int n = 0;
+    for (guint i = 0; i < prof->commands->len; i++) {
+        CommandSpec *c = prof->commands->pdata[i];
+        if (c->pack_name && g_ascii_strcasecmp(c->pack_name, pack_name) == 0 &&
+            !g_str_equal(c->name, "report")) {
+            if (n == idx) {
+                return c;
+            }
+            n++;
+        }
+    }
+    return NULL;
+}
+
+static void toggle_pack_item(UI *u) {
+    ProtocolProfile *prof = u->agent ? u->agent->profile : NULL;
+    if (!prof) {
+        return;
+    }
+    if (u->pack_detail_name) {
+        CommandSpec *cmd = pack_command_at(prof, u->pack_detail_name, u->picked);
+        if (!cmd) {
+            return;
+        }
+        bool next_en = !cmd->enabled;
+        profile_set_command_enabled(prof, cmd->name, next_en);
+        agent_refresh_system_prompt(u->agent);
+        PackInfo *pk = profile_find_pack(prof, u->pack_detail_name);
+        if (pk && !pk->builtin && pk->source_path && *pk->source_path) {
+            char serr[128] = {0};
+            profile_save_pack_file(prof, pk->name, pk->source_path, serr, sizeof serr);
+        }
+        u->dirty = true;
+        return;
+    }
+    if (!prof->packs || u->picked < 0 || u->picked >= (int)prof->packs->len) {
+        return;
+    }
+    PackInfo *pk = prof->packs->pdata[u->picked];
+    bool next_en = !pk->enabled;
+    profile_set_pack_enabled(prof, pk->name, next_en);
+    agent_refresh_system_prompt(u->agent);
+    if (pk->builtin) {
+        // Keep global disabled_packs clean for Gladius's default-off vision unless user turns it off
+        // on a non-Gladius provider, and clear it whenever the user explicitly turns a pack on.
+        if (!config_is_gladius(u->config) || !g_str_equal(pk->name, "vision") || next_en) {
+            config_set_pack_disabled(u->config, pk->name, !next_en);
+            config_save(u->config, NULL);
+        }
+    } else if (pk->source_path && *pk->source_path) {
+        char serr[128] = {0};
+        profile_save_pack_file(prof, pk->name, pk->source_path, serr, sizeof serr);
+    }
+    u->dirty = true;
+}
+
+static void open_pack_commands(UI *u, int pack_idx) {
+    ProtocolProfile *prof = u->agent ? u->agent->profile : NULL;
+    if (!prof || !prof->packs || pack_idx < 0 || pack_idx >= (int)prof->packs->len) {
+        return;
+    }
+    PackInfo *pk = prof->packs->pdata[pack_idx];
+    if (pack_command_count(prof, pk->name) == 0) {
+        return;
+    }
+    g_free(u->pack_detail_name);
+    u->pack_detail_name = g_strdup(pk->name);
+    u->picked = 0;
+    u->dirty = true;
+}
+
+static void close_pack_commands(UI *u) {
+    if (!u->pack_detail_name) {
+        return;
+    }
+    g_autofree char *prev = g_steal_pointer(&u->pack_detail_name);
+    u->picked = 0;
+    ProtocolProfile *prof = u->agent ? u->agent->profile : NULL;
+    for (guint i = 0; prof && prof->packs && i < prof->packs->len; i++) {
+        const PackInfo *pk = prof->packs->pdata[i];
+        if (g_ascii_strcasecmp(pk->name, prev) == 0) {
+            u->picked = (int)i;
+            break;
+        }
+    }
+    u->dirty = true;
+}
+
 static void pick(UI *u, int index) {
     int n = 0;
     if (u->page == THEMES) {
@@ -2893,6 +2994,13 @@ static void pick(UI *u, int index) {
         n = (u->config->providers ? (int)u->config->providers->len : 0) + 1; // + Add row
     } else if (u->page == SUBAGENTS) {
         n = u->subagents ? (int)u->subagents->len : 0;
+    } else if (u->page == PACKS) {
+        ProtocolProfile *prof = u->agent ? u->agent->profile : NULL;
+        if (u->pack_detail_name) {
+            n = pack_command_count(prof, u->pack_detail_name);
+        } else {
+            n = (prof && prof->packs) ? (int)prof->packs->len : 0;
+        }
     }
     u->picked = CLAMP(index, 0, MAX(0, n - 1));
     if (u->page == THEMES) {
@@ -3485,6 +3593,8 @@ static void activate_picker_item(UI *u) {
         }
     } else if (u->page == PROVIDERS) {
         activate_provider_pick(u, false);
+    } else if (u->page == PACKS) {
+        toggle_pack_item(u);
     } else if (u->page == MODELS) {
         activate_model_pick(u);
     } else if (u->page == SUBAGENTS && u->subagents && u->subagent_detail_idx < 0 &&
@@ -3555,6 +3665,10 @@ static void modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
         return;
     }
     if (code == OT_INPUT_KEY_ESCAPE) {
+        if (u->page == PACKS && u->pack_detail_name) {
+            close_pack_commands(u);
+            return;
+        }
         open_page(u, CHAT);
         return;
     }
@@ -3644,7 +3758,7 @@ static void modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
         delta = MAX(1, u->canvas.h - 8);
     }
     if ((u->page != THEMES && u->page != SESSIONS && u->page != EFFORT && u->page != PROVIDERS &&
-         u->page != SUBAGENTS) ||
+         u->page != SUBAGENTS && u->page != PACKS) ||
         (u->page == SUBAGENTS && u->subagent_detail_idx >= 0)) {
         if (code == OT_INPUT_KEY_HOME) {
             u->scroll = 0;
@@ -3706,6 +3820,30 @@ static void modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
             if (msg) {
                 notice(u, msg);
             }
+        }
+        return;
+    }
+    if (u->page == PACKS) {
+        if (code == ' ' || code == OT_INPUT_KEY_ENTER) {
+            toggle_pack_item(u);
+            return;
+        }
+        if (!u->pack_detail_name && (code == OT_INPUT_KEY_RIGHT || lkey == 'c')) {
+            open_pack_commands(u, u->picked);
+            return;
+        }
+        if (u->pack_detail_name &&
+            (code == OT_INPUT_KEY_LEFT || code == OT_INPUT_KEY_BACKSPACE || code == 8)) {
+            close_pack_commands(u);
+            return;
+        }
+        if (lkey == 'r' && u->agent && u->agent->profile) {
+            profile_load_default_packs(u->agent->profile, u->session ? u->session->path : ".");
+            agent_refresh_system_prompt(u->agent);
+            g_clear_pointer(&u->pack_detail_name, g_free);
+            pick(u, u->picked);
+            notice(u, "Reloaded custom packs from disk.");
+            return;
         }
         return;
     }
@@ -3863,7 +4001,7 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
                 u->anchor_turn = 0;
                 u->anchor_cmd = 0;
             } else if (u->page == THEMES || u->page == SESSIONS || u->page == MODELS ||
-                       u->page == EFFORT || u->page == PROVIDERS ||
+                       u->page == EFFORT || u->page == PROVIDERS || u->page == PACKS ||
                        (u->page == SUBAGENTS && u->subagent_detail_idx < 0)) {
                 pick(u, u->picked + delta);
             } else {
@@ -3939,6 +4077,22 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
                             hit.arg < (int)u->config->providers->len) {
                             ProviderConfig *p = u->config->providers->pdata[hit.arg];
                             u->pending_delete_provider = g_strdup(p->id);
+                        }
+                        break;
+                    case HIT_PACK_EXPAND:
+                        open_pack_commands(u, hit.arg);
+                        break;
+                    case HIT_PACK_BACK:
+                        close_pack_commands(u);
+                        break;
+                    case HIT_PACK_RELOAD:
+                        if (u->agent && u->agent->profile) {
+                            profile_load_default_packs(u->agent->profile,
+                                                       u->session ? u->session->path : ".");
+                            agent_refresh_system_prompt(u->agent);
+                            g_clear_pointer(&u->pack_detail_name, g_free);
+                            pick(u, u->picked);
+                            notice(u, "Reloaded custom packs from disk.");
                         }
                         break;
                     case HIT_SESSION_DEL:

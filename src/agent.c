@@ -262,6 +262,10 @@ ProtocolProfile *agent_default_profile(const ColoConfig *cfg) {
     // Depth-0 main agent enables all real implemented spec commands; &report is for depth >= 1.
     profile_set_command_enabled(p, "patch", true);
     profile_set_command_enabled(p, "report", false);
+    // Gladius Arena.ai chat does not use native vision by default; users can still re-enable it.
+    if (cfg && config_is_gladius(cfg)) {
+        profile_set_pack_enabled(p, "vision", false);
+    }
     if (cfg && cfg->disabled_packs && *cfg->disabled_packs) {
         g_auto(GStrv) parts = g_strsplit(cfg->disabled_packs, ",", -1);
         for (char **it = parts; *it; it++) {
@@ -277,6 +281,9 @@ ProtocolProfile *agent_default_profile(const ColoConfig *cfg) {
 static ProtocolProfile *make_subagent_profile(const Agent *parent, const char *role) {
     ProtocolProfile *p = profile_new_default();
     profile_set_thoughts(p, parent->profile->thoughts);
+    if (parent->profile->vision == VISION_NONE) {
+        profile_set_pack_enabled(p, "vision", false);
+    }
     profile_set_status(p, false);
     profile_set_say(p, false, false);
     profile_set_plan(p, false);
@@ -536,6 +543,7 @@ Agent *agent_new(Session *session, ColoConfig *config, ProtocolProfile *profile)
     a->recent_actions = g_ptr_array_new_with_free_func(g_free);
     a->recent_thoughts = g_ptr_array_new_with_free_func(g_free);
     a->stats.epoch = 1;
+    a->gladius_active = config_is_gladius(config);
     a->gladius_zebench_score = -1.0;
     a->gladius_quota_pct = -1.0;
     a->cache_key = make_cache_key(session, a->stats.epoch);
@@ -961,14 +969,26 @@ void agent_sync_profile(Agent *a) {
         return;
     }
     tool_context_set_llm(a->tools, a->config);
-    ThoughtsMode want = (a->config->thoughts_protocol || config_is_gladius(a->config))
+    bool changed = false;
+    bool now_gladius = config_is_gladius(a->config);
+    ThoughtsMode want = (a->config->thoughts_protocol || now_gladius)
                             ? THOUGHTS_REQUIRED
                             : THOUGHTS_OFF;
     if (a->profile->thoughts != want) {
         profile_set_thoughts(a->profile, want);
-        if (!a->epoch_started) {
-            init_epoch_prefix(a);
+        changed = true;
+    }
+    if (now_gladius != a->gladius_active) {
+        a->gladius_active = now_gladius;
+        if (now_gladius) {
+            profile_set_pack_enabled(a->profile, "vision", false);
+        } else if (!config_is_pack_disabled(a->config, "vision")) {
+            profile_set_pack_enabled(a->profile, "vision", true);
         }
+        changed = true;
+    }
+    if (changed) {
+        agent_refresh_system_prompt(a);
     }
 }
 

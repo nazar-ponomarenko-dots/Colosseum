@@ -1568,10 +1568,15 @@ static void gladius_config_and_profile(void) {
     g_assert_true(config_consume_oneshot_prepared(cfg, "11111111-2222-3333-4444-555555555555"));
     g_assert_cmpstr(cfg->model, ==, "frontier");
 
-    // Gladius must force &thoughts even when cfg->thoughts_protocol is false.
+    // Gladius must force &thoughts even when cfg->thoughts_protocol is false,
+    // and disable the vision pack by default.
     cfg->thoughts_protocol = false;
     ProtocolProfile *prof = agent_default_profile(cfg);
     g_assert_cmpint(prof->thoughts, ==, THOUGHTS_REQUIRED);
+    g_assert_cmpint(prof->vision, ==, VISION_NONE);
+    PackInfo *vpk = profile_find_pack(prof, "vision");
+    g_assert_nonnull(vpk);
+    g_assert_false(vpk->enabled);
     profile_free(prof);
 
     g_autoptr(GError) err = NULL;
@@ -1596,6 +1601,7 @@ static void gladius_config_and_profile(void) {
     g_assert_true(session_open(&s, dir, ":memory:"));
     Agent *a = agent_new(&s, reloaded, NULL);
     g_assert_cmpint(a->profile->thoughts, ==, THOUGHTS_REQUIRED);
+    g_assert_cmpint(a->profile->vision, ==, VISION_NONE);
     ProviderConfig *op =
         config_upsert_provider(reloaded, "oai", "OpenAI", "http://127.0.0.1:9/v1", "sk", "gpt-5");
     g_assert_true(config_select_provider(reloaded, op->id));
@@ -1607,6 +1613,14 @@ static void gladius_config_and_profile(void) {
     g_assert_cmpstr(reloaded->model_explore, ==, "");
     agent_sync_profile(a);
     g_assert_cmpint(a->profile->thoughts, ==, THOUGHTS_OFF);
+    g_assert_cmpint(a->profile->vision, ==, VISION_NATIVE);
+    // Switching back to Gladius disables vision again; explicit re-enable persists while on Gladius.
+    g_assert_true(config_select_provider(reloaded, "gladius"));
+    agent_sync_profile(a);
+    g_assert_cmpint(a->profile->vision, ==, VISION_NONE);
+    g_assert_true(profile_set_pack_enabled(a->profile, "vision", true));
+    agent_sync_profile(a);
+    g_assert_cmpint(a->profile->vision, ==, VISION_NATIVE);
 
     agent_free(a);
     session_close(&s);

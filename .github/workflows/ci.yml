@@ -47,8 +47,10 @@ jobs:
         if: runner.os == 'macOS'
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_UPGRADE: "1"
           HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_ENV_HINTS: "1"
         run: |
           missing=()
           for pkg in cmake ninja pkg-config glib sqlite curl json-glib cmark; do
@@ -56,7 +58,13 @@ jobs:
           done
           if [ "${#missing[@]}" -gt 0 ]; then
             echo "Installing missing Homebrew packages: ${missing[*]}"
-            brew install --quiet "${missing[@]}"
+            if [ "$(uname -m)" = "x86_64" ]; then
+              # Homebrew dropped Intel macOS bottle builds; never upgrade preinstalled deps from source.
+              brew install --quiet --force-bottle --ignore-dependencies "${missing[@]}" \
+                || brew install --quiet --ignore-dependencies "${missing[@]}"
+            else
+              brew install --quiet "${missing[@]}"
+            fi
           fi
 
       - name: Setup MSYS2 UCRT64 (Windows)

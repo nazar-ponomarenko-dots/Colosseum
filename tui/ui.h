@@ -29,7 +29,8 @@ typedef enum {
     MODELS,
     EFFORT,
     SUBAGENTS,
-    GLADIUS
+    GLADIUS,
+    PACKS
 } Page;
 
 typedef enum {
@@ -67,7 +68,10 @@ typedef enum {
     HIT_GLADIUS_PRUNE,
     HIT_GLADIUS_FRONTIER,
     HIT_GLADIUS_BATTLE,
-    HIT_MODEL_SLOT
+    HIT_MODEL_SLOT,
+    HIT_PACK_EXPAND,
+    HIT_PACK_BACK,
+    HIT_PACK_RELOAD
 } HitAction;
 
 typedef struct {
@@ -176,6 +180,7 @@ typedef struct {
     Page page;
     GPtrArray *subagents;       // SubAgentSnapshot* (live + archived + session history)
     int subagent_detail_idx;    // -1 = list view, >= 0 = detail inspector index
+    char *pack_detail_name;     // NULL = packs list view, non-NULL = inspecting pack's commands
     gint seen_swarm_seq;
     DiffJob diff;
     TurnWork *work;

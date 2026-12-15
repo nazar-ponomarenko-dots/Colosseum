@@ -80,9 +80,10 @@
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
           </button>
           <h1 class="topbar-title" id="topbar-title">Session #1</h1>
-          <button class="model-pill" id="topbar-model-pill" title="Switch provider or model">
+          <button type="button" class="model-pill" id="topbar-model-pill" aria-haspopup="true" aria-expanded="false" title="Switch provider or model">
             <span class="dot" id="provider-dot"></span>
-            <span id="topbar-model-label">Not connected</span>
+            <span class="model-pill-label" id="topbar-model-label">Not connected</span>
+            <svg class="pill-caret" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
           </button>
         </div>
 
@@ -109,6 +110,26 @@
           </button>
         </div>
       </header>
+
+      <!-- Quick Provider & Model Switcher Popover -->
+      <div class="provider-popover" id="provider-popover" hidden>
+        <div class="popover-section">
+          <div class="popover-hdr">
+            <span>Providers</span>
+            <button type="button" class="popover-link" id="btn-popover-manage">Manage &rarr;</button>
+          </div>
+          <div class="popover-providers" id="popover-providers"></div>
+        </div>
+        <div class="popover-divider"></div>
+        <div class="popover-section">
+          <div class="popover-hdr">
+            <span>Model</span>
+            <button type="button" class="popover-link" id="btn-popover-fetch">Fetch models</button>
+          </div>
+          <input type="search" class="field-input compact popover-search" id="popover-model-input" placeholder="Filter or enter model ID (Enter)">
+          <div class="popover-models" id="popover-models"></div>
+        </div>
+      </div>
 
       <div class="workspace-body">
         <!-- VIEW: CHAT -->
@@ -257,14 +278,19 @@
                 <div id="providers-list" class="provider-list"></div>
 
                 <div class="divider"></div>
-                <h4 class="sub-hdr">Add / Update Provider</h4>
+                <div class="section-row">
+                  <h4 class="sub-hdr" id="prov-form-title">Add Provider</h4>
+                  <button type="button" class="chip-btn" id="btn-prov-cancel-edit" hidden>Cancel edit</button>
+                </div>
                 <div class="preset-row">
                   <button type="button" class="chip-btn" data-preset="openai">OpenAI</button>
                   <button type="button" class="chip-btn" data-preset="anthropic">Anthropic</button>
                   <button type="button" class="chip-btn" data-preset="google">Google Gemini</button>
                   <button type="button" class="chip-btn" data-preset="local">Local / Ollama</button>
+                  <button type="button" class="chip-btn" data-preset="gladius">Gladius</button>
                 </div>
                 <form id="provider-form" class="form-stack">
+                  <input type="hidden" id="prov-id">
                   <div class="form-row">
                     <label>Name<input class="field-input" id="prov-name" placeholder="OpenAI / TokenHarbor"></label>
                     <label>Protocol
@@ -272,14 +298,15 @@
                         <option value="openai">OpenAI-compatible</option>
                         <option value="anthropic">Anthropic Messages</option>
                         <option value="google">Google Gemini</option>
+                        <option value="gladius">Gladius (Arena.ai)</option>
                       </select>
                     </label>
                   </div>
-                  <label>Base URL<input class="field-input" id="prov-url" placeholder="https://api.openai.com/v1" required></label>
+                  <label>Base URL<input class="field-input" id="prov-url" placeholder="https://api.openai.com/v1"></label>
                   <label>API Key<input class="field-input" id="prov-key" type="password" placeholder="sk-... (leave blank to keep existing)"></label>
                   <label>Default Model<input class="field-input" id="prov-model" placeholder="e.g. claude-sonnet-4.6 or deepseek-v4.1-flash"></label>
                   <div class="form-actions">
-                    <button type="submit" class="btn-primary">Save &amp; Select Provider</button>
+                    <button type="submit" class="btn-primary" id="btn-prov-submit">Save &amp; Select Provider</button>
                   </div>
                 </form>
               </div>

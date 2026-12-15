@@ -12,6 +12,9 @@
     packs: [],
     packsMeta: { packs_dir: "", workspace_packs_dir: "" },
     providers: [],
+    models: [],
+    recentModels: [],
+    modelsForProvider: "",
     liveTools: [],
     streamSay: "",
     streamReasoning: "",
@@ -1514,6 +1517,180 @@
 
   // ---------- Providers & Models ----------
 
+  function providerEndpointLabel(p) {
+    if (!p) return "";
+    if (p.kind === "gladius" && !p.base_url) return "managed local gladius";
+    return (p.base_url || "").replace(/^https?:\/\//, "").replace(/\/+$/, "");
+  }
+
+  function resetProviderForm() {
+    $("prov-id").value = "";
+    $("prov-name").value = "";
+    $("prov-kind").value = "openai";
+    $("prov-url").value = "";
+    $("prov-key").value = "";
+    $("prov-model").value = "";
+    $("prov-form-title").textContent = "Add Provider";
+    $("btn-prov-submit").textContent = "Save & Select Provider";
+    $("btn-prov-cancel-edit").hidden = true;
+    syncProviderKindPlaceholder();
+  }
+
+  function syncProviderKindPlaceholder() {
+    const isGladius = $("prov-kind").value === "gladius";
+    $("prov-url").placeholder = isGladius
+      ? "Optional — blank uses managed local gladius serve"
+      : "https://api.openai.com/v1";
+  }
+
+  function editProviderInForm(p) {
+    if (!p) return;
+    $("prov-id").value = p.id || "";
+    $("prov-name").value = p.name || "";
+    $("prov-kind").value = p.kind || "openai";
+    $("prov-url").value = p.base_url || "";
+    $("prov-key").value = "";
+    $("prov-model").value = p.model || "";
+    $("prov-form-title").textContent = `Edit Provider: ${p.name || p.id}`;
+    $("btn-prov-submit").textContent = "Update Provider";
+    $("btn-prov-cancel-edit").hidden = false;
+    syncProviderKindPlaceholder();
+    $("prov-name").focus();
+  }
+
+  async function selectProviderById(pid) {
+    try {
+      await api(`/api/providers/${encodeURIComponent(pid)}/select`, { method: "POST" });
+      state.models = [];
+      state.modelsForProvider = "";
+      await Promise.all([refreshStatus(), loadProviders(), loadPacks()]);
+      renderProviderPopover();
+      const sel = state.providers.find((x) => x.id === pid);
+      toast(`Switched provider to ${(sel && sel.name) || pid}`);
+    } catch (e) {
+      toast(e.message, "err");
+    }
+  }
+
+  async function selectModelById(modelId) {
+    const clean = String(modelId || "").trim();
+    if (!clean) return;
+    try {
+      await api("/api/config", { method: "PATCH", body: { model: clean } });
+      await Promise.all([refreshStatus(), loadProviders()]);
+      renderProviderPopover();
+      toast(`Model set to ${clean}`);
+    } catch (e) {
+      toast(e.message, "err");
+    }
+  }
+
+  async function fetchModelsForActive(silent = false) {
+    try {
+      const res = await api("/api/models");
+      const fetched = (res.models || []).map((m) => m.id).filter(Boolean);
+      const recent = (res.recent || []).filter(Boolean);
+      state.models = [...new Set([...fetched, ...recent])];
+      state.recentModels = recent;
+      state.modelsForProvider = (state.status && state.status.provider_id) || "";
+      const dl = $("models-datalist");
+      if (dl) dl.innerHTML = state.models.map((id) => `<option value="${esc(id)}"></option>`).join("");
+      renderProviderPopover();
+      if (!silent) toast(`Loaded ${state.models.length} model${state.models.length === 1 ? "" : "s"}`);
+    } catch (err) {
+      if (!silent) toast(err.message, "err");
+    }
+  }
+
+  function renderProviderPopover() {
+    const pop = $("provider-popover");
+    if (!pop || pop.hidden) return;
+
+    const pList = $("popover-providers");
+    if (!state.providers.length) {
+      pList.innerHTML = `<div class="popover-empty">No providers configured yet. Click <strong>Manage &rarr;</strong> to connect one.</div>`;
+    } else {
+      pList.innerHTML = state.providers
+        .map((p) => {
+          const ep = providerEndpointLabel(p);
+          return `
+            <button type="button" class="pop-provider ${p.active ? "active" : ""}" data-pid="${esc(p.id)}">
+              <span class="pop-radio" aria-hidden="true">${p.active ? "✓" : ""}</span>
+              <span class="pop-prov-body">
+                <span class="pop-prov-top">
+                  <span class="pop-prov-name">${esc(p.name)}</span>
+                  <span class="pack-kind">${esc(p.kind)}</span>
+                </span>
+                <span class="pop-prov-sub">${esc(p.model || "no model")}${ep ? ` · ${esc(ep)}` : ""}</span>
+              </span>
+            </button>`;
+        })
+        .join("");
+      pList.querySelectorAll(".pop-provider").forEach((btn) => {
+        btn.addEventListener("click", () => selectProviderById(btn.dataset.pid));
+      });
+    }
+
+    const mBox = $("popover-models");
+    const q = ($("popover-model-input").value || "").trim().toLowerCase();
+    const curModel = (state.status && state.status.model) || "";
+    const curProv = state.providers.find((x) => x.active);
+    const pool = [...new Set([curModel, curProv && curProv.model, ...state.models, ...state.recentModels].filter(Boolean))];
+    const filtered = pool.filter((id) => !q || id.toLowerCase().includes(q)).slice(0, 40);
+    if (!filtered.length) {
+      mBox.innerHTML = q
+        ? `<button type="button" class="pop-model" data-mid="${esc($("popover-model-input").value.trim())}">Use "${esc($("popover-model-input").value.trim())}"</button>`
+        : `<div class="popover-empty">Click <strong>Fetch models</strong> or type a model ID above.</div>`;
+    } else {
+      mBox.innerHTML = filtered
+        .map(
+          (id) =>
+            `<button type="button" class="pop-model ${id === curModel ? "active" : ""}" data-mid="${esc(id)}"><span class="pop-model-id">${esc(id)}</span>${id === curModel ? `<span class="pop-model-check">✓</span>` : ""}</button>`
+        )
+        .join("");
+    }
+    mBox.querySelectorAll(".pop-model").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await selectModelById(btn.dataset.mid);
+        closeProviderPopover();
+      });
+    });
+  }
+
+  function closeProviderPopover() {
+    const pop = $("provider-popover");
+    if (!pop || pop.hidden) return;
+    pop.hidden = true;
+    $("topbar-model-pill").setAttribute("aria-expanded", "false");
+  }
+
+  async function toggleProviderPopover() {
+    const pop = $("provider-popover");
+    if (!pop) return;
+    if (!pop.hidden) {
+      closeProviderPopover();
+      return;
+    }
+    if (!state.providers.length) {
+      try { await loadProviders(); } catch (_) {}
+    }
+    $("popover-model-input").value = "";
+    pop.hidden = false;
+    $("topbar-model-pill").setAttribute("aria-expanded", "true");
+    // Position under the model pill, clamped inside main-column
+    const pillRect = $("topbar-model-pill").getBoundingClientRect();
+    const colRect = document.querySelector(".main-column").getBoundingClientRect();
+    const popW = Math.min(340, colRect.width - 16);
+    const left = Math.max(8, Math.min(pillRect.left - colRect.left, colRect.width - popW - 8));
+    pop.style.left = `${left}px`;
+    pop.style.width = `${popW}px`;
+    renderProviderPopover();
+    const curPid = (state.status && state.status.provider_id) || "";
+    if (curPid && state.modelsForProvider !== curPid) {
+      fetchModelsForActive(true);
+    }
+  }
+
   async function loadProviders() {
     const res = await api("/api/providers");
     state.providers = res.providers || [];
@@ -1521,35 +1698,58 @@
     list.innerHTML = !state.providers.length
       ? `<p class="muted-text">No providers configured yet. Add one below.</p>`
       : state.providers
-          .map(
-            (p) => `
-          <div class="provider-item ${p.active ? "active" : ""}">
-            <div class="provider-meta">
-              <div class="provider-title"><span>${esc(p.name)}</span><span class="pack-kind">${esc(p.kind)}</span>${p.active ? `<span class="tool-badge ok">active</span>` : ""}</div>
-              <div class="provider-url">${esc(p.base_url)} &middot; ${esc(p.model || "no model")}</div>
-            </div>
-            <div style="display:flex;gap:6px">
-              ${!p.active ? `<button type="button" class="chip-btn prov-sel" data-id="${esc(p.id)}">Use</button>` : ""}
-              <button type="button" class="chip-btn prov-del" data-id="${esc(p.id)}" style="color:var(--removed)">Delete</button>
-            </div>
-          </div>`
-          )
+          .map((p) => {
+            const ep = providerEndpointLabel(p);
+            const keyTag = p.has_key ? "key set" : p.kind === "gladius" ? "local" : "no key";
+            return `
+              <div class="provider-item selectable ${p.active ? "active" : ""}" data-id="${esc(p.id)}" role="button" tabindex="0">
+                <span class="pop-radio" aria-hidden="true">${p.active ? "✓" : ""}</span>
+                <div class="provider-meta">
+                  <div class="provider-title">
+                    <span>${esc(p.name)}</span>
+                    <span class="pack-kind">${esc(p.kind)}</span>
+                    <span class="pack-kind">${keyTag}</span>
+                    ${p.active ? `<span class="tool-badge ok">active</span>` : ""}
+                  </div>
+                  <div class="provider-url">${esc(ep || "local")} &middot; ${esc(p.model || "no model")}</div>
+                </div>
+                <div class="provider-acts">
+                  <button type="button" class="chip-btn prov-edit" data-id="${esc(p.id)}">Edit</button>
+                  <button type="button" class="chip-btn prov-del" data-id="${esc(p.id)}" style="color:var(--removed)">Delete</button>
+                </div>
+              </div>`;
+          })
           .join("");
 
-    list.querySelectorAll(".prov-sel").forEach((b) => {
-      b.addEventListener("click", async () => {
-        await api(`/api/providers/${encodeURIComponent(b.dataset.id)}/select`, { method: "POST" });
-        await refreshStatus();
-        await loadProviders();
-        toast("Switched active provider");
+    list.querySelectorAll(".provider-item").forEach((card) => {
+      const pid = card.dataset.id;
+      const activate = () => {
+        if (!card.classList.contains("active")) selectProviderById(pid);
+      };
+      card.addEventListener("click", (ev) => {
+        if (ev.target.closest(".provider-acts")) return;
+        activate();
+      });
+      card.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          activate();
+        }
+      });
+    });
+    list.querySelectorAll(".prov-edit").forEach((b) => {
+      b.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        editProviderInForm(state.providers.find((x) => x.id === b.dataset.id));
       });
     });
     list.querySelectorAll(".prov-del").forEach((b) => {
-      b.addEventListener("click", async () => {
+      b.addEventListener("click", async (ev) => {
+        ev.stopPropagation();
         if (!confirm(`Delete provider '${b.dataset.id}'?`)) return;
         await api(`/api/providers/${encodeURIComponent(b.dataset.id)}`, { method: "DELETE" });
-        await refreshStatus();
-        await loadProviders();
+        await Promise.all([refreshStatus(), loadProviders(), loadPacks()]);
+        toast("Provider deleted");
       });
     });
 
@@ -1764,7 +1964,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     $("badge-themes").textContent = String(state.themes.length);
     if (state.themes[state.activeThemeIdx]) applyTheme(state.themes[state.activeThemeIdx]);
     state.sessions = sessRes.sessions || [];
-    await loadPacks();
+    await Promise.all([loadPacks(), loadProviders()]);
     await loadSession(sessRes.active_id || (state.sessions[0] && state.sessions[0].id) || 1);
   }
 
@@ -1877,7 +2077,32 @@ webhook = http://127.0.0.1:9000/ops/notify`,
         insp.classList.toggle("collapsed");
       }
     });
-    $("topbar-model-pill").addEventListener("click", () => switchView("providers"));
+    $("topbar-model-pill").addEventListener("click", (e) => {
+      e.stopPropagation();
+      toggleProviderPopover();
+    });
+    $("btn-popover-manage").addEventListener("click", () => {
+      closeProviderPopover();
+      switchView("providers");
+    });
+    $("btn-popover-fetch").addEventListener("click", () => fetchModelsForActive(false));
+    $("popover-model-input").addEventListener("input", renderProviderPopover);
+    $("popover-model-input").addEventListener("keydown", async (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        const val = e.target.value.trim();
+        if (val) {
+          await selectModelById(val);
+          closeProviderPopover();
+        }
+      }
+    });
+    document.addEventListener("click", (e) => {
+      const pop = $("provider-popover");
+      if (pop && !pop.hidden && !pop.contains(e.target) && !$("topbar-model-pill").contains(e.target)) {
+        closeProviderPopover();
+      }
+    });
     $("composer-packs-chip").addEventListener("click", () => switchView("packs"));
     $("composer-theme-chip").addEventListener("click", () => switchView("themes"));
 
@@ -2037,6 +2262,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     });
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
+        closeProviderPopover();
         if (!$("pack-modal").hidden) $("pack-modal").hidden = true;
         if ($("sidebar").classList.contains("open")) setSidebarOpen(false);
       }
@@ -2096,50 +2322,55 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       anthropic: { name: "Anthropic", kind: "anthropic", url: "https://api.anthropic.com/v1", model: "claude-sonnet-4-5" },
       google: { name: "Google Gemini", kind: "google", url: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-2.5-pro" },
       local: { name: "Ollama Local", kind: "openai", url: "http://127.0.0.1:11434/v1", model: "qwen2.5-coder" },
+      gladius: { name: "Gladius", kind: "gladius", url: "", model: "frontier" },
     };
+    $("prov-kind").addEventListener("change", syncProviderKindPlaceholder);
+    $("btn-prov-cancel-edit").addEventListener("click", resetProviderForm);
     document.querySelectorAll("[data-preset]").forEach((b) => {
       b.addEventListener("click", () => {
         const pr = presets[b.dataset.preset];
+        $("prov-id").value = "";
         $("prov-name").value = pr.name;
         $("prov-kind").value = pr.kind;
         $("prov-url").value = pr.url;
         $("prov-model").value = pr.model;
+        $("prov-form-title").textContent = "Add Provider";
+        $("btn-prov-submit").textContent = "Save & Select Provider";
+        $("btn-prov-cancel-edit").hidden = true;
+        syncProviderKindPlaceholder();
       });
     });
 
     $("provider-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       try {
+        const kind = $("prov-kind").value;
+        const url = $("prov-url").value.trim();
+        if (kind !== "gladius" && !url) {
+          toast("Base URL is required", "err");
+          $("prov-url").focus();
+          return;
+        }
         await api("/api/providers", {
           method: "POST",
           body: {
+            id: $("prov-id").value.trim() || undefined,
             name: $("prov-name").value.trim(),
-            kind: $("prov-kind").value,
-            base_url: $("prov-url").value.trim(),
+            kind,
+            base_url: url,
             api_key: $("prov-key").value.trim(),
             model: $("prov-model").value.trim(),
           },
         });
-        $("prov-key").value = "";
-        await refreshStatus();
-        await loadProviders();
+        resetProviderForm();
+        await Promise.all([refreshStatus(), loadProviders(), loadPacks()]);
         toast("Provider saved and selected");
       } catch (err) {
         toast(err.message, "err");
       }
     });
 
-    $("btn-fetch-models").addEventListener("click", async () => {
-      try {
-        const res = await api("/api/models");
-        const dl = $("models-datalist");
-        const ids = [...new Set([...(res.models || []).map((m) => m.id), ...(res.recent || [])])];
-        dl.innerHTML = ids.map((id) => `<option value="${esc(id)}"></option>`).join("");
-        toast(`Loaded ${ids.length} models`);
-      } catch (err) {
-        toast(err.message, "err");
-      }
-    });
+    $("btn-fetch-models").addEventListener("click", () => fetchModelsForActive(false));
 
     $("routing-form").addEventListener("submit", async (e) => {
       e.preventDefault();

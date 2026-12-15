@@ -1829,7 +1829,9 @@ static void modal(UI *u, gint64 now) {
                           ? 94
                           : (u->page == SUBAGENTS || u->page == PLAN
                                  ? 92
-                                 : (u->page == MODELS || u->page == PROVIDERS ? 82 : 74))));
+                                 : (u->page == PACKS
+                                        ? 86
+                                        : (u->page == MODELS || u->page == PROVIDERS ? 82 : 74)))));
     int w = MIN(u->chat_area.w, max_w);
     int body = w - 6;
     bool sub_detail = u->page == SUBAGENTS && u->subagents && u->subagent_detail_idx >= 0 &&
@@ -1875,6 +1877,38 @@ static void modal(UI *u, gint64 now) {
         count = CLAMP(np + 1, 2, 12);
         title = "Providers";
         hint = "Click/Enter use   A add   E edit   M models   D delete";
+    } else if (u->page == PACKS) {
+        ProtocolProfile *prof = u->agent ? u->agent->profile : NULL;
+        if (u->pack_detail_name && prof) {
+            int ncmd = 0, en_cmd = 0;
+            for (guint i = 0; prof->commands && i < prof->commands->len; i++) {
+                const CommandSpec *cs = prof->commands->pdata[i];
+                if (cs->pack_name && g_ascii_strcasecmp(cs->pack_name, u->pack_detail_name) == 0 &&
+                    !g_str_equal(cs->name, "report")) {
+                    ncmd++;
+                    if (cs->enabled) {
+                        en_cmd++;
+                    }
+                }
+            }
+            count = CLAMP(ncmd, 1, 14) + 2;
+            heading = g_strdup_printf("Pack · %s  (%d/%d cmds)", u->pack_detail_name, en_cmd, ncmd);
+            title = heading;
+            hint = "Space/Enter/Click toggle cmd   ←/Esc back";
+        } else {
+            int np = (prof && prof->packs) ? (int)prof->packs->len : 0;
+            int en = 0;
+            for (int i = 0; i < np; i++) {
+                const PackInfo *pk = prof->packs->pdata[i];
+                if (pk->enabled) {
+                    en++;
+                }
+            }
+            count = CLAMP(np, 1, 12) + 2;
+            heading = g_strdup_printf("Packs   %d/%d enabled", en, np);
+            title = heading;
+            hint = "Space/Enter/Click toggle   →/C commands   R reload   Esc close";
+        }
     } else if (picker) {
         if (u->page == SESSIONS) {
             count = u->sessions ? (int)u->sessions->len : 0;
@@ -2472,6 +2506,140 @@ static void modal(UI *u, gint64 now) {
                 label(c, x + 4, line, body - 2, ADDED, selected, "Add new provider");
             }
         }
+    } else if (u->page == PACKS) {
+        ProtocolProfile *prof = u->agent ? u->agent->profile : NULL;
+        if (!prof) {
+            label(c, x + 4, y + 2, body - 2, MUTED, false, "No active profile.");
+        } else if (u->pack_detail_name) {
+            // Command drill-down for a single pack
+            int bar_y = y + 2;
+            if (bar_y < content_bottom) {
+                const char *back_lbl = "[← Packs]";
+                int bw = (int)g_utf8_strlen(back_lbl, -1);
+                bool bhov = hovered(u, x + 3, bar_y, bw);
+                rect(c, x + 3, bar_y, bw, 1, bhov ? BORDER : RAISED);
+                add_hit(u, x + 3, bar_y, bw, HIT_PACK_BACK, 0, NULL, false, true);
+                label(c, x + 3, bar_y, bw, bhov ? ACCENT : TEXT, bhov, back_lbl);
+                PackInfo *pk = profile_find_pack(prof, u->pack_detail_name);
+                if (pk && pk->description && *pk->description) {
+                    label(c, x + 5 + bw, bar_y, MAX(0, body - bw - 3), MUTED, false,
+                          pk->description);
+                }
+            }
+            g_autoptr(GPtrArray) cmds = g_ptr_array_new();
+            for (guint i = 0; prof->commands && i < prof->commands->len; i++) {
+                CommandSpec *cs = prof->commands->pdata[i];
+                if (cs->pack_name && g_ascii_strcasecmp(cs->pack_name, u->pack_detail_name) == 0 &&
+                    !g_str_equal(cs->name, "report")) {
+                    g_ptr_array_add(cmds, cs);
+                }
+            }
+            int total = (int)cmds->len;
+            int list_y = y + 4;
+            int list_h = MAX(0, content_bottom - list_y);
+            int first = MAX(0, u->picked - MAX(1, list_h) + 1);
+            for (int i = first; i < MIN(total, first + list_h); i++) {
+                int line = list_y + i - first;
+                const CommandSpec *cs = cmds->pdata[i];
+                bool selected = i == u->picked;
+                if (selected) {
+                    rect(c, x + 1, line, w - 2, 1, RAISED);
+                }
+                add_hit(u, x + 1, line, w - 2, HIT_MODAL_PICK, i, NULL, !selected, true);
+                label(c, x + 2, line, 1, ACCENT, true, selected ? "›" : " ");
+                label(c, x + 4, line, 3, cs->enabled ? ADDED : MUTED, cs->enabled,
+                      cs->enabled ? "[✓]" : "[ ]");
+                g_autofree char *cname = g_strdup_printf("&%s", cs->name);
+                int nw = MIN(16, MAX(10, body / 4));
+                label(c, x + 8, line, nw, cs->enabled ? ACCENT : MUTED, selected || cs->enabled,
+                      cname);
+                int dw = MAX(0, body - nw - 6);
+                if (dw > 4) {
+                    label(c, x + 9 + nw, line, dw, cs->enabled ? TEXT : MUTED, false,
+                          cs->description && *cs->description ? cs->description : cs->signature);
+                }
+            }
+        } else {
+            // Packs list view
+            int np = prof->packs ? (int)prof->packs->len : 0;
+            int detail_h = (content_bottom - (y + 2) >= 4) ? 2 : 0;
+            int list_h = MAX(0, content_bottom - (y + 2) - detail_h);
+            int first = MAX(0, u->picked - MAX(1, list_h) + 1);
+            for (int i = first; i < MIN(np, first + list_h); i++) {
+                int line = y + 2 + i - first;
+                const PackInfo *pk = prof->packs->pdata[i];
+                bool selected = i == u->picked;
+                if (selected) {
+                    rect(c, x + 1, line, w - 2, 1, RAISED);
+                }
+                int ncmd = 0, en_cmd = 0;
+                for (guint ci = 0; prof->commands && ci < prof->commands->len; ci++) {
+                    const CommandSpec *cs = prof->commands->pdata[ci];
+                    if (cs->pack_name && g_ascii_strcasecmp(cs->pack_name, pk->name) == 0 &&
+                        !g_str_equal(cs->name, "report")) {
+                        ncmd++;
+                        if (cs->enabled) {
+                            en_cmd++;
+                        }
+                    }
+                }
+                int btn_w = (w >= 58 && ncmd > 0) ? 7 : 0;
+                add_hit(u, x + 1, line, w - 2 - btn_w, HIT_MODAL_PICK, i, NULL, !selected, true);
+                label(c, x + 2, line, 1, ACCENT, true, selected ? "›" : " ");
+                label(c, x + 4, line, 3, pk->enabled ? ADDED : MUTED, pk->enabled,
+                      pk->enabled ? "[✓]" : "[ ]");
+                int nw = MIN(13, MAX(9, body / 5));
+                label(c, x + 8, line, nw, pk->enabled ? ACCENT : MUTED, selected || pk->enabled,
+                      pk->name);
+                int cx = x + 9 + nw;
+                if (!pk->builtin && w >= 64) {
+                    label(c, cx, line, 8, EMPHASIS, false, "[custom]");
+                    cx += 9;
+                }
+                g_autofree char *cnt = g_strdup_printf("%d/%d", en_cmd, ncmd);
+                int cw = 5;
+                if (cx + cw < x + w - 2 - btn_w) {
+                    label(c, cx, line, cw, MUTED, false, cnt);
+                    cx += cw + 1;
+                }
+                int dw = MAX(0, (x + w - 2 - btn_w) - cx - 1);
+                if (dw > 4 && pk->description) {
+                    label(c, cx, line, dw, pk->enabled ? TEXT : MUTED, false, pk->description);
+                }
+                if (btn_w) {
+                    int bx = x + w - 2 - btn_w;
+                    add_hit(u, bx, line, btn_w, HIT_PACK_EXPAND, i, NULL, true, true);
+                    label(c, bx, line, btn_w, MUTED, false, "[Cmds]");
+                }
+            }
+            // Bottom selected pack command preview + Reload button
+            if (detail_h && np > 0 && u->picked >= 0 && u->picked < np) {
+                int dy = content_bottom - 1;
+                rect(c, x + 1, dy, w - 2, 1, INK);
+                const PackInfo *sel_pk = prof->packs->pdata[u->picked];
+                g_autoptr(GString) clist = g_string_new("Cmds: ");
+                int shown_c = 0;
+                for (guint ci = 0; prof->commands && ci < prof->commands->len; ci++) {
+                    const CommandSpec *cs = prof->commands->pdata[ci];
+                    if (cs->pack_name && g_ascii_strcasecmp(cs->pack_name, sel_pk->name) == 0 &&
+                        !g_str_equal(cs->name, "report")) {
+                        g_string_append_printf(clist, "%s&%s%s", shown_c ? ", " : "", cs->name,
+                                               cs->enabled ? "" : "(off)");
+                        shown_c++;
+                    }
+                }
+                if (!shown_c) {
+                    g_string_append(clist, "(instructions / core flags only)");
+                }
+                const char *rl_lbl = "[Reload R]";
+                int rw = (int)strlen(rl_lbl);
+                int rx = x + w - 2 - rw;
+                bool rhov = hovered(u, rx, dy, rw);
+                add_hit(u, rx, dy, rw, HIT_PACK_RELOAD, 0, NULL, false, true);
+                label(c, rx, dy, rw, rhov ? ACCENT : MUTED, rhov, rl_lbl);
+                label(c, x + 3, dy, MAX(0, rx - x - 4), MUTED, false, clist->str);
+            }
+        }
     } else if (picker) {
         if (u->page == SUBAGENTS && count == 0 && vis_shown > 0) {
             label(c, x + 4, y + 2, body - 2, MUTED, false, "No subagents in this session yet.");
@@ -2785,6 +2953,21 @@ void view(UI *u, gint64 now) {
         right_x -= tw;
         add_hit(u, right_x, 0, tw, HIT_TOGGLE_THOUGHTS, 0, NULL, true, false);
         label(c, right_x, 0, tw, u->config->show_thoughts ? ACCENT : MUTED, false, th_lbl);
+        right_x -= 2;
+    }
+    if (width >= 108 && u->agent && u->agent->profile && u->agent->profile->packs) {
+        guint total_p = u->agent->profile->packs->len, en_p = 0;
+        for (guint pi = 0; pi < total_p; pi++) {
+            const PackInfo *pk = u->agent->profile->packs->pdata[pi];
+            if (pk->enabled) {
+                en_p++;
+            }
+        }
+        g_autofree char *pk_lbl = g_strdup_printf("packs:%u/%u", en_p, total_p);
+        int pw = (int)strlen(pk_lbl);
+        right_x -= pw;
+        add_hit(u, right_x, 0, pw, HIT_OPEN_PAGE, PACKS, NULL, true, false);
+        label(c, right_x, 0, pw, en_p < total_p ? ACCENT : MUTED, false, pk_lbl);
         right_x -= 2;
     }
     if (width >= 98 && u->subagents && u->subagents->len > 0) {

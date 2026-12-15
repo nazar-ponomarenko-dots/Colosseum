@@ -1840,7 +1840,8 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         const char *url = jstr(obj, "base_url");
         const char *key = jstr(obj, "api_key");
         const char *model = jstr(obj, "model");
-        if (!url || !*url) {
+        bool is_gladius = kind && g_ascii_strcasecmp(kind, "gladius") == 0;
+        if (!is_gladius && (!url || !*url)) {
             g_object_unref(parser);
             send_json_error(srv, fd, 400, "Missing 'base_url'");
             return;
@@ -1850,12 +1851,20 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         const char *use_key =
             (key && *key) ? key : (existing && existing->api_key ? existing->api_key : "");
         ProviderConfig *pc =
-            config_upsert_provider(srv->cfg, id, name, url, use_key, model ? model : "");
+            is_gladius
+                ? config_upsert_gladius(srv->cfg, id, name, url ? url : "", use_key,
+                                        model && *model ? model : "frontier",
+                                        existing ? existing->gladius_bin : "",
+                                        existing ? existing->gladius_account : "",
+                                        existing ? existing->gladius_auto_start : true)
+                : config_upsert_provider(srv->cfg, id, name, url, use_key, model ? model : "");
         if (pc) {
             config_select_provider(srv->cfg, pc->id);
-            if (kind && *kind) {
+            if (!is_gladius && kind && *kind) {
                 config_set_provider_kind(srv->cfg, kind);
             }
+            agent_clear_gladius_session(srv->agent);
+            agent_sync_profile(srv->agent);
             config_save(srv->cfg, NULL);
         }
         g_mutex_unlock(&srv->lock);
@@ -1871,6 +1880,8 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             g_mutex_lock(&srv->lock);
             bool ok = config_select_provider(srv->cfg, pid);
             if (ok) {
+                agent_clear_gladius_session(srv->agent);
+                agent_sync_profile(srv->agent);
                 config_save(srv->cfg, NULL);
             }
             g_mutex_unlock(&srv->lock);
