@@ -223,7 +223,7 @@ int theme_find(const char *name_or_id) {
     return -1;
 }
 
-int theme_load(void) {
+int theme_load_or(int fallback) {
     g_autofree char *file = g_build_filename(theme_config_base(), "colosseum", "theme", NULL);
     g_autofree char *name = NULL;
     if (g_file_get_contents(file, &name, NULL, NULL)) {
@@ -233,7 +233,11 @@ int theme_load(void) {
             return idx;
         }
     }
-    return 0;
+    return (fallback >= 0 && fallback < theme_count) ? fallback : 0;
+}
+
+int theme_load(void) {
+    return theme_load_or(0);
 }
 
 bool theme_save(int index, GError **error) {

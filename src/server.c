@@ -1155,7 +1155,7 @@ static void handle_api_session_detail(ColoServer *srv, srv_sock_t fd, int sid) {
     g_autofree char *title = session_title(srv->session);
     g_autofree char *plan = session_latest(srv->session, "plan");
     g_autofree char *todo = session_latest(srv->session, "todo");
-    g_autoptr(GPtrArray) events = session_events(srv->session, 1000);
+    g_autoptr(GPtrArray) events = session_chat_ex(srv->session, 400, true);
     g_autoptr(GPtrArray) subs = agent_snapshot_subagents(srv->agent);
 
     g_autoptr(JsonBuilder) b = json_builder_new();
@@ -1208,6 +1208,10 @@ static void handle_api_session_detail(ColoServer *srv, srv_sock_t fd, int sid) {
         json_builder_add_string_value(b, e->body ? e->body : "");
         json_builder_set_member_name(b, "elapsed_ms");
         json_builder_add_int_value(b, e->elapsed_us / 1000);
+        if (e->cycle_us > 0) {
+            json_builder_set_member_name(b, "cycle_ms");
+            json_builder_add_int_value(b, e->cycle_us / 1000);
+        }
         if (e->answer && *e->answer) {
             json_builder_set_member_name(b, "answer");
             json_builder_add_string_value(b, e->answer);
@@ -2300,6 +2304,69 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
                           md ? strlen(md) : 0);
             return;
         }
+        if (g_str_equal(m, "GET") && g_str_equal(sub, "/activity")) {
+            g_mutex_lock(&srv->lock);
+            if (sid != srv->session->id) {
+                if (srv->busy) {
+                    g_mutex_unlock(&srv->lock);
+                    send_json_error(srv, fd, 409, "Busy on another session");
+                    return;
+                }
+                if (!session_resume(srv->session, sid)) {
+                    g_mutex_unlock(&srv->lock);
+                    send_json_error(srv, fd, 404, "Session not found");
+                    return;
+                }
+                agent_reset(srv->agent);
+                agent_rebuild_from_session(srv->agent);
+                detect_pending_ask_locked(srv);
+            }
+            const char *q = req->query ? req->query : "";
+            const char *tp = strstr(q, "turns=");
+            g_autoptr(JsonBuilder) b = json_builder_new();
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "ok");
+            json_builder_add_boolean_value(b, TRUE);
+            json_builder_set_member_name(b, "turns");
+            json_builder_begin_array(b);
+            if (tp) {
+                tp += 6;
+                const char *amp = strchr(tp, '&');
+                g_autofree char *list = amp ? g_strndup(tp, (size_t)(amp - tp)) : g_strdup(tp);
+                g_auto(GStrv) parts = g_strsplit(list, ",", 64);
+                for (int pi = 0; parts && parts[pi]; pi++) {
+                    long t_l = strtol(parts[pi], NULL, 10);
+                    if (t_l <= 0) {
+                        continue;
+                    }
+                    g_autoptr(GPtrArray) det = session_activity(srv->session, (int)t_l);
+                    json_builder_begin_object(b);
+                    json_builder_set_member_name(b, "turn");
+                    json_builder_add_int_value(b, t_l);
+                    json_builder_set_member_name(b, "events");
+                    json_builder_begin_array(b);
+                    for (guint j = 0; det && j < det->len; j++) {
+                        const Event *ev = det->pdata[j];
+                        json_builder_begin_object(b);
+                        json_builder_set_member_name(b, "id");
+                        json_builder_add_int_value(b, ev->id);
+                        json_builder_set_member_name(b, "kind");
+                        json_builder_add_string_value(b, ev->kind ? ev->kind : "");
+                        json_builder_set_member_name(b, "body");
+                        json_builder_add_string_value(b, ev->body ? ev->body : "");
+                        json_builder_end_object(b);
+                    }
+                    json_builder_end_array(b);
+                    json_builder_end_object(b);
+                }
+            }
+            json_builder_end_array(b);
+            json_builder_end_object(b);
+            g_autofree char *js = json_build_to_string(b);
+            g_mutex_unlock(&srv->lock);
+            send_json(srv, fd, 200, js);
+            return;
+        }
         if (g_str_equal(m, "GET") && g_str_equal(sub, "/diff")) {
             char *st_argv[] = {"git", "status", "--short", NULL};
             char *df_argv[] = {"git", "diff", NULL};
@@ -2431,7 +2498,8 @@ ColoServer *colo_server_new(Session *session, ColoConfig *cfg, ProtocolProfile *
     srv->web_dir = g_strdup(opts && opts->web_dir ? opts->web_dir : "");
     srv->listen_fd = lfd;
     srv->started_us = g_get_monotonic_time();
-    srv->active_theme = theme_load();
+    /* The web UI defaults to Vesper unless the user picked a theme explicitly. */
+    srv->active_theme = theme_load_or(theme_find("vesper"));
     g_mutex_init(&srv->lock);
     g_cond_init(&srv->busy_cond);
     srv->sse_clients = g_ptr_array_new();

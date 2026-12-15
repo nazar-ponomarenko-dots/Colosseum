@@ -2703,14 +2703,19 @@ static void server_http_api_and_web(void) {
     int port = colo_server_port(srv);
     g_assert_cmpint(port, >, 0);
 
-    // 1. Embedded Web UI served on /
+    // 1. Embedded Web UI served on / + adaptive favicon
     g_autofree char *u_root = g_strdup_printf("http://127.0.0.1:%d/", port);
     g_autofree char *r_root = NULL;
     g_assert_cmpint(test_http_call("GET", u_root, NULL, NULL, &r_root), ==, 200);
-    g_assert_nonnull(strstr(r_root, "Colosseum"));
+    g_assert_nonnull(strstr(r_root, "<title>Colosseum</title>"));
     g_assert_nonnull(strstr(r_root, "Packs Studio"));
 
-    // 2. Health & Themes
+    g_autofree char *u_fav = g_strdup_printf("http://127.0.0.1:%d/favicon.svg", port);
+    g_autofree char *r_fav = NULL;
+    g_assert_cmpint(test_http_call("GET", u_fav, NULL, NULL, &r_fav), ==, 200);
+    g_assert_nonnull(strstr(r_fav, "prefers-color-scheme: dark"));
+
+    // 2. Health, default Vesper web theme, & activity endpoint
     g_autofree char *u_health = g_strdup_printf("http://127.0.0.1:%d/api/health", port);
     g_autofree char *r_health = NULL;
     g_assert_cmpint(test_http_call("GET", u_health, NULL, NULL, &r_health), ==, 200);
@@ -2719,8 +2724,14 @@ static void server_http_api_and_web(void) {
     g_autofree char *u_themes = g_strdup_printf("http://127.0.0.1:%d/api/themes", port);
     g_autofree char *r_themes = NULL;
     g_assert_cmpint(test_http_call("GET", u_themes, NULL, NULL, &r_themes), ==, 200);
+    g_assert_nonnull(strstr(r_themes, "\"active_id\":\"vesper\""));
     g_assert_nonnull(strstr(r_themes, "Colosseum Marble"));
     g_assert_nonnull(strstr(r_themes, "Catppuccin Latte"));
+
+    g_autofree char *u_act = g_strdup_printf("http://127.0.0.1:%d/api/sessions/%d/activity?turns=1", port, s.id);
+    g_autofree char *r_act = NULL;
+    g_assert_cmpint(test_http_call("GET", u_act, NULL, NULL, &r_act), ==, 200);
+    g_assert_nonnull(strstr(r_act, "\"turns\":["));
 
     // 3. Packs CRUD + toggle + prompt preview
     g_autofree char *u_packs = g_strdup_printf("http://127.0.0.1:%d/api/packs", port);

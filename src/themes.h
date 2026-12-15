@@ -37,5 +37,6 @@ extern const int theme_count;
 
 int theme_find(const char *name_or_id);
 int theme_load(void);
+int theme_load_or(int fallback);
 bool theme_save(int index, GError **error);
 int blend(int a, int b, double amount);

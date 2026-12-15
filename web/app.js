@@ -19,6 +19,14 @@
     sse: null,
     snippetTab: "curl",
     editingPackName: null,
+    openKeys: new Set(),
+    activityCache: new Map(),
+    activityLoading: new Set(),
+    liveThinkOpen: false,
+    stick: true,
+    busySince: 0,
+    busyTimer: null,
+    wasOffline: false,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -60,83 +68,125 @@
   // ---------- Markdown Renderer (Zero-Dependency, Safe) ----------
 
   function renderInline(text) {
-    let s = esc(text);
-    s = s.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+    const codes = [];
+    let s = String(text).replace(/`([^`\n]+)`/g, (_, c) => {
+      codes.push(c);
+      return `\u0000${codes.length - 1}\u0000`;
+    });
+    s = esc(s);
     s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-    s = s.replace(/\*([^*\n]+)\*/g, "<em>$1</em>");
+    s = s.replace(/(^|[^*\w])\*([^*\n]+)\*(?!\w)/g, "$1<em>$2</em>");
+    s = s.replace(/~~([^~]+)~~/g, "<del>$1</del>");
     s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+    s = s.replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>');
+    s = s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${esc(codes[Number(i)])}</code>`);
     return s;
+  }
+
+  function renderTable(rows) {
+    const cells = (r) => r.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+    const head = cells(rows[0]);
+    const body = rows.slice(2).map(cells);
+    return `<div class="md-table-wrap"><table class="md-table"><thead><tr>${head.map((h) => `<th>${renderInline(h)}</th>`).join("")}</tr></thead><tbody>${body
+      .map((r) => `<tr>${r.map((c) => `<td>${renderInline(c)}</td>`).join("")}</tr>`)
+      .join("")}</tbody></table></div>`;
   }
 
   function renderMarkdown(md) {
     if (!md) return "";
     const src = String(md).replace(/\r\n/g, "\n");
     const parts = [];
-    const fenceRe = /```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g;
+    const fenceRe = /```([a-zA-Z0-9_+-]*)[^\n]*\n([\s\S]*?)(?:```|$)/g;
     let last = 0;
     let m;
     while ((m = fenceRe.exec(src)) !== null) {
-      if (m.index > last) {
-        parts.push({ type: "text", val: src.slice(last, m.index) });
-      }
+      if (m.index > last) parts.push({ type: "text", val: src.slice(last, m.index) });
       parts.push({ type: "code", lang: m[1] || "text", val: m[2] });
       last = fenceRe.lastIndex;
+      if (m[0].length === 0) break;
     }
-    if (last < src.length) {
-      parts.push({ type: "text", val: src.slice(last) });
-    }
+    if (last < src.length) parts.push({ type: "text", val: src.slice(last) });
 
     return parts
       .map((p) => {
         if (p.type === "code") {
           const codeEsc = esc(p.val.replace(/\n$/, ""));
-          const id = "cb-" + Math.random().toString(36).slice(2, 9);
-          return `<div class="code-block-wrap"><div class="code-block-hdr"><span>${esc(p.lang)}</span><button type="button" class="chip-btn copy-code-btn" data-copy-id="${id}">Copy</button></div><pre><code id="${id}">${codeEsc}</code></pre></div>`;
+          return `<div class="code-block-wrap"><div class="code-block-hdr"><span>${esc(p.lang)}</span><button type="button" class="chip-btn copy-code-btn">Copy</button></div><pre><code>${codeEsc}</code></pre></div>`;
         }
         const lines = p.val.split("\n");
         let html = "";
-        let inUl = false;
-        let inOl = false;
-        const closeLists = () => {
-          if (inUl) { html += "</ul>"; inUl = false; }
-          if (inOl) { html += "</ol>"; inOl = false; }
+        let list = null; // "ul" | "ol"
+        let para = [];
+        const closePara = () => {
+          if (para.length) html += `<p>${para.map(renderInline).join("<br>")}</p>`;
+          para = [];
         };
-        for (const line of lines) {
+        const closeList = () => {
+          if (list) html += `</${list}>`;
+          list = null;
+        };
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i];
+          if (/^\s*\|.*\|\s*$/.test(line) && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}/.test(lines[i + 1])) {
+            closePara();
+            closeList();
+            const rows = [line, lines[i + 1]];
+            i += 2;
+            while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) rows.push(lines[i++]);
+            i--;
+            html += renderTable(rows);
+            continue;
+          }
           const h = line.match(/^(#{1,4})\s+(.*)$/);
           if (h) {
-            closeLists();
-            const lvl = h[1].length;
-            html += `<h${lvl}>${renderInline(h[2])}</h${lvl}>`;
+            closePara();
+            closeList();
+            html += `<h${h[1].length}>${renderInline(h[2])}</h${h[1].length}>`;
             continue;
           }
-          const ul = line.match(/^\s*[-*]\s+(.*)$/);
-          if (ul) {
-            if (inOl) { html += "</ol>"; inOl = false; }
-            if (!inUl) { html += "<ul>"; inUl = true; }
-            html += `<li>${renderInline(ul[1])}</li>`;
+          if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) {
+            closePara();
+            closeList();
+            html += "<hr>";
             continue;
           }
-          const ol = line.match(/^\s*\d+\.\s+(.*)$/);
-          if (ol) {
-            if (inUl) { html += "</ul>"; inUl = false; }
-            if (!inOl) { html += "<ol>"; inOl = true; }
-            html += `<li>${renderInline(ol[1])}</li>`;
+          const ul = line.match(/^\s*[-*+]\s+(.*)$/);
+          const ol = !ul && line.match(/^\s*\d+[.)]\s+(.*)$/);
+          if (ul || ol) {
+            closePara();
+            const want = ul ? "ul" : "ol";
+            if (list !== want) {
+              closeList();
+              html += `<${want}>`;
+              list = want;
+            }
+            let item = (ul || ol)[1];
+            const task = item.match(/^\[([ xX])\]\s+(.*)$/);
+            if (task) {
+              item = `<span class="md-task ${task[1] === " " ? "" : "done"}">${task[1] === " " ? "○" : "✓"}</span> ${renderInline(task[2])}`;
+              html += `<li class="task">${item}</li>`;
+            } else {
+              html += `<li>${renderInline(item)}</li>`;
+            }
             continue;
           }
           const bq = line.match(/^>\s?(.*)$/);
           if (bq) {
-            closeLists();
+            closePara();
+            closeList();
             html += `<blockquote>${renderInline(bq[1])}</blockquote>`;
             continue;
           }
           if (!line.trim()) {
-            closeLists();
+            closePara();
+            closeList();
             continue;
           }
-          closeLists();
-          html += `<p>${renderInline(line)}</p>`;
+          closeList();
+          para.push(line);
         }
-        closeLists();
+        closePara();
+        closeList();
         return html;
       })
       .join("");
@@ -150,8 +200,13 @@
     for (const [k, v] of Object.entries(theme.colors)) {
       root.style.setProperty(`--${k}`, v);
     }
-    root.dataset.themeMode = theme.is_light ? "light" : "dark";
-    $("composer-theme-chip").textContent = `Theme: ${theme.name}`;
+    const mode = theme.is_light ? "light" : "dark";
+    root.dataset.themeMode = mode;
+    root.style.colorScheme = mode;
+    const nameEl = $("composer-theme-name");
+    if (nameEl) nameEl.textContent = theme.name;
+    const cyc = $("btn-cycle-theme");
+    if (cyc) cyc.title = `Theme: ${theme.name} — click for next`;
   }
 
   function renderThemesGallery() {
@@ -163,6 +218,11 @@
       if (q && !t.name.toLowerCase().includes(q) && !t.id.toLowerCase().includes(q)) return false;
       return true;
     });
+
+    if (!list.length) {
+      grid.innerHTML = `<div class="card"><p class="muted-text" style="margin:0">No themes match "${esc(state.themeQuery)}".</p></div>`;
+      return;
+    }
 
     grid.innerHTML = list
       .map((t) => {
@@ -185,7 +245,7 @@
             </div>
             <div class="theme-card-foot">
               <span class="theme-card-name">${esc(t.name)}</span>
-              <span class="theme-mode-tag">${active ? "active" : t.is_light ? "light" : "dark"}</span>
+              <span class="theme-mode-tag ${active ? "active" : ""}">${active ? "active" : t.is_light ? "light" : "dark"}</span>
             </div>
           </button>`;
       })
@@ -210,11 +270,18 @@
 
   // ---------- Sessions & Navigation ----------
 
+  function setSidebarOpen(open) {
+    $("sidebar").classList.toggle("open", open);
+    const bd = $("sidebar-backdrop");
+    if (bd) bd.hidden = !open;
+  }
+
   function switchView(name) {
     state.view = name;
     document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
     document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${name}`));
-    $("sidebar").classList.remove("open");
+    setSidebarOpen(false);
+    if (name === "chat") $("composer-input").focus();
     if (name === "packs") loadPacks();
     if (name === "themes") renderThemesGallery();
     if (name === "providers") loadProviders();
@@ -225,6 +292,10 @@
     const q = $("session-search").value.trim().toLowerCase();
     const el = $("session-list");
     const items = state.sessions.filter((s) => !q || (s.title || `Session #${s.id}`).toLowerCase().includes(q));
+    if (!items.length) {
+      el.innerHTML = `<div class="session-empty">${q ? "No matching sessions" : "No sessions yet"}</div>`;
+      return;
+    }
     el.innerHTML = items
       .map((s) => {
         const title = s.title || `Session #${s.id}`;
@@ -235,8 +306,8 @@
               <span class="session-meta">#${s.id} &middot; ${s.turns} turn${s.turns === 1 ? "" : "s"}</span>
             </div>
             <div class="session-acts">
-              <button type="button" class="tiny-btn" data-act="rename" title="Rename">✎</button>
-              <button type="button" class="tiny-btn danger" data-act="delete" title="Delete">✕</button>
+              <button type="button" class="tiny-btn" data-act="rename" title="Rename"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></button>
+              <button type="button" class="tiny-btn danger" data-act="delete" title="Delete"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
             </div>
           </div>`;
       })
@@ -277,94 +348,708 @@
     });
   }
 
-  // ---------- Chat Rendering ----------
+  // ---------- Chat Rendering (Terminal-Grade Status Blocks & Thoughts) ----------
+
+  function countLines(s) {
+    if (!s) return 0;
+    const t = String(s).replace(/\n+$/, "");
+    return t ? t.split("\n").length : 0;
+  }
+
+  function fmtChars(n) {
+    return n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k` : String(n);
+  }
+
+  function fmtDuration(ms) {
+    if (!ms || ms < 1) return "";
+    if (ms < 1000) return `${Math.round(ms)}ms`;
+    const s = ms / 1000;
+    if (s < 10) return `${s.toFixed(1)}s`;
+    if (s < 60) return `${Math.round(s)}s`;
+    return `${Math.floor(s / 60)}m ${Math.round(s % 60)}s`;
+  }
+
+  function shortPath(p, maxLen = 40) {
+    if (!p) return "";
+    const norm = String(p).replace(/\\/g, "/").replace(/\/+$/, "");
+    if (norm.length <= maxLen) return norm;
+    const parts = norm.split("/").filter(Boolean);
+    return parts.length >= 2 ? parts.slice(-2).join("/") : norm.slice(-maxLen);
+  }
+
+  function lastNonEmptyLine(text) {
+    const lines = String(text || "").split("\n").map((l) => l.trim()).filter(Boolean);
+    return lines.length ? lines[lines.length - 1] : "";
+  }
+
+  function isProtocolErrorBody(body) {
+    if (!body) return false;
+    return /^(parse|cut|truncated|trailing):/.test(body);
+  }
+
+  function extractTokenAfter(s, prefix) {
+    if (!s || !s.startsWith(prefix)) return "";
+    let rest = s.slice(prefix.length).trimStart();
+    if (!rest) return "";
+    rest = rest.split(/\r?\n/)[0];
+    const cut = rest.search(/(?::(?:\s|$)|\slines=|\s\()/);
+    const tok = (cut >= 0 ? rest.slice(0, cut) : rest).trim();
+    return tok ? shortPath(tok, 38) : "";
+  }
+
+  // Exact port of tui/chat.c derive_single_label()
+  function deriveSingleLabel(ev) {
+    const b = ev.body || "";
+    if (ev.kind === "err") {
+      if (b.startsWith("parse:")) return "Protocol parse error";
+      if (b.startsWith("cut:")) return "Cut error (forged §)";
+      if (b.startsWith("truncated:")) return "Truncated output";
+      if (b.startsWith("wait cancelled")) return "Wait cancelled";
+      const snip = b.split(/\r?\n/)[0].slice(0, 52);
+      return `Error: ${snip}`;
+    }
+    if (b.startsWith("read ")) {
+      const p = extractTokenAfter(b, "read ");
+      return p ? `Read ${p}` : "Read file";
+    }
+    if (b.startsWith("write ")) {
+      const p = extractTokenAfter(b, "write ");
+      return p ? `Write ${p}` : "Write file";
+    }
+    if (b.startsWith("edit ")) {
+      const p = extractTokenAfter(b, "edit ");
+      return p ? `Edit ${p}` : "Edit file";
+    }
+    if (b.startsWith("patch ")) {
+      const p = extractTokenAfter(b, "patch ");
+      return p ? `Patch ${p}` : "Patch file";
+    }
+    if (b.startsWith("bash ")) return "Shell command";
+    if (b.startsWith("bg ") || b.startsWith("bglog ") || b.startsWith("bgkill ")) return "Background job";
+    if (b.startsWith("look attached:") || b.startsWith("look ")) {
+      if (b.includes(",")) return "Inspected images";
+      const img = extractTokenAfter(b, "look attached:") || extractTokenAfter(b, "look ");
+      if (img) {
+        const base = img.split("/").pop();
+        return `Inspected ${base}`;
+      }
+      return "Inspected image";
+    }
+    if (b.startsWith("grep ")) return "Search workspace";
+    if (b.startsWith("find ")) return "Find files";
+    if (b.startsWith("sub ")) {
+      const name = extractTokenAfter(b, "sub ");
+      const rm = b.match(/role=([^,)\s]+)/);
+      if (name && rm) return `Spawned ${rm[1]} subagent ${name}`;
+      return name ? `Spawned subagent ${name}` : "Spawned subagent";
+    }
+    if (b.startsWith("submsg ")) {
+      const name = extractTokenAfter(b, "submsg ");
+      return name ? `Messaged subagent ${name}` : "Messaged subagent";
+    }
+    if (b.startsWith("subfree:")) return "Freed subagent";
+    if (b.startsWith("wait:") || b.startsWith("wait ") || b.startsWith("§from ")) {
+      const idx = b.startsWith("§from ") ? 0 : b.indexOf("§from ");
+      if (idx >= 0) {
+        const fr = b.slice(idx + 6);
+        const name = (fr.match(/^(\S+)/) || [])[1];
+        const verdict = (fr.match(/verdict=(\S+)/) || [])[1];
+        const status = (fr.match(/status=(\S+)/) || [])[1];
+        const turns = (fr.match(/turns=(\S+)/) || [])[1];
+        if (name) {
+          const badge = verdict || (status && status !== "done" ? status : "");
+          if (badge && turns) return `Subagent ${name} finished (${badge} · ${turns} turns)`;
+          if (badge) return `Subagent ${name} finished (${badge})`;
+          if (turns) return `Subagent ${name} finished (${turns} turns)`;
+          return `Subagent ${name} finished`;
+        }
+      }
+      if (b.includes("interrupted")) return "Wait interrupted by message";
+      if (b.includes("timeout")) return "Wait timed out";
+      return "Waited for subagent";
+    }
+    if (b.startsWith("web ")) return "Web search";
+    if (b.startsWith("fetch ")) return "Fetch page";
+    if (b.startsWith("skill ")) {
+      const sk = extractTokenAfter(b, "skill ");
+      return sk ? `Load skill ${sk}` : "Load skill";
+    }
+    if (b.startsWith("digest ")) {
+      const p = extractTokenAfter(b, "digest ");
+      return p ? `Digest ${p}` : "Digest file";
+    }
+    if (b.startsWith("mv ")) return "Move file";
+    if (b.startsWith("rm ")) return "Remove file";
+    const firstWord = b.split(/[\s:\n]/)[0];
+    if (firstWord && /^[A-Za-z_][\w-]{1,20}$/.test(firstWord)) {
+      return `${firstWord.charAt(0).toUpperCase()}${firstWord.slice(1)}`;
+    }
+    return "Tool action";
+  }
+
+  // Exact port of tui/chat.c derive_activity_label()
+  function deriveActivityLabel(evs) {
+    let nAll = 0, nReads = 0, nWrites = 0, nBash = 0, nLook = 0, nSub = 0, nWait = 0, nErr = 0;
+    let onlyEv = null, waitEv = null;
+    for (const e of evs) {
+      if (e.kind !== "out" && e.kind !== "err") continue;
+      onlyEv = e;
+      nAll++;
+      if (e.kind === "err") nErr++;
+      const b = e.body || "";
+      if (b.startsWith("read ")) nReads++;
+      else if (/^(write|edit|patch|mv|rm) /.test(b)) nWrites++;
+      else if (/^(bash|bg) /.test(b)) nBash++;
+      else if (b.startsWith("look ")) nLook++;
+      else if (/^(sub |submsg |subfree:)/.test(b)) nSub++;
+      else if (/^(wait:|wait |§from )/.test(b)) { nWait++; waitEv = e; }
+    }
+    const hasError = nErr > 0;
+    if (nAll === 1 && onlyEv) return { label: deriveSingleLabel(onlyEv), hasError };
+    if (nWait === 1 && waitEv && nErr === 0 && nAll === nSub + nWait) {
+      return { label: deriveSingleLabel(waitEv), hasError };
+    }
+    if (nAll > 0 && nErr === nAll) return { label: "Tool errors", hasError: true };
+    if (nReads === nAll) return { label: `Read ${nReads} files`, hasError };
+    if (nWrites === nAll) return { label: `Edited ${nWrites} files`, hasError };
+    if (nBash === nAll) return { label: `Ran ${nBash} commands`, hasError };
+    if (nLook === nAll) return { label: "Inspected images", hasError };
+    const parts = [];
+    if (nWait) parts.push("wait");
+    if (nSub) parts.push("subagent");
+    if (nReads) parts.push("read");
+    if (nWrites) parts.push("edit");
+    if (nBash) parts.push("shell");
+    if (nLook) parts.push("inspect");
+    const label = parts.length
+      ? parts.join(" & ").replace(/^./, (c) => c.toUpperCase())
+      : "Tool actions";
+    return { label, hasError };
+  }
+
+  // Exact port of src/session.c activity_summary(..., true)
+  function activitySummary(evs) {
+    let edits = 0, tools = 0, errors = 0;
+    for (const e of evs) {
+      const isOut = e.kind === "out";
+      const isErr = e.kind === "err";
+      if (!isOut && !isErr) continue;
+      if (isErr) errors++;
+      const b = e.body || "";
+      if (/^(edit|write|patch|mv|rm) /.test(b)) edits++;
+      else if (isOut) tools++;
+    }
+    const out = [];
+    if (edits) out.push(`${edits} edit${edits === 1 ? "" : "s"}`);
+    if (tools) out.push(`${tools} tool${tools === 1 ? "" : "s"}`);
+    if (errors) out.push(`${errors} error${errors === 1 ? "" : "s"}`);
+    return out.join(", ");
+  }
+
+  // Port of tui/chat.c chat_project(): groups raw session events into messages + terminal status blocks.
+  function projectChat(events) {
+    const entries = [];
+    let group = null;
+
+    for (let first = 0; first < events.length; ) {
+      const head = events[first];
+      let end = first;
+      while (end < events.length && events[end].turn === head.turn) {
+        const e = events[end];
+        if (
+          e.kind === "say" ||
+          e.kind === "user" ||
+          e.kind === "partial" ||
+          e.kind === "compact" ||
+          e.kind === "thoughts" ||
+          e.kind === "reasoning"
+        ) {
+          entries.push({ type: "message", event: e });
+          group = null;
+        }
+        end++;
+      }
+
+      let timedTurn = 0;
+      for (let i = first; i < end; i++) {
+        const e = events[i];
+        const isStatus = e.kind === "status";
+        if (e.kind === "ask") {
+          entries.push({ type: "message", event: e });
+          group = null;
+          continue;
+        }
+        if (!isStatus && e.kind !== "out" && e.kind !== "err") continue;
+
+        const protoErr = e.kind === "err" && isProtocolErrorBody(e.body);
+        if (!group || protoErr || (isStatus && group.status !== e.body)) {
+          group = {
+            type: "status",
+            key: `sb-${e.turn}-${e.id}`,
+            status: isStatus ? e.body : "",
+            explicitStatus: isStatus,
+            events: [],
+            turns: [],
+            elapsedMs: 0,
+            hasError: false,
+          };
+          entries.push(group);
+        }
+        group.events.push(e);
+        if (!isStatus && !group.turns.includes(e.turn)) {
+          group.turns.push(e.turn);
+        }
+        if (isStatus || timedTurn !== e.turn) {
+          group.elapsedMs += e.elapsed_ms || 0;
+          timedTurn = e.turn;
+        }
+        if (protoErr) group = null;
+      }
+      first = end;
+    }
+
+    for (const entry of entries) {
+      if (entry.type !== "status") continue;
+      const derived = deriveActivityLabel(entry.events);
+      if (!entry.explicitStatus) {
+        entry.label = derived.label;
+        entry.hasError = derived.hasError;
+      } else {
+        entry.label = entry.status;
+        entry.hasError = entry.events.some((ev) => ev.kind === "err");
+      }
+      entry.counts = activitySummary(entry.events);
+    }
+    return entries;
+  }
+
+  function renderDiffLines(text) {
+    return String(text || "")
+      .split("\n")
+      .map((ln) => {
+        const cls =
+          ln.startsWith("+") && !ln.startsWith("+++")
+            ? "diff-add"
+            : ln.startsWith("-") && !ln.startsWith("---")
+            ? "diff-del"
+            : ln.startsWith("@@") || ln.startsWith("diff ")
+            ? "diff-hunk"
+            : "";
+        return `<div class="diff-line ${cls}">${esc(ln)}</div>`;
+      })
+      .join("");
+  }
+
+  function renderEditBody(body) {
+    // Parse &search / &replace pairs into a clean diff preview.
+    const lines = String(body || "").split("\n");
+    let mode = "";
+    const out = [];
+    for (const ln of lines) {
+      if (ln.trim() === "&search") {
+        mode = "del";
+        continue;
+      }
+      if (ln.trim() === "&replace") {
+        mode = "add";
+        continue;
+      }
+      if (mode === "del") out.push(`<div class="diff-line diff-del">- ${esc(ln)}</div>`);
+      else if (mode === "add") out.push(`<div class="diff-line diff-add">+ ${esc(ln)}</div>`);
+      else out.push(`<div class="diff-line">${esc(ln)}</div>`);
+    }
+    return `<div class="act-diff">${out.join("")}</div>`;
+  }
+
+  function renderActivityDetails(sid, turns, fallbackEvents) {
+    const missing = turns.filter((t) => !state.activityCache.has(`${sid}:${t}`));
+    if (missing.length) {
+      const loading = missing.some((t) => state.activityLoading.has(`${sid}:${t}`));
+      if (loading) {
+        return `<div class="sb-loading"><span class="spinner" aria-hidden="true"></span><span>Loading command details…</span></div>`;
+      }
+      // Show compact fallback rows until loaded
+      return fallbackEvents
+        .filter((e) => e.kind === "out" || e.kind === "err")
+        .map((e) => {
+          const head = (e.body || "").split("\n")[0];
+          return `<div class="act-cmd"><div class="act-cmd-head"><span class="step-dot ${e.kind === "err" ? "err" : "ok"}"></span><span class="act-cmd-arg">${esc(head)}</span></div></div>`;
+        })
+        .join("");
+    }
+
+    const html = [];
+    for (const turn of turns) {
+      const evs = state.activityCache.get(`${sid}:${turn}`) || [];
+      for (let i = 0; i < evs.length; i++) {
+        const ev = evs[i];
+        if (ev.kind === "command") {
+          const nl = ev.body.indexOf("\n");
+          const head = nl >= 0 ? ev.body.slice(0, nl) : ev.body;
+          const cmdBody = nl >= 0 ? ev.body.slice(nl + 1) : "";
+          const sp = head.indexOf(" ");
+          const cmdName = sp >= 0 ? head.slice(0, sp) : head;
+          const cmdArg = sp >= 0 ? head.slice(sp + 1).trim() : "";
+
+          // Pair following out/err result if present
+          let resEv = null;
+          if (i + 1 < evs.length && (evs[i + 1].kind === "out" || evs[i + 1].kind === "err")) {
+            resEv = evs[++i];
+          }
+          let diffEv = null;
+          if (i + 1 < evs.length && evs[i + 1].kind === "diff") {
+            diffEv = evs[++i];
+          }
+
+          const isErr = resEv && resEv.kind === "err";
+          const resBody = resEv ? resEv.body || "" : "";
+          const rnl = resBody.indexOf("\n");
+          const resHead = rnl >= 0 ? resBody.slice(0, rnl) : resBody;
+          const resRest = rnl >= 0 ? resBody.slice(rnl + 1) : "";
+          const cmdKey = `cmd-${sid}-${turn}-${i}`;
+
+          // Build subtle right-side result pill
+          let badge = "";
+          if (isErr) {
+            badge = `<span class="step-meta err">error</span>`;
+          } else if (cmdName === "&bash" || cmdName === "&bg") {
+            const em = resHead.match(/exit\s+(-?\d+)(?:\s+\(([^)]+)\))?/);
+            if (em) {
+              const bad = em[1] !== "0";
+              badge = `<span class="step-meta ${bad ? "err" : ""}">exit ${esc(em[1])}${em[2] ? ` · ${esc(em[2])}` : ""}</span>`;
+            }
+          } else if (resRest) {
+            const lc = countLines(resRest);
+            badge = `<span class="step-meta">${lc} line${lc === 1 ? "" : "s"}</span>`;
+          } else if (cmdBody) {
+            const lc = countLines(cmdBody);
+            badge = `<span class="step-meta">${lc} line${lc === 1 ? "" : "s"}</span>`;
+          }
+
+          // Assemble inner body (command input + output)
+          let inner = "";
+          if (cmdName === "&edit" && cmdBody) {
+            inner += renderEditBody(cmdBody);
+          } else if (cmdName === "&patch" && cmdBody) {
+            inner += `<div class="act-diff">${renderDiffLines(cmdBody)}</div>`;
+          } else if (cmdName === "&bash" || cmdName === "&bg") {
+            if (cmdBody) {
+              inner += `<pre class="act-code cmd-in">${esc(cmdBody)}</pre>`;
+            }
+            if (resRest) {
+              const trimmed = resRest.length > 16000 ? resRest.slice(0, 16000) + "\n… (truncated)" : resRest;
+              inner += `<pre class="act-code${isErr ? " is-err" : ""}">${esc(trimmed)}</pre>`;
+            } else if (isErr && resHead) {
+              inner += `<pre class="act-code is-err">${esc(resHead)}</pre>`;
+            }
+          } else if (cmdName === "&write" || cmdName === "&append") {
+            if (cmdBody) {
+              const lc = countLines(cmdBody);
+              const trimmed = cmdBody.length > 20000 ? cmdBody.slice(0, 20000) + "\n… (truncated)" : cmdBody;
+              if (lc > 10) {
+                const openCode = state.openKeys.has(`${cmdKey}-code`);
+                inner += `<details class="act-fold" data-key="${cmdKey}-code"${openCode ? " open" : ""}><summary><span>${esc(resHead || "File content")}</span><span class="muted-text">${lc} lines</span></summary><pre class="act-code">${esc(trimmed)}</pre></details>`;
+              } else {
+                inner += `<pre class="act-code">${esc(trimmed)}</pre>`;
+              }
+            }
+            if (isErr && resBody) inner += `<pre class="act-code is-err">${esc(resBody)}</pre>`;
+          } else if (cmdName === "&read") {
+            if (resRest) {
+              const lc = countLines(resRest);
+              const trimmed = resRest.length > 20000 ? resRest.slice(0, 20000) + "\n… (truncated)" : resRest;
+              const isDiff = /\.diff lines=|\.patch lines=/.test(resHead);
+              const bodyHtml = isDiff
+                ? `<div class="act-diff">${renderDiffLines(trimmed)}</div>`
+                : `<pre class="act-code">${esc(trimmed)}</pre>`;
+              if (lc > 10) {
+                const openCode = state.openKeys.has(`${cmdKey}-out`);
+                inner += `<details class="act-fold" data-key="${cmdKey}-out"${openCode ? " open" : ""}><summary><span>${esc(resHead)}</span><span class="muted-text">${lc} lines</span></summary>${bodyHtml}</details>`;
+              } else {
+                inner += bodyHtml;
+              }
+            } else if (resHead) {
+              inner += `<div class="act-note${isErr ? " is-err" : ""}">${esc(resHead)}</div>`;
+            }
+          } else {
+            if (cmdBody) {
+              inner += `<pre class="act-code cmd-in">${esc(cmdBody.slice(0, 8000))}</pre>`;
+            }
+            if (resBody) {
+              const lc = countLines(resBody);
+              const trimmed = resBody.length > 16000 ? resBody.slice(0, 16000) + "\n… (truncated)" : resBody;
+              if (lc > 10) {
+                const openCode = state.openKeys.has(`${cmdKey}-out`);
+                inner += `<details class="act-fold" data-key="${cmdKey}-out"${openCode ? " open" : ""}><summary><span>${esc(resHead)}</span><span class="muted-text">${lc} lines</span></summary><pre class="act-code${isErr ? " is-err" : ""}">${esc(trimmed)}</pre></details>`;
+              } else {
+                inner += `<pre class="act-code${isErr ? " is-err" : ""}">${esc(trimmed)}</pre>`;
+              }
+            }
+          }
+          if (diffEv && diffEv.body) {
+            inner += `<div class="act-diff">${renderDiffLines(diffEv.body)}</div>`;
+          }
+
+          html.push(`
+            <div class="act-cmd">
+              <div class="act-cmd-head">
+                <span class="step-dot ${isErr ? "err" : "ok"}"></span>
+                <span class="act-cmd-verb">${esc(cmdName)}</span>
+                ${cmdArg ? `<span class="act-cmd-arg" title="${esc(cmdArg)}">${esc(cmdArg)}</span>` : ""}
+                ${badge}
+              </div>
+              ${inner ? `<div class="act-cmd-body">${inner}</div>` : ""}
+            </div>`);
+        } else if (ev.kind === "diff") {
+          html.push(`<div class="act-cmd"><div class="act-diff">${renderDiffLines(ev.body)}</div></div>`);
+        } else if (ev.kind === "aborted") {
+          html.push(`<div class="act-cmd"><div class="act-cmd-head"><span class="step-dot skip"></span><span class="act-cmd-verb">skipped</span><span class="act-cmd-arg">${esc(ev.body)}</span></div></div>`);
+        } else {
+          const isErr = ev.kind === "err";
+          const body = ev.body || "";
+          const nl = body.indexOf("\n");
+          const head = nl >= 0 ? body.slice(0, nl) : body;
+          const rest = nl >= 0 ? body.slice(nl + 1) : "";
+          html.push(`
+            <div class="act-cmd">
+              <div class="act-cmd-head">
+                <span class="step-dot ${isErr ? "err" : "ok"}"></span>
+                <span class="act-cmd-arg">${esc(head)}</span>
+              </div>
+              ${rest ? `<div class="act-cmd-body"><pre class="act-code${isErr ? " is-err" : ""}">${esc(rest.slice(0, 12000))}</pre></div>` : ""}
+            </div>`);
+        }
+      }
+    }
+    return html.length ? html.join("") : `<div class="act-note">No detailed command log for this block.</div>`;
+  }
+
+  async function ensureTurnsLoaded(sid, turns, blockEl) {
+    const missing = turns.filter(
+      (t) => !state.activityCache.has(`${sid}:${t}`) && !state.activityLoading.has(`${sid}:${t}`)
+    );
+    if (!missing.length) return;
+    missing.forEach((t) => state.activityLoading.add(`${sid}:${t}`));
+    const bodyEl = blockEl && blockEl.querySelector(".sb-body");
+    if (bodyEl) {
+      bodyEl.innerHTML = `<div class="sb-loading"><span class="spinner" aria-hidden="true"></span><span>Loading command details…</span></div>`;
+    }
+    try {
+      const res = await api(`/api/sessions/${sid}/activity?turns=${missing.join(",")}`);
+      for (const t of res.turns || []) {
+        state.activityCache.set(`${sid}:${t.turn}`, t.events || []);
+      }
+      // Mark any missing turn IDs empty so we don't re-fetch endlessly
+      for (const mt of missing) {
+        if (!state.activityCache.has(`${sid}:${mt}`)) {
+          state.activityCache.set(`${sid}:${mt}`, []);
+        }
+      }
+    } catch (e) {
+      if (bodyEl) bodyEl.innerHTML = `<div class="act-note is-err">${esc(e.message)}</div>`;
+      return;
+    } finally {
+      missing.forEach((t) => state.activityLoading.delete(`${sid}:${t}`));
+    }
+    if (bodyEl && state.activeSession && state.activeSession.id === sid) {
+      bodyEl.innerHTML = renderActivityDetails(sid, turns, []);
+    }
+  }
+
+  function renderThoughtRow(ev) {
+    const key = `th-${ev.id}`;
+    const open = state.openKeys.has(key);
+    const text = (ev.body || "").trim();
+    const preview = lastNonEmptyLine(text);
+    const heading = ev.kind === "thoughts" ? "Thoughts" : "Thought";
+    return `
+      <details class="think" data-key="${key}"${open ? " open" : ""}>
+        <summary class="think-head">
+          <span class="think-icon" aria-hidden="true">◇</span>
+          <span class="think-title">${heading}</span>
+          <span class="think-meta">${fmtChars(text.length)} chars</span>
+          <span class="think-preview">${esc(preview)}</span>
+          <span class="chev" aria-hidden="true"></span>
+        </summary>
+        <div class="think-body-wrap">
+          <div class="think-body">${esc(text)}</div>
+          <button type="button" class="tiny-copy-btn" data-copy-think title="Copy reasoning">Copy</button>
+        </div>
+      </details>`;
+  }
+
+  function renderStatusBlock(sid, entry) {
+    const open = state.openKeys.has(entry.key);
+    const dots =
+      entry.explicitStatus && !/(\.\.\.|…)$/.test(entry.label) ? "..." : "";
+    const dur = fmtDuration(entry.elapsedMs);
+    const metaParts = [];
+    if (entry.counts) metaParts.push(entry.counts);
+    if (dur) metaParts.push(dur);
+    const metaHtml = metaParts.length
+      ? `<span class="sb-meta${entry.hasError ? " err" : ""}">${esc(metaParts.join(" · "))}</span>`
+      : "";
+    const hasTurns = entry.turns.length > 0;
+    if (!hasTurns) {
+      return `
+        <div class="status-block static">
+          <div class="sb-head">
+            <span class="sb-dot">·</span>
+            <span class="sb-label">${esc(entry.label + dots)}</span>
+            ${metaHtml}
+          </div>
+        </div>`;
+    }
+    const bodyHtml = open ? renderActivityDetails(sid, entry.turns, entry.events) : "";
+    return `
+      <details class="status-block${entry.hasError ? " has-err" : ""}" data-key="${entry.key}" data-turns="${entry.turns.join(",")}"${open ? " open" : ""}>
+        <summary class="sb-head">
+          <span class="sb-chev" aria-hidden="true"></span>
+          <span class="sb-label">${esc(entry.label + dots)}</span>
+          ${metaHtml}
+        </summary>
+        <div class="sb-body">${bodyHtml}</div>
+      </details>`;
+  }
 
   function renderChat() {
     const sess = state.activeSession;
+    const sid = sess ? sess.id : 0;
     const events = (sess && sess.events) || [];
     const hero = $("welcome-hero");
     const box = $("chat-messages");
-    const showThoughts = !!(state.status && state.status.show_thoughts);
 
-    const hasContent = events.length > 0 || state.streamSay || state.streamReasoning || state.liveTools.length > 0;
+    const hasContent =
+      events.length > 0 || state.streamSay || state.streamReasoning || state.liveTools.length > 0;
     hero.hidden = hasContent;
 
-    // Group events by turn into user cards, assistant say cards, thoughts, and activity batches.
+    const entries = projectChat(events);
     let html = "";
-    let i = 0;
-    while (i < events.length) {
-      const e = events[i];
-      if (e.kind === "user") {
-        html += `<article class="msg-card msg-user"><div class="msg-role-hdr"><span>You</span><span>Turn #${e.turn}</span></div><div class="msg-body">${renderMarkdown(e.body)}</div></article>`;
-        i++;
+    let railItems = [];
+    const flushRail = () => {
+      if (railItems.length) {
+        html += `<div class="work-rail">${railItems.join("")}</div>`;
+        railItems = [];
+      }
+    };
+
+    for (const entry of entries) {
+      if (entry.type === "status") {
+        railItems.push(renderStatusBlock(sid, entry));
         continue;
       }
-      if (e.kind === "compact") {
-        html += `<div class="thought-box"><div style="padding:8px 12px;font-size:12px;color:var(--accent)">⟳ Context compacted into warm handover epoch: ${esc(e.body)}</div></div>`;
-        i++;
-        continue;
-      }
-      // Collect consecutive non-user events of the same turn.
-      const turn = e.turn;
-      const turnEvs = [];
-      while (i < events.length && events[i].turn === turn && events[i].kind !== "user") {
-        turnEvs.push(events[i]);
-        i++;
-      }
-      const thoughts = turnEvs.filter((x) => x.kind === "reasoning" || x.kind === "thoughts");
-      const says = turnEvs.filter((x) => x.kind === "say");
-      const tools = turnEvs.filter((x) => x.kind === "cmd" || x.kind === "out" || x.kind === "err" || x.kind === "aborted");
-
-      if (showThoughts && thoughts.length) {
-        const tText = thoughts.map((x) => x.body).join("\n\n");
-        html += `<details class="thought-box"><summary><span>Reasoning</span><span class="muted-text">${tText.length} chars</span></summary><div class="thought-body">${esc(tText)}</div></details>`;
-      }
-
-      if (tools.length) {
-        const cmds = tools.filter((x) => x.kind === "cmd");
-        const errs = tools.filter((x) => x.kind === "err").length;
-        const label = cmds.length ? `${cmds.length} command${cmds.length === 1 ? "" : "s"}` : `${tools.length} tool event${tools.length === 1 ? "" : "s"}`;
-        const rows = [];
-        for (let t = 0; t < tools.length; t++) {
-          const ev = tools[t];
-          if (ev.kind === "cmd") {
-            const firstLine = ev.body.split("\n")[0];
-            const next = tools[t + 1];
-            let resHtml = "";
-            let badgeCls = "ok";
-            if (next && (next.kind === "out" || next.kind === "err" || next.kind === "aborted")) {
-              badgeCls = next.kind === "out" ? "ok" : "err";
-              resHtml = `<pre class="tool-out">${esc(next.body.slice(0, 4000))}</pre>`;
-              t++;
-            }
-            rows.push(`<div class="tool-item"><div class="tool-item-hdr"><span class="tool-badge ${badgeCls}">${esc(firstLine.split(" ")[0])}</span><span>${esc(firstLine.slice(firstLine.indexOf(" ") + 1))}</span></div>${resHtml}</div>`);
-          } else {
-            rows.push(`<div class="tool-item"><div class="tool-item-hdr"><span class="tool-badge ${ev.kind === "out" ? "ok" : "err"}">§${esc(ev.kind)}</span></div><pre class="tool-out">${esc(ev.body.slice(0, 4000))}</pre></div>`);
-          }
+      const e = entry.event;
+      if (e.kind === "reasoning" || e.kind === "thoughts") {
+        if (e.body && e.body.trim()) {
+          railItems.push(renderThoughtRow(e));
         }
-        html += `<details class="activity-box"><summary><span>${label}</span>${errs ? `<span class="tool-badge err">${errs} err</span>` : `<span class="tool-badge ok">ok</span>`}</summary><div class="activity-list">${rows.join("")}</div></details>`;
+        continue;
+      }
+      if (e.kind === "partial") {
+        const body = e.body || "";
+        const sp = body.indexOf(" ");
+        const txt = sp >= 0 ? body.slice(sp + 1) : body;
+        railItems.push(
+          `<div class="status-block static"><div class="sb-head"><span class="sb-dot">◌</span><span class="sb-label">${esc(txt)} <span class="muted-text">(incomplete)</span></span></div></div>`
+        );
+        continue;
+      }
+      if (e.kind === "ask") {
+        const nl = (e.body || "").indexOf("\n");
+        const q = (nl >= 0 ? e.body.slice(0, nl) : e.body || "").replace(/ \[multi\]$/, "");
+        railItems.push(
+          `<div class="ask-line"><span class="ask-q">? ${esc(q)}</span>${e.answer ? `<span class="ask-a">↳ ${esc(e.answer)}</span>` : ""}</div>`
+        );
+        continue;
       }
 
-      for (const sy of says) {
-        const ms = sy.elapsed_ms ? `${(sy.elapsed_ms / 1000).toFixed(1)}s` : "";
-        html += `<article class="msg-card"><div class="msg-role-hdr"><span>Colosseum</span><span>${esc(ms)}</span></div><div class="msg-body">${renderMarkdown(sy.body)}</div></article>`;
+      flushRail();
+      if (e.kind === "user") {
+        html += `
+          <article class="msg-user" data-raw="${esc(e.body)}">
+            <div class="msg-body">${renderMarkdown(e.body)}</div>
+            <div class="msg-hover-bar">
+              <span class="msg-turn-tag">#${e.turn}</span>
+              <button type="button" class="tiny-copy-btn" data-copy-msg title="Copy message">Copy</button>
+            </div>
+          </article>`;
+      } else if (e.kind === "compact") {
+        const nl = (e.body || "").indexOf("\n");
+        const first = nl >= 0 ? e.body.slice(0, nl) : e.body || "Context compacted";
+        const rest = nl >= 0 ? e.body.slice(nl + 1).trim() : "";
+        html += `<div class="divider-line"><span>${esc(first)}</span></div>`;
+        if (rest) {
+          const ck = `cp-${e.id}`;
+          html += `
+            <details class="think" data-key="${ck}"${state.openKeys.has(ck) ? " open" : ""}>
+              <summary class="think-head">
+                <span class="think-icon" aria-hidden="true">⟳</span>
+                <span class="think-title">Handover summary</span>
+                <span class="think-preview">${esc(lastNonEmptyLine(rest))}</span>
+                <span class="chev" aria-hidden="true"></span>
+              </summary>
+              <div class="think-body-wrap"><div class="think-body">${esc(rest)}</div></div>
+            </details>`;
+        }
+      } else if (e.kind === "say") {
+        if (e.body && e.body.trim()) {
+          const cycle = e.cycle_ms ? `Cycle · ${fmtDuration(e.cycle_ms)}` : e.elapsed_ms ? fmtDuration(e.elapsed_ms) : "";
+          html += `
+            <article class="msg-agent" data-raw="${esc(e.body)}">
+              <span class="agent-dot" aria-hidden="true">●</span>
+              <div class="msg-agent-inner">
+                <div class="msg-body">${renderMarkdown(e.body)}</div>
+                <div class="msg-foot-row">
+                  ${cycle ? `<span class="msg-foot">${esc(cycle)}</span>` : `<span></span>`}
+                  <button type="button" class="tiny-copy-btn" data-copy-msg title="Copy reply">Copy</button>
+                </div>
+              </div>
+            </article>`;
+        }
       }
     }
+    flushRail();
 
     box.innerHTML = html;
-    box.querySelectorAll(".copy-code-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const target = $(btn.dataset.copyId);
-        if (target) {
-          navigator.clipboard.writeText(target.textContent);
-          btn.textContent = "Copied!";
-          setTimeout(() => (btn.textContent = "Copy"), 1400);
-        }
-      });
+
+    // Trigger lazy detail load for any status block that was kept open across re-render
+    box.querySelectorAll("details.status-block[open]").forEach((d) => {
+      const turns = (d.dataset.turns || "").split(",").map(Number).filter(Boolean);
+      if (turns.length && sid) ensureTurnsLoaded(sid, turns, d);
     });
 
     renderLiveRegion();
     renderAskBanner();
+  }
+
+  function liveToolRowHtml(t, idx) {
+    const key = `live-${idx}`;
+    const open = state.openKeys.has(key);
+    const out = t.output ? String(t.output).replace(/^[^\n]*\n?/, "") : "";
+    const lines = countLines(out);
+    const st = !t.kind ? "run" : t.kind === "err" ? "err" : "ok";
+    const meta =
+      st === "run"
+        ? `<span class="step-meta running">running</span>`
+        : st === "err"
+        ? `<span class="step-meta err">error</span>`
+        : lines
+        ? `<span class="step-meta">${lines} line${lines === 1 ? "" : "s"}</span>`
+        : "";
+    const head = `<span class="step-dot ${st}"></span><span class="act-cmd-verb">&amp;${esc(t.name)}</span>${t.argument ? `<span class="act-cmd-arg" title="${esc(t.argument)}">${esc(t.argument)}</span>` : ""}${meta}`;
+    if (!out) {
+      return `<div class="act-cmd live"><div class="act-cmd-head">${head}</div></div>`;
+    }
+    return `
+      <details class="act-cmd live" data-key="${key}"${open ? " open" : ""}>
+        <summary class="act-cmd-head">${head}<span class="chev" aria-hidden="true"></span></summary>
+        <div class="act-cmd-body"><pre class="act-code${st === "err" ? " is-err" : ""}">${esc(out.slice(0, 12000))}</pre></div>
+      </details>`;
+  }
+
+  function liveSignature() {
+    const statusTxt = (state.status && state.status.live_status) || "";
+    return `${statusTxt}|${state.liveTools.map((t) => `${t.name}|${t.argument}|${t.kind}|${(t.output || "").length}`).join(";")}`;
   }
 
   function renderLiveRegion() {
@@ -373,26 +1058,68 @@
     if (!busy && !state.streamSay && !state.streamReasoning && !state.liveTools.length) {
       el.hidden = true;
       el.innerHTML = "";
+      el.dataset.sig = "";
       return;
     }
     el.hidden = false;
-    let html = "";
-    if (state.streamReasoning) {
-      html += `<details class="thought-box" open><summary><span>Thinking...</span></summary><div class="thought-body">${esc(state.streamReasoning)}</div></details>`;
+
+    // Fast path: only live reasoning grew -> update text in place so ticker scrolls smoothly!
+    const sig = `${state.streamReasoning ? 1 : 0}|${state.liveThinkOpen ? 1 : 0}|${liveSignature()}|${state.streamSay.length}`;
+    const win = el.querySelector(".think-window");
+    if (el.dataset.sig === sig && win) {
+      win.textContent = state.streamReasoning;
+      const meta = el.querySelector(".think-live .think-meta");
+      if (meta) meta.textContent = `${fmtChars(state.streamReasoning.length)} chars`;
+      if (!state.liveThinkOpen) {
+        win.scrollTop = win.scrollHeight;
+      }
+      scrollChatBottom();
+      return;
     }
-    if (state.streamSay) {
-      html += `<article class="msg-card"><div class="msg-role-hdr"><span>Colosseum</span></div><div class="msg-body">${renderMarkdown(state.streamSay)}</div></article>`;
+    el.dataset.sig = sig;
+
+    let rail = "";
+    if (state.streamReasoning) {
+      rail += `
+        <div class="think think-live${state.liveThinkOpen ? " open" : ""}">
+          <button type="button" class="think-head" data-live-think>
+            <span class="think-icon spin" aria-hidden="true">✻</span>
+            <span class="think-title shimmer">Thinking</span>
+            <span class="think-meta">${fmtChars(state.streamReasoning.length)} chars</span>
+            <span class="think-mode-hint">${state.liveThinkOpen ? "fold" : "expand"}</span>
+            <span class="chev" aria-hidden="true"></span>
+          </button>
+          <div class="think-window">${esc(state.streamReasoning)}</div>
+        </div>`;
     }
     if (state.liveTools.length) {
-      const rows = state.liveTools
-        .map(
-          (t) =>
-            `<div class="tool-item"><div class="tool-item-hdr"><span class="tool-badge ${t.kind === "err" ? "err" : t.kind === "out" ? "ok" : ""}">&amp;${esc(t.name)}</span><span>${esc(t.argument)}</span></div>${t.output ? `<pre class="tool-out">${esc(t.output)}</pre>` : ""}</div>`
-        )
-        .join("");
-      html += `<details class="activity-box" open><summary><span>Running commands (${state.liveTools.length})</span></summary><div class="activity-list">${rows}</div></details>`;
+      rail += `<div class="live-tools">${state.liveTools.map(liveToolRowHtml).join("")}</div>`;
     }
+    if (busy && !state.streamReasoning && !state.liveTools.length) {
+      const lbl = (state.status && state.status.live_status) || "Working";
+      const dots = /(\.\.\.|…)$/.test(lbl) ? "" : "...";
+      rail += `
+        <div class="status-block live">
+          <div class="sb-head">
+            <span class="spinner accent" aria-hidden="true"></span>
+            <span class="sb-label shimmer">${esc(lbl + dots)}</span>
+          </div>
+        </div>`;
+    }
+
+    let html = "";
+    if (rail) html += `<div class="work-rail live">${rail}</div>`;
+    if (state.streamSay) {
+      html += `
+        <article class="msg-agent streaming">
+          <span class="agent-dot live" aria-hidden="true">●</span>
+          <div class="msg-agent-inner"><div class="msg-body">${renderMarkdown(state.streamSay)}</div></div>
+        </article>`;
+    }
+
     el.innerHTML = html;
+    const w = el.querySelector(".think-window");
+    if (w && !state.liveThinkOpen) w.scrollTop = w.scrollHeight;
     scrollChatBottom();
   }
 
@@ -434,9 +1161,86 @@
     });
   }
 
-  function scrollChatBottom() {
+  function scrollChatBottom(force = false) {
     const sc = $("chat-scroll");
+    if (force) state.stick = true;
+    if (!state.stick) return;
     sc.scrollTop = sc.scrollHeight;
+  }
+
+  function initChatInteractions() {
+    const sc = $("chat-scroll");
+    const jump = $("btn-jump-bottom");
+    sc.addEventListener("scroll", () => {
+      const gap = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
+      state.stick = gap < 80;
+      jump.hidden = state.stick;
+    });
+    jump.addEventListener("click", () => {
+      scrollChatBottom(true);
+      jump.hidden = true;
+    });
+
+    // Remember which blocks the user expanded, and lazy-load full turn commands on status-block open.
+    sc.addEventListener(
+      "toggle",
+      (ev) => {
+        const d = ev.target;
+        if (!(d instanceof HTMLDetailsElement) || !d.dataset.key) return;
+        if (d.open) {
+          state.openKeys.add(d.dataset.key);
+          if (d.classList.contains("status-block") && d.dataset.turns && state.activeSession) {
+            const turns = d.dataset.turns.split(",").map(Number).filter(Boolean);
+            if (turns.length) ensureTurnsLoaded(state.activeSession.id, turns, d);
+          }
+        } else {
+          state.openKeys.delete(d.dataset.key);
+        }
+      },
+      true
+    );
+
+    sc.addEventListener("click", (ev) => {
+      const copyCode = ev.target.closest(".copy-code-btn");
+      if (copyCode) {
+        const code = copyCode.closest(".code-block-wrap").querySelector("code");
+        navigator.clipboard.writeText(code ? code.textContent : "");
+        copyCode.textContent = "Copied";
+        setTimeout(() => (copyCode.textContent = "Copy"), 1400);
+        return;
+      }
+      const copyMsg = ev.target.closest("[data-copy-msg]");
+      if (copyMsg) {
+        const card = copyMsg.closest("[data-raw]");
+        navigator.clipboard.writeText((card && card.dataset.raw) || "");
+        copyMsg.textContent = "Copied";
+        setTimeout(() => (copyMsg.textContent = "Copy"), 1400);
+        return;
+      }
+      const copyThink = ev.target.closest("[data-copy-think]");
+      if (copyThink) {
+        const body = copyThink.closest(".think-body-wrap").querySelector(".think-body");
+        navigator.clipboard.writeText(body ? body.textContent : "");
+        copyThink.textContent = "Copied";
+        setTimeout(() => (copyThink.textContent = "Copy"), 1400);
+        return;
+      }
+      if (ev.target.closest("[data-live-think]")) {
+        state.liveThinkOpen = !state.liveThinkOpen;
+        $("live-region").dataset.sig = "";
+        renderLiveRegion();
+      }
+    });
+  }
+
+  function tickBusyTimer() {
+    const el = $("status-elapsed");
+    if (!state.busySince) {
+      el.textContent = "";
+      return;
+    }
+    const s = Math.floor((Date.now() - state.busySince) / 1000);
+    el.textContent = s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
   }
 
   // ---------- Inspector ----------
@@ -447,11 +1251,14 @@
     const todoRaw = (sess && sess.todo) || "";
     const todoEl = $("insp-todo");
     const todoLines = todoRaw.split("\n").map((l) => l.trim()).filter(Boolean);
+    const todoCnt = $("tab-cnt-todo");
     if (!todoLines.length) {
+      if (todoCnt) todoCnt.textContent = "";
       todoEl.innerHTML = `<p class="muted-text">No active checklist yet. Multi-step tasks appear here automatically via <code>&amp;todo</code>.</p>`;
     } else {
       const done = todoLines.filter((l) => l.startsWith("[x]")).length;
       const pct = Math.round((done * 100) / todoLines.length);
+      if (todoCnt) todoCnt.textContent = `${done}/${todoLines.length}`;
       todoEl.innerHTML = `
         <div class="section-row"><strong>Progress</strong><span class="muted-text">${done}/${todoLines.length} (${pct}%)</span></div>
         <div class="todo-progress"><div class="todo-progress-fill" style="width:${pct}%"></div></div>
@@ -474,6 +1281,8 @@
 
     // Subagents
     const subs = (sess && sess.subagents) || [];
+    const agCnt = $("tab-cnt-agents");
+    if (agCnt) agCnt.textContent = subs.length ? String(subs.length) : "";
     $("insp-agents").innerHTML = !subs.length
       ? `<p class="muted-text">No subagents spawned in this session.</p>`
       : subs
@@ -883,6 +1692,16 @@ webhook = http://127.0.0.1:9000/ops/notify`,
 
   function updateBusyUI(busy, statusText = "") {
     if (state.status) state.status.busy = busy;
+    if (busy && !state.busySince) {
+      state.busySince = Date.now();
+      clearInterval(state.busyTimer);
+      state.busyTimer = setInterval(tickBusyTimer, 1000);
+    } else if (!busy) {
+      state.busySince = 0;
+      clearInterval(state.busyTimer);
+      state.busyTimer = null;
+    }
+    tickBusyTimer();
     $("status-strip").hidden = !busy;
     $("btn-stop").hidden = !busy;
     if (statusText) $("status-strip-text").textContent = statusText;
@@ -895,7 +1714,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     const st = await api("/api/status");
     state.status = st;
     $("brand-ver").textContent = `v${st.version}`;
-    $("workspace-path").textContent = st.root || ".";
+    $("workspace-path").textContent = shortPath(st.root || ".", 26);
     $("workspace-pill").title = st.root || ".";
     $("topbar-effort").value = st.effort || "low";
     $("provider-dot").className = `dot ${st.connected ? "" : "warn"}`;
@@ -915,18 +1734,26 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     }
   }
 
-  async function loadSession(sid) {
+  async function loadSession(sid, opts = {}) {
+    const switched = !state.activeSession || state.activeSession.id !== sid;
     const s = await api(`/api/sessions/${sid}`);
     state.activeSession = s;
     state.streamSay = s.stream_say || "";
     state.streamReasoning = s.stream_reasoning || "";
+    if (switched) {
+      state.liveTools = [];
+      state.liveThinkOpen = false;
+      state.stick = true;
+    }
     $("topbar-title").textContent = s.title || `Session #${s.id}`;
+    $("topbar-title").title = s.title || `Session #${s.id}`;
     const sl = await api("/api/sessions");
     state.sessions = sl.sessions || [];
     renderSessionsList();
     renderChat();
     renderInspector();
-    scrollChatBottom();
+    if (switched || opts.forceScroll) scrollChatBottom(true);
+    else scrollChatBottom();
   }
 
   async function refreshAll() {
@@ -945,15 +1772,28 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     if (state.sse) state.sse.close();
     const es = new EventSource("/api/events");
     state.sse = es;
-    es.addEventListener("connected", () => {
+    es.addEventListener("connected", async () => {
       $("conn-dot").classList.remove("offline");
+      $("conn-dot").title = "Connected";
+      if (state.wasOffline) {
+        state.wasOffline = false;
+        try {
+          await refreshStatus();
+          if (state.activeSession) await loadSession(state.activeSession.id);
+        } catch (_) {}
+      }
     });
     es.onerror = () => {
+      state.wasOffline = true;
       $("conn-dot").classList.add("offline");
+      $("conn-dot").title = "Reconnecting...";
     };
     es.addEventListener("status", (e) => {
       const d = JSON.parse(e.data);
-      updateBusyUI(true, d.status || "Working...");
+      const txt = d.status || "Working...";
+      if (state.status) state.status.live_status = txt;
+      updateBusyUI(true, txt);
+      renderLiveRegion();
     });
     es.addEventListener("say", (e) => {
       const d = JSON.parse(e.data);
@@ -1020,11 +1860,15 @@ webhook = http://127.0.0.1:9000/ops/notify`,
   // ---------- Event Wiring ----------
 
   function initEvents() {
+    initChatInteractions();
     document.querySelectorAll(".nav-item").forEach((b) => {
       b.addEventListener("click", () => switchView(b.dataset.view));
     });
 
-    $("btn-sidebar-toggle").addEventListener("click", () => $("sidebar").classList.toggle("open"));
+    $("btn-sidebar-toggle").addEventListener("click", () =>
+      setSidebarOpen(!$("sidebar").classList.contains("open"))
+    );
+    $("sidebar-backdrop").addEventListener("click", () => setSidebarOpen(false));
     $("btn-inspector-toggle").addEventListener("click", () => {
       const insp = $("inspector");
       if (window.innerWidth <= 1120) {
@@ -1081,7 +1925,11 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       try {
         const res = await api(`/api/sessions/${state.activeSession.id}/undo`, { method: "POST" });
         await loadSession(state.activeSession.id);
-        if (res.prompt) $("composer-input").value = res.prompt;
+        if (res.prompt) {
+          $("composer-input").value = res.prompt;
+          $("composer-input").dispatchEvent(new Event("input"));
+          $("composer-input").focus();
+        }
         toast(`Undid turn (${res.files_restored || 0} file(s) restored)`);
       } catch (e) {
         toast(e.message, "err");
@@ -1106,16 +1954,23 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     // Starter prompts
     document.querySelectorAll(".starter-card").forEach((c) => {
       c.addEventListener("click", () => {
-        $("composer-input").value = c.dataset.prompt;
+        const inp = $("composer-input");
+        inp.value = c.dataset.prompt;
+        inp.dispatchEvent(new Event("input"));
         $("composer-form").requestSubmit();
       });
     });
 
     // Composer auto-resize & Enter submit
     const ta = $("composer-input");
+    const syncSendState = () => {
+      $("btn-send").disabled = !ta.value.trim();
+    };
+    syncSendState();
     ta.addEventListener("input", () => {
       ta.style.height = "auto";
       ta.style.height = Math.min(ta.scrollHeight, 200) + "px";
+      syncSendState();
     });
     ta.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && !e.shiftKey) {
@@ -1130,6 +1985,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       if (!text || !state.activeSession) return;
       ta.value = "";
       ta.style.height = "auto";
+      syncSendState();
       try {
         const res = await api(`/api/sessions/${state.activeSession.id}/message`, {
           method: "POST",
@@ -1143,11 +1999,14 @@ webhook = http://127.0.0.1:9000/ops/notify`,
           state.liveTools = [];
           state.streamSay = "";
           state.streamReasoning = "";
+          state.liveThinkOpen = false;
+          if (state.status) state.status.live_status = "Thinking...";
           updateBusyUI(true, "Thinking...");
-          await loadSession(state.activeSession.id);
+          await loadSession(state.activeSession.id, { forceScroll: true });
         }
       } catch (err) {
         ta.value = text;
+        syncSendState();
         toast(err.message, "err");
       }
     });
@@ -1173,6 +2032,15 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     $("btn-pack-create").addEventListener("click", () => openPackModal(null));
     $("pack-modal-close").addEventListener("click", () => ($("pack-modal").hidden = true));
     $("pack-modal-cancel").addEventListener("click", () => ($("pack-modal").hidden = true));
+    $("pack-modal").addEventListener("click", (e) => {
+      if (e.target === $("pack-modal")) $("pack-modal").hidden = true;
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        if (!$("pack-modal").hidden) $("pack-modal").hidden = true;
+        if ($("sidebar").classList.contains("open")) setSidebarOpen(false);
+      }
+    });
     $("btn-add-cmd-row").addEventListener("click", () => addCmdEditorRow());
 
     $("pack-form").addEventListener("submit", async (e) => {
