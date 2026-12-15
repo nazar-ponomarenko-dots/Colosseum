@@ -1,0 +1,241 @@
+﻿{
+    "timestamp_utc":  "2026-12-15T22:15:28Z",
+    "model":  "deepseek-v4.1-flash",
+    "provider":  "TokenHarbor (OpenAI-compatible)",
+    "colosseum_version":  "Colosseum (colo) 1.3.0",
+    "opencode_version":  "opencode v2.4.3",
+    "pricing_reference":  {
+                              "deepseek_per_1m":  {
+                                                      "output":  0.42,
+                                                      "uncached_input":  0.28,
+                                                      "cached_input":  0.028
+                                                  },
+                              "sonnet_per_1m":  {
+                                                    "output":  15,
+                                                    "uncached_input":  3,
+                                                    "cached_input":  0.3
+                                                }
+                          },
+    "tasks":  [
+                  {
+                      "task_id":  "t1_lru_bugfix",
+                      "title":  "LRU Cache Bugfix",
+                      "colosseum":  {
+                                        "ok":  true,
+                                        "timed_out":  false,
+                                        "elapsed_ms":  36163,
+                                        "steps":  7,
+                                        "prompt_tokens":  40163,
+                                        "uncached_tokens":  5603,
+                                        "cached_tokens":  34560,
+                                        "completion_tokens":  3787,
+                                        "reasoning_tokens":  0,
+                                        "cache_hit_pct":  86,
+                                        "cost_deepseek_usd":  0.004127,
+                                        "cost_sonnet_usd":  0.083982,
+                                        "grade":  {
+                                                      "note":  "",
+                                                      "public_pass":  true,
+                                                      "hidden_pass":  true,
+                                                      "strict_warnings":  true
+                                                  }
+                                    },
+                      "opencode":  {
+                                       "ok":  true,
+                                       "timed_out":  false,
+                                       "elapsed_ms":  57972,
+                                       "steps":  12,
+                                       "prompt_tokens":  126628,
+                                       "uncached_tokens":  8868,
+                                       "cached_tokens":  117760,
+                                       "completion_tokens":  3905,
+                                       "reasoning_tokens":  0,
+                                       "cache_hit_pct":  92,
+                                       "cost_deepseek_usd":  0.00742,
+                                       "cost_sonnet_usd":  0.120507,
+                                       "grade":  {
+                                                     "note":  "",
+                                                     "public_pass":  true,
+                                                     "hidden_pass":  true,
+                                                     "strict_warnings":  true
+                                                 }
+                                   }
+                  },
+                  {
+                      "task_id":  "t2_csv_rfc4180",
+                      "title":  "RFC-4180 CSV Parser",
+                      "colosseum":  {
+                                        "ok":  true,
+                                        "timed_out":  false,
+                                        "elapsed_ms":  66926,
+                                        "steps":  7,
+                                        "prompt_tokens":  39285,
+                                        "uncached_tokens":  5365,
+                                        "cached_tokens":  33920,
+                                        "completion_tokens":  7797,
+                                        "reasoning_tokens":  0,
+                                        "cache_hit_pct":  86,
+                                        "cost_deepseek_usd":  0.005727,
+                                        "cost_sonnet_usd":  0.143226,
+                                        "grade":  {
+                                                      "note":  "",
+                                                      "public_pass":  true,
+                                                      "hidden_pass":  true,
+                                                      "strict_warnings":  true
+                                                  }
+                                    },
+                      "opencode":  {
+                                       "ok":  true,
+                                       "timed_out":  false,
+                                       "elapsed_ms":  103370,
+                                       "steps":  9,
+                                       "prompt_tokens":  137923,
+                                       "uncached_tokens":  6083,
+                                       "cached_tokens":  131840,
+                                       "completion_tokens":  15493,
+                                       "reasoning_tokens":  0,
+                                       "cache_hit_pct":  95,
+                                       "cost_deepseek_usd":  0.011902,
+                                       "cost_sonnet_usd":  0.290196,
+                                       "grade":  {
+                                                     "note":  "",
+                                                     "public_pass":  true,
+                                                     "hidden_pass":  true,
+                                                     "strict_warnings":  true
+                                                 }
+                                   }
+                  },
+                  {
+                      "task_id":  "t3_ini_sections",
+                      "title":  "INI Inheritance \u0026 Typed Getters",
+                      "colosseum":  {
+                                        "ok":  true,
+                                        "timed_out":  false,
+                                        "elapsed_ms":  67099,
+                                        "steps":  8,
+                                        "prompt_tokens":  51692,
+                                        "uncached_tokens":  5996,
+                                        "cached_tokens":  45696,
+                                        "completion_tokens":  8918,
+                                        "reasoning_tokens":  0,
+                                        "cache_hit_pct":  88,
+                                        "cost_deepseek_usd":  0.006704,
+                                        "cost_sonnet_usd":  0.165467,
+                                        "grade":  {
+                                                      "note":  "",
+                                                      "public_pass":  true,
+                                                      "hidden_pass":  true,
+                                                      "strict_warnings":  true
+                                                  }
+                                    },
+                      "opencode":  {
+                                       "ok":  true,
+                                       "timed_out":  false,
+                                       "elapsed_ms":  114538,
+                                       "steps":  10,
+                                       "prompt_tokens":  174614,
+                                       "uncached_tokens":  7574,
+                                       "cached_tokens":  167040,
+                                       "completion_tokens":  15575,
+                                       "reasoning_tokens":  0,
+                                       "cache_hit_pct":  95,
+                                       "cost_deepseek_usd":  0.013339,
+                                       "cost_sonnet_usd":  0.306459,
+                                       "grade":  {
+                                                     "note":  "",
+                                                     "public_pass":  true,
+                                                     "hidden_pass":  true,
+                                                     "strict_warnings":  true
+                                                 }
+                                   }
+                  },
+                  {
+                      "task_id":  "t4_url_router",
+                      "title":  "HTTP URL Router \u0026 Decoder",
+                      "colosseum":  {
+                                        "ok":  true,
+                                        "timed_out":  false,
+                                        "elapsed_ms":  110892,
+                                        "steps":  12,
+                                        "prompt_tokens":  95224,
+                                        "uncached_tokens":  8056,
+                                        "cached_tokens":  87168,
+                                        "completion_tokens":  12442,
+                                        "reasoning_tokens":  0,
+                                        "cache_hit_pct":  91,
+                                        "cost_deepseek_usd":  0.009922,
+                                        "cost_sonnet_usd":  0.236948,
+                                        "grade":  {
+                                                      "note":  "",
+                                                      "public_pass":  true,
+                                                      "hidden_pass":  true,
+                                                      "strict_warnings":  true
+                                                  }
+                                    },
+                      "opencode":  {
+                                       "ok":  true,
+                                       "timed_out":  false,
+                                       "elapsed_ms":  89120,
+                                       "steps":  9,
+                                       "prompt_tokens":  142043,
+                                       "uncached_tokens":  6747,
+                                       "cached_tokens":  135296,
+                                       "completion_tokens":  12662,
+                                       "reasoning_tokens":  0,
+                                       "cache_hit_pct":  95,
+                                       "cost_deepseek_usd":  0.010995,
+                                       "cost_sonnet_usd":  0.25076,
+                                       "grade":  {
+                                                     "note":  "",
+                                                     "public_pass":  true,
+                                                     "hidden_pass":  false,
+                                                     "strict_warnings":  true
+                                                 }
+                                   }
+                  },
+                  {
+                      "task_id":  "t5_expr_eval",
+                      "title":  "Expression Evaluator (From Scratch)",
+                      "colosseum":  {
+                                        "ok":  true,
+                                        "timed_out":  false,
+                                        "elapsed_ms":  51033,
+                                        "steps":  7,
+                                        "prompt_tokens":  39865,
+                                        "uncached_tokens":  5433,
+                                        "cached_tokens":  34432,
+                                        "completion_tokens":  7279,
+                                        "reasoning_tokens":  0,
+                                        "cache_hit_pct":  86,
+                                        "cost_deepseek_usd":  0.005543,
+                                        "cost_sonnet_usd":  0.135814,
+                                        "grade":  {
+                                                      "note":  "",
+                                                      "public_pass":  true,
+                                                      "hidden_pass":  true,
+                                                      "strict_warnings":  true
+                                                  }
+                                    },
+                      "opencode":  {
+                                       "ok":  true,
+                                       "timed_out":  false,
+                                       "elapsed_ms":  47189,
+                                       "steps":  9,
+                                       "prompt_tokens":  95305,
+                                       "uncached_tokens":  9673,
+                                       "cached_tokens":  85632,
+                                       "completion_tokens":  6164,
+                                       "reasoning_tokens":  0,
+                                       "cache_hit_pct":  89,
+                                       "cost_deepseek_usd":  0.007695,
+                                       "cost_sonnet_usd":  0.147169,
+                                       "grade":  {
+                                                     "note":  "",
+                                                     "public_pass":  true,
+                                                     "hidden_pass":  true,
+                                                     "strict_warnings":  true
+                                                 }
+                                   }
+                  }
+              ]
+}

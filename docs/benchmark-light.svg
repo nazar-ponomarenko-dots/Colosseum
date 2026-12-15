@@ -1,0 +1,158 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 448" width="880" height="448" role="img" aria-label="Colosseum vs OpenCode Benchmark Results">
+  <style>
+    .bg { fill: #ffffff; }
+    .card { fill: #f6f8fa; }
+    .title { font: 600 16px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #1f2328; }
+    .sub { font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #656d76; }
+    .sec { font: 600 11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #656d76; letter-spacing: 0.5px; }
+    .kpi-lbl { font: 500 11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #656d76; }
+    .kpi-val { font: 700 20px ui-monospace, SFMono-Regular, Consolas, monospace; fill: #1f2328; }
+    .kpi-sub { font: 400 11px ui-monospace, SFMono-Regular, Consolas, monospace; fill: #656d76; }
+    .lbl { font: 500 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #24292f; }
+    .val { font: 600 11px ui-monospace, SFMono-Regular, Consolas, monospace; fill: #1f2328; }
+    .val-m { font: 400 11px ui-monospace, SFMono-Regular, Consolas, monospace; fill: #656d76; }
+    .fail { font: 600 10.5px ui-monospace, SFMono-Regular, Consolas, monospace; fill: #cf222e; }
+    .bar-colo { fill: #1f2328; }
+    .bar-oc { fill: #adb5bd; }
+    .bar-oc-fail { fill: #d8969a; }
+    .track { fill: #eaeef2; }
+    .rule { stroke: #eaeef2; stroke-width: 1; }
+    .foot { font: 400 11px ui-monospace, SFMono-Regular, Consolas, monospace; fill: #656d76; }
+  </style>
+
+  <rect class="bg" width="880" height="448" rx="10"/>
+
+  <!-- Header -->
+  <text class="title" x="28" y="36">Colosseum v1.3.0 vs OpenCode v2.4.3</text>
+  <text class="sub" x="28" y="55">5 multi-file C tasks · identical deepseek-v4.1-flash endpoint · isolated sandboxes &amp; hidden test suites</text>
+
+  <!-- Legend -->
+  <rect class="bar-colo" x="656" y="27" width="10" height="10" rx="2"/>
+  <text class="lbl" x="672" y="36">Colosseum</text>
+  <rect class="bar-oc" x="752" y="27" width="10" height="10" rx="2"/>
+  <text class="lbl" x="768" y="36">OpenCode</text>
+
+  <line class="rule" x1="28" y1="70" x2="852" y2="70"/>
+
+  <!-- 4 KPI Cards -->
+  <rect class="card" x="28" y="84" width="196" height="68" rx="6"/>
+  <text class="kpi-lbl" x="42" y="104">Hidden Suites Passed</text>
+  <text class="kpi-val" x="42" y="128">5 / 5</text>
+  <text class="kpi-sub" x="42" y="143">vs 4 / 5 OpenCode</text>
+
+  <rect class="card" x="236" y="84" width="196" height="68" rx="6"/>
+  <text class="kpi-lbl" x="250" y="104">Cost / Passed Task</text>
+  <text class="kpi-val" x="250" y="128">-50.1%</text>
+  <text class="kpi-sub" x="250" y="143">-45.1% at Sonnet rates</text>
+
+  <rect class="card" x="444" y="84" width="196" height="68" rx="6"/>
+  <text class="kpi-lbl" x="458" y="104">Total Prompt Tokens</text>
+  <text class="kpi-val" x="458" y="128">-60.6%</text>
+  <text class="kpi-sub" x="458" y="143">266k vs 677k (2.54x less)</text>
+
+  <rect class="card" x="652" y="84" width="200" height="68" rx="6"/>
+  <text class="kpi-lbl" x="666" y="104">Output Tokens &amp; Speed</text>
+  <text class="kpi-val" x="666" y="128">-25.2%</text>
+  <text class="kpi-sub" x="666" y="143">19.4% faster (332s vs 412s)</text>
+
+  <!-- Left Panel: Aggregate Resource Comparison -->
+  <rect class="card" x="28" y="168" width="404" height="236" rx="6"/>
+  <text class="sec" x="44" y="190">AGGREGATE USAGE ACROSS 5 TASKS (LOWER IS BETTER)</text>
+
+  <!-- Row 1: Prompt Tokens -->
+  <text class="lbl" x="44" y="216">Prompt Tokens</text>
+  <rect class="track" x="150" y="206" width="204" height="8" rx="2"/>
+  <rect class="bar-colo" x="150" y="206" width="80" height="8" rx="2"/>
+  <text class="val" x="362" y="214">266k</text>
+  <rect class="track" x="150" y="218" width="204" height="8" rx="2"/>
+  <rect class="bar-oc" x="150" y="218" width="204" height="8" rx="2"/>
+  <text class="val-m" x="362" y="226">677k</text>
+
+  <!-- Row 2: Output Tokens -->
+  <text class="lbl" x="44" y="256">Output Tokens</text>
+  <rect class="track" x="150" y="246" width="204" height="8" rx="2"/>
+  <rect class="bar-colo" x="150" y="246" width="152" height="8" rx="2"/>
+  <text class="val" x="362" y="254">40.2k</text>
+  <rect class="track" x="150" y="258" width="204" height="8" rx="2"/>
+  <rect class="bar-oc" x="150" y="258" width="204" height="8" rx="2"/>
+  <text class="val-m" x="362" y="266">53.8k</text>
+
+  <!-- Row 3: Uncached Input -->
+  <text class="lbl" x="44" y="296">Uncached Input</text>
+  <rect class="track" x="150" y="286" width="204" height="8" rx="2"/>
+  <rect class="bar-colo" x="150" y="286" width="160" height="8" rx="2"/>
+  <text class="val" x="362" y="294">30.5k</text>
+  <rect class="track" x="150" y="298" width="204" height="8" rx="2"/>
+  <rect class="bar-oc" x="150" y="298" width="204" height="8" rx="2"/>
+  <text class="val-m" x="362" y="306">38.9k</text>
+
+  <!-- Row 4: LLM Steps -->
+  <text class="lbl" x="44" y="336">LLM Steps</text>
+  <rect class="track" x="150" y="326" width="204" height="8" rx="2"/>
+  <rect class="bar-colo" x="150" y="326" width="171" height="8" rx="2"/>
+  <text class="val" x="362" y="334">41</text>
+  <rect class="track" x="150" y="338" width="204" height="8" rx="2"/>
+  <rect class="bar-oc" x="150" y="338" width="204" height="8" rx="2"/>
+  <text class="val-m" x="362" y="346">49</text>
+
+  <!-- Row 5: Wall Time -->
+  <text class="lbl" x="44" y="376">Wall-Clock Time</text>
+  <rect class="track" x="150" y="366" width="204" height="8" rx="2"/>
+  <rect class="bar-colo" x="150" y="366" width="164" height="8" rx="2"/>
+  <text class="val" x="362" y="374">332s</text>
+  <rect class="track" x="150" y="378" width="204" height="8" rx="2"/>
+  <rect class="bar-oc" x="150" y="378" width="204" height="8" rx="2"/>
+  <text class="val-m" x="362" y="386">412s</text>
+
+  <!-- Right Panel: Per-Task Cost (DeepSeek-class pricing) -->
+  <rect class="card" x="444" y="168" width="408" height="236" rx="6"/>
+  <text class="sec" x="460" y="190">COST PER TASK — DEEPSEEK-CLASS RATES ($ / TASK)</text>
+
+  <!-- T1 -->
+  <text class="lbl" x="460" y="216">T1 LRU Bugfix</text>
+  <rect class="track" x="574" y="206" width="184" height="8" rx="2"/>
+  <rect class="bar-colo" x="574" y="206" width="54" height="8" rx="2"/>
+  <text class="val" x="766" y="214">$0.0041</text>
+  <rect class="track" x="574" y="218" width="184" height="8" rx="2"/>
+  <rect class="bar-oc" x="574" y="218" width="98" height="8" rx="2"/>
+  <text class="val-m" x="766" y="226">$0.0074</text>
+
+  <!-- T2 -->
+  <text class="lbl" x="460" y="256">T2 CSV Parser</text>
+  <rect class="track" x="574" y="246" width="184" height="8" rx="2"/>
+  <rect class="bar-colo" x="574" y="246" width="75" height="8" rx="2"/>
+  <text class="val" x="766" y="254">$0.0057</text>
+  <rect class="track" x="574" y="258" width="184" height="8" rx="2"/>
+  <rect class="bar-oc" x="574" y="258" width="156" height="8" rx="2"/>
+  <text class="val-m" x="766" y="266">$0.0119</text>
+
+  <!-- T3 -->
+  <text class="lbl" x="460" y="296">T3 INI Sections</text>
+  <rect class="track" x="574" y="286" width="184" height="8" rx="2"/>
+  <rect class="bar-colo" x="574" y="286" width="88" height="8" rx="2"/>
+  <text class="val" x="766" y="294">$0.0067</text>
+  <rect class="track" x="574" y="298" width="184" height="8" rx="2"/>
+  <rect class="bar-oc" x="574" y="298" width="175" height="8" rx="2"/>
+  <text class="val-m" x="766" y="306">$0.0133</text>
+
+  <!-- T4 -->
+  <text class="lbl" x="460" y="336">T4 URL Router</text>
+  <rect class="track" x="574" y="326" width="184" height="8" rx="2"/>
+  <rect class="bar-colo" x="574" y="326" width="130" height="8" rx="2"/>
+  <text class="val" x="766" y="334">$0.0099</text>
+  <rect class="track" x="574" y="338" width="184" height="8" rx="2"/>
+  <rect class="bar-oc-fail" x="574" y="338" width="144" height="8" rx="2"/>
+  <text class="fail" x="766" y="346">$0.0110 ✗</text>
+
+  <!-- T5 -->
+  <text class="lbl" x="460" y="376">T5 Expr Eval</text>
+  <rect class="track" x="574" y="366" width="184" height="8" rx="2"/>
+  <rect class="bar-colo" x="574" y="366" width="73" height="8" rx="2"/>
+  <text class="val" x="766" y="374">$0.0055</text>
+  <rect class="track" x="574" y="378" width="184" height="8" rx="2"/>
+  <rect class="bar-oc" x="574" y="378" width="101" height="8" rx="2"/>
+  <text class="val-m" x="766" y="386">$0.0077</text>
+
+  <!-- Footer -->
+  <text class="foot" x="28" y="429">Total (5 tasks): Colosseum $0.032 vs OpenCode $0.051 (DeepSeek) · $0.77 vs $1.12 (Sonnet) · ✗ failed hidden suite · bench/run_bench.py</text>
+</svg>

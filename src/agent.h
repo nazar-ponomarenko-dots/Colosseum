@@ -49,6 +49,9 @@ typedef struct {
     void (*on_plan_stream)(const char *plan_text, void *userdata);
     void (*on_todo_stream)(const char *todo_text, void *userdata);
     void (*on_reasoning_stream)(const char *reasoning_text, void *userdata);
+    void (*on_tool_start)(const char *name, const char *argument, const char *body, void *userdata);
+    void (*on_tool_result)(const char *name, const char *argument, const char *kind,
+                           const char *output, void *userdata);
     void (*on_step_done)(void *userdata);
     void *userdata;
 } AgentCallbacks;
@@ -143,6 +146,12 @@ void agent_queue_clear(Agent *a);
 
 // Sync profile flags (e.g. after toggling protocol &thoughts or switching model).
 void agent_sync_profile(Agent *a);
+
+// Refresh the active system prompt after packs or commands change.
+void agent_refresh_system_prompt(Agent *a);
+
+// Register a host callback for custom pack commands with handler=external.
+void agent_set_external_tool_hook(Agent *a, ToolExternalFn fn, void *userdata);
 
 // Submit a new user message and run the full agent loop (no turn limit) until completion,
 // &ask pause, cancellation, or error.

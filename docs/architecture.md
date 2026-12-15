@@ -8,35 +8,56 @@ Colosseum is a single native C23 binary (`colo`) with no JavaScript or Python ru
 
 ```text
 src/
-  main.c           CLI entrypoint (interactive TUI, --prompt headless mode, --replay, --print-prompt)
-  config.{h,c}     XDG config persistence (multi-provider registry, 0600 key storage, effort, UI flags)
-  profile.{h,c}    Composable protocol profiles, command packs, INI profile & custom command loader
-  prompt.c         Dynamic system prompt composer built from the active profile
+  main.c           CLI entrypoint (interactive TUI, serve/web/stdio backend, --prompt [--json], --replay, --print-prompt)
+  config.{h,c}     XDG config persistence (multi-provider registry, 0600 key storage, effort, disabled packs, UI flags)
+  profile.{h,c}    Composable protocol profiles, built-in & custom packs (.ini loader/saver), exec/webhook/external handlers
+  prompt.c         Dynamic system prompt composer built from the active profile & custom pack instructions
   protocol.c       Colosseum v4.1 parser, completion gate, lenient/strict validator
   workspace.c      Pinned directory-fd reader/writer with secret & .colosseum/ policy enforcement
   snapshot.{h,c}   Instant copy-on-write per-file backups in .colosseum/undo/ for /undo & /redo
   tools.{h,c}      Tool executor (&read cache, &write, &edit, &patch, &find, &grep, &mv, &rm, &bash,
-                   &bg*, &timer, &wait, &web, &fetch, &look, &digest, &skill)
-  llm.{h,c}        OpenAI, Anthropic, and Google Gemini SSE streaming client (libcurl + json-glib) & models fetcher
+                   &bg*, &timer, &wait, &web, &fetch, &look, &digest, &skill, plus custom exec/webhook/external packs)
+  llm.{h,c}        OpenAI, Anthropic, and Google Gemini SSE streaming client (libcurl + native Windows CA + json-glib)
   agent.{h,c}      Multi-step agent loop, KV-cache epochs, &ask pause/resume, compaction, subagents & critique
   session.c        SQLite journal (WAL), turn timing, activity pairing, undo metadata, Markdown export
+  themes.{h,c}     30 shared color palettes (dark & light) used by both TUI and Web UI
+  server.{h,c}     Zero-dependency C23 HTTP/1.1 + SSE server, REST backend API, external tool call bridge & embedded web UI
   arena.h          Shared core types and interfaces
+
+web/
+  index.html       Embedded single-page Web UI (Chat, Packs Studio, 30-Theme Gallery, Providers, Backend API)
+  styles.css       Flat, neutral, theme-driven stylesheet
+  app.js           Zero-dependency SSE + REST client
+  mark.svg         Colosseum SVG emblem (embedded into binary via cmake/EmbedWebAssets.cmake)
 
 tui/
   ui.h             Shared TUI state, hit-testing actions, selection & image cache structs
   terminal.c       OpenTUI v0.9.9 host, 60 fps event loop, raw-mode lifecycle, scene frame presentation
   view.c           Welcome screen, chat timeline, live streaming, numbered &write, modals, scroll lock
-  commands.c       Slash commands, keyboard-only & mouse input dispatch, background worker threads
+  commands.c       Slash commands (including /packs), keyboard-only & mouse input dispatch, background worker threads
   chat.c           Activity grouping & expandable turn traces
   image.c          Native OpenTUI image decoder/downscaler (≤480×300) with per-frame eviction
   selection.c      Content-only drag/double-/triple-click selection, Wayland/X11 clipboard & OSC 52
   rich.c           CommonMark (libcmark) + syntax highlighting
   art.c            Aspect-ratio-locked rotating 3D Braille Colosseum amphitheatre
   diff.c           Async workspace `git diff` reader
-  theme.c          8 bundled color palettes (Aura default)
+
+packaging/windows/
+  colosseum.ico    Multi-resolution Windows application icon
+  colosseum.rc     Windows PE version & icon resource compiled into colo.exe
+  colosseum.nsi    NSIS Modern UI 2 per-user Windows Setup installer (PATH + Start Menu + Uninstaller)
+  install.ps1      Portable PowerShell user installer (PATH + Start Menu shortcuts)
+  uninstall.ps1    Portable uninstaller
+  colo.cmd         Portable CLI launcher
+  colo-web.cmd     One-click local Web UI launcher
+
+bench/
+  run_bench.py     Cross-platform Colosseum vs OpenCode benchmark runner (Linux/macOS/Windows; cost, tokens, KV-cache, hidden tests)
+  tasks/           5 multi-file C engineering tasks
+  graders/         Independent hidden acceptance test suites
 
 tests/
-  core.c           GLib unit tests (protocol, profiles, workspace, scratchpad, config, tools, undo, swarm, SQLite)
+  core.c           GLib unit tests (protocol, profiles, custom packs, themes, HTTP/SSE server, workspace, config, tools, undo, swarm, SQLite)
   terminal.py      Real PTY end-to-end tests (TUI modals, keyboard-only, paste, scroll, images, resize)
 ```
 

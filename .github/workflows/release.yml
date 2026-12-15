@@ -90,6 +90,7 @@ jobs:
             mingw-w64-ucrt-x86_64-curl
             mingw-w64-ucrt-x86_64-json-glib
             mingw-w64-ucrt-x86_64-cmark
+            mingw-w64-ucrt-x86_64-nsis
             diffutils
             patch
             zip
@@ -247,27 +248,46 @@ jobs:
           ctest --test-dir build --output-on-failure
 
           STAGE="dist/colosseum-${TAG}-${TARGET}"
-          mkdir -p "${STAGE}"
-          cmake --install build --prefix "${STAGE}"
+          BIN="${STAGE}/bin"
+          mkdir -p "${BIN}"
+          cmake --install build --prefix "${BIN}"
 
-          # Copy all MSYS2 UCRT64 runtime DLLs and GLib spawn helpers required by colo.exe.
-          ldd "${STAGE}/colo.exe" "${STAGE}/opentui.dll" \
+          # Copy all MSYS2 UCRT64 runtime DLLs, GLib spawn helpers, and CA bundle fallback.
+          ldd "${BIN}/colo.exe" "${BIN}/opentui.dll" \
             | awk '$3 ~ /^\/ucrt64\// {print $3}' \
             | sort -u \
             | while read -r dll; do
-                cp -L "$dll" "${STAGE}/"
+                cp -L "$dll" "${BIN}/"
               done
           for helper in /ucrt64/bin/gspawn-win64-helper.exe /ucrt64/bin/gspawn-win64-helper-console.exe; do
             if [ -f "$helper" ]; then
-              cp -L "$helper" "${STAGE}/"
+              cp -L "$helper" "${BIN}/"
             fi
           done
+          if [ -f /ucrt64/etc/ssl/certs/ca-bundle.crt ]; then
+            cp -L /ucrt64/etc/ssl/certs/ca-bundle.crt "${BIN}/ca-bundle.crt"
+          elif [ -f /usr/ssl/certs/ca-bundle.crt ]; then
+            cp -L /usr/ssl/certs/ca-bundle.crt "${BIN}/ca-bundle.crt"
+          fi
 
-          cp README.md LICENSE "${STAGE}/"
+          cp packaging/windows/colo.cmd packaging/windows/colo-web.cmd \
+             packaging/windows/install.ps1 packaging/windows/uninstall.ps1 \
+             README.md LICENSE "${STAGE}/"
+
           # Verify standalone execution without /ucrt64/bin on PATH.
           env -i SYSTEMROOT="${SYSTEMROOT:-C:/Windows}" WINDIR="${WINDIR:-C:/Windows}" \
-            PATH="/c/Windows/System32:/c/Windows" "${STAGE}/colo.exe" --version
+            PATH="/c/Windows/System32:/c/Windows" "${BIN}/colo.exe" --version
+
+          # 1. Portable self-contained ZIP
           (cd dist && zip -r "colosseum-${TAG}-${TARGET}.zip" "colosseum-${TAG}-${TARGET}")
+
+          # 2. Native Windows Setup Installer (.exe) via NSIS
+          VER="${TAG#v}"
+          STAGE_WIN="$(cygpath -w "$(pwd)/${STAGE}")"
+          OUT_WIN="$(cygpath -w "$(pwd)/dist/colosseum-${TAG}-${TARGET}-setup.exe")"
+          makensis -DVERSION="${VER}" -DSTAGE_DIR="${STAGE_WIN}" -DOUT_FILE="${OUT_WIN}" \
+            packaging/windows/colosseum.nsi
+          ls -lh "dist/colosseum-${TAG}-${TARGET}.zip" "dist/colosseum-${TAG}-${TARGET}-setup.exe"
 
       - name: Upload release archive artifact
         uses: actions/upload-artifact@v4
@@ -276,6 +296,7 @@ jobs:
           path: |
             dist/colosseum-*.tar.gz
             dist/colosseum-*.zip
+            dist/colosseum-*-setup.exe
           if-no-files-found: error
 
   publish:

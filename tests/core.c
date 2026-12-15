@@ -3,8 +3,11 @@
 #include "config.h"
 #include "gladius.h"
 #include "llm.h"
+#include "server.h"
 #include "snapshot.h"
+#include "themes.h"
 #include "tools.h"
+#include <curl/curl.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <json-glib/json-glib.h>
@@ -2471,6 +2474,313 @@ static void llm_anthropic_and_google_native(void) {
     test_sock_close(fd);
 }
 
+typedef struct {
+    test_sock_t listen_fd;
+    int port;
+    volatile gint stop;
+    GThread *thread;
+} MockWebhookServer;
+
+static gpointer mock_webhook_thread(gpointer data) {
+    MockWebhookServer *s = data;
+    while (!g_atomic_int_get(&s->stop)) {
+        struct pollfd pfd = {.fd = s->listen_fd, .events = TEST_POLLIN};
+        if (test_sock_poll(&pfd, 1, 50) <= 0) {
+            continue;
+        }
+        test_sock_t c = accept(s->listen_fd, NULL, NULL);
+        if (c == TEST_INVALID_SOCK) {
+            continue;
+        }
+        char buf[4096];
+        ssize_t n = test_sock_read(c, buf, sizeof buf - 1);
+        if (n > 0) {
+            buf[n] = '\0';
+            const char *resp =
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
+                "{\"ok\":true,\"output\":\"webhook-pong-42\"}";
+            (void)test_sock_write(c, resp, strlen(resp));
+        }
+        test_sock_close(c);
+    }
+    return NULL;
+}
+
+static char *test_ext_handler(const CommandSpec *spec, const char *arg, const char *body,
+                              const char **kind, void *ud) {
+    int *calls = ud;
+    (*calls)++;
+    *kind = "out";
+    return g_strdup_printf("ext:%s:%s:%s", spec->name, arg ? arg : "", body ? body : "");
+}
+
+static void packs_custom_and_handlers(void) {
+    g_autofree char *tmp = g_dir_make_tmp("colo-packs-test-XXXXXX", NULL);
+    g_assert_nonnull(tmp);
+    g_autofree char *pack_file = g_build_filename(tmp, "ops.ini", NULL);
+
+    // Start local mock webhook server on ephemeral port.
+    test_sock_t lfd = socket(AF_INET, SOCK_STREAM, 0);
+    g_assert_true(lfd != TEST_INVALID_SOCK);
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    g_assert_cmpint(bind(lfd, (struct sockaddr *)&addr, sizeof addr), ==, 0);
+    g_assert_cmpint(listen(lfd, 8), ==, 0);
+    socklen_t alen = sizeof addr;
+    g_assert_cmpint(getsockname(lfd, (struct sockaddr *)&addr, &alen), ==, 0);
+    int wport = (int)ntohs(addr.sin_port);
+    MockWebhookServer wsrv = {.listen_fd = lfd, .port = wport};
+    wsrv.thread = g_thread_new("mock-wh", mock_webhook_thread, &wsrv);
+
+    ProtocolProfile *prof = profile_new_default();
+    g_assert_true(profile_find_pack(prof, "web")->enabled);
+    g_assert_true(profile_set_pack_enabled(prof, "web", false));
+    g_assert_false(profile_find_pack(prof, "web")->enabled);
+    g_assert_false(profile_has_command(prof, "web"));
+    g_assert_false(profile_has_command(prof, "fetch"));
+
+    // Create custom pack with exec, webhook, and external commands, save to disk, reload into fresh profile.
+    g_autofree char *wh_url = g_strdup_printf("http://127.0.0.1:%d/hook", wport);
+    profile_upsert_custom_pack(prof, "ops", "Ops tools", "Always verify ops commands.", true,
+                               pack_file);
+    profile_add_pack_command(prof, "ops", "echo_arg", "&echo_arg <val>", "Echo arg and pack", true,
+                             true, CMD_HANDLER_EXEC,
+                             "printf '%s|%s|%s' \"$COLO_PACK\" \"$COLO_CMD\" \"$COLO_ARG\"", 15,
+                             true);
+    profile_add_pack_command(prof, "ops", "wh_ping", "&wh_ping <id>", "Webhook ping", true, false,
+                             CMD_HANDLER_WEBHOOK, wh_url, 15, true);
+    profile_add_pack_command(prof, "ops", "ext_op", "&ext_op <id>", "External op", true, true,
+                             CMD_HANDLER_EXTERNAL, "", 15, true);
+
+    char err[256] = {0};
+    g_assert_true(profile_save_pack_file(prof, "ops", pack_file, err, sizeof err));
+    profile_free(prof);
+
+    ProtocolProfile *reloaded = profile_new_default();
+    g_assert_true(profile_load_pack_file(reloaded, pack_file, err, sizeof err));
+    g_assert_nonnull(profile_find_pack(reloaded, "ops"));
+    g_assert_true(profile_has_command(reloaded, "echo_arg"));
+    g_assert_true(profile_has_command(reloaded, "wh_ping"));
+    g_assert_true(profile_has_command(reloaded, "ext_op"));
+
+    g_autofree char *prompt = prompt_build(reloaded);
+    g_assert_nonnull(strstr(prompt, "# Pack: ops"));
+    g_assert_nonnull(strstr(prompt, "Always verify ops commands."));
+    g_assert_nonnull(strstr(prompt, "&echo_arg <val>"));
+
+    // Execute all 3 custom handlers!
+    int root_fd = workspace_open_root(tmp);
+    ToolContext *tc = tool_context_new(root_fd, tmp);
+    int ext_calls = 0;
+    tool_context_set_external_hook(tc, test_ext_handler, &ext_calls);
+
+    const char *kind = NULL;
+    Block b1 = {.name = "echo_arg", .argument = "hello123", .body = g_string_new("body")};
+    g_autofree char *r1 = tool_execute_with_profile(tc, reloaded, &b1, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(r1, "ops|echo_arg|hello123"));
+    g_string_free(b1.body, true);
+
+    Block b2 = {.name = "wh_ping", .argument = "t99", .body = g_string_new("")};
+    g_autofree char *r2 = tool_execute_with_profile(tc, reloaded, &b2, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(r2, "webhook-pong-42"));
+    g_string_free(b2.body, true);
+
+    Block b3 = {.name = "ext_op", .argument = "a1", .body = g_string_new("payload")};
+    g_autofree char *r3 = tool_execute_with_profile(tc, reloaded, &b3, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_cmpstr(r3, ==, "ext:ext_op:a1:payload");
+    g_assert_cmpint(ext_calls, ==, 1);
+    g_string_free(b3.body, true);
+
+    // Disable custom pack and verify prompt omits it & execution refuses it.
+    g_assert_true(profile_set_pack_enabled(reloaded, "ops", false));
+    g_assert_false(profile_has_command(reloaded, "echo_arg"));
+    g_autofree char *prompt_off = prompt_build(reloaded);
+    g_assert_null(strstr(prompt_off, "# Pack: ops"));
+
+    // Delete custom pack + unlink file.
+    g_assert_true(profile_delete_custom_pack(reloaded, "ops", true, err, sizeof err));
+    g_assert_null(profile_find_pack(reloaded, "ops"));
+    g_assert_false(g_file_test(pack_file, G_FILE_TEST_EXISTS));
+
+    tool_context_free(tc);
+    workspace_close_root(root_fd);
+    profile_free(reloaded);
+    g_atomic_int_set(&wsrv.stop, 1);
+    g_thread_join(wsrv.thread);
+    test_sock_close(lfd);
+    rmdir(tmp);
+}
+
+static void themes_registry(void) {
+    g_assert_cmpint(theme_count, >=, 24);
+    g_assert_cmpint(theme_find("Aura"), ==, 0);
+    g_assert_cmpint(theme_find("colosseum"), >=, 0);
+    g_assert_cmpint(theme_find("Tokyo Night"), >=, 0);
+    g_assert_cmpint(theme_find("github-light"), >=, 0);
+    g_assert_cmpint(theme_find("nonexistent-theme-xyz"), ==, -1);
+
+    g_autofree char *tmp = g_dir_make_tmp("colo-theme-test-XXXXXX", NULL);
+    const char *old_xdg = g_getenv("XDG_CONFIG_HOME");
+    g_autofree char *saved_xdg = old_xdg ? g_strdup(old_xdg) : NULL;
+    g_setenv("XDG_CONFIG_HOME", tmp, TRUE);
+
+    int idx = theme_find("tokyo-night");
+    g_assert_cmpint(idx, >=, 0);
+    g_autoptr(GError) err = NULL;
+    g_assert_true(theme_save(idx, &err));
+    g_assert_cmpint(theme_load(), ==, idx);
+
+    if (saved_xdg) {
+        g_setenv("XDG_CONFIG_HOME", saved_xdg, TRUE);
+    } else {
+        g_unsetenv("XDG_CONFIG_HOME");
+    }
+    g_autofree char *tf = g_build_filename(tmp, "colosseum", "theme", NULL);
+    g_autofree char *cd = g_build_filename(tmp, "colosseum", NULL);
+    unlink(tf);
+    rmdir(cd);
+    rmdir(tmp);
+}
+
+static size_t test_curl_write(char *ptr, size_t size, size_t nmemb, void *ud) {
+    GString *s = ud;
+    g_string_append_len(s, ptr, (gssize)(size * nmemb));
+    return size * nmemb;
+}
+
+static long test_http_call(const char *method, const char *url, const char *body,
+                           const char *token, char **resp_out) {
+    CURL *c = curl_easy_init();
+    g_assert_nonnull(c);
+    GString *buf = g_string_new(NULL);
+    struct curl_slist *hdrs = NULL;
+    if (body) {
+        hdrs = curl_slist_append(hdrs, "Content-Type: application/json");
+    }
+    g_autofree char *auth = token ? g_strdup_printf("Authorization: Bearer %s", token) : NULL;
+    if (auth) {
+        hdrs = curl_slist_append(hdrs, auth);
+    }
+    curl_easy_setopt(c, CURLOPT_URL, url);
+    curl_easy_setopt(c, CURLOPT_CUSTOMREQUEST, method);
+    if (body) {
+        curl_easy_setopt(c, CURLOPT_POSTFIELDS, body);
+    }
+    if (hdrs) {
+        curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdrs);
+    }
+    curl_easy_setopt(c, CURLOPT_TIMEOUT, 5L);
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, test_curl_write);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, buf);
+    CURLcode rc = curl_easy_perform(c);
+    long code = 0;
+    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+    curl_slist_free_all(hdrs);
+    curl_easy_cleanup(c);
+    g_assert_cmpint(rc, ==, CURLE_OK);
+    *resp_out = g_string_free(buf, false);
+    return code;
+}
+
+static void server_http_api_and_web(void) {
+    g_autofree char *tmp = g_dir_make_tmp("colo-srv-test-XXXXXX", NULL);
+    const char *old_xdg = g_getenv("XDG_CONFIG_HOME");
+    g_autofree char *saved_xdg = old_xdg ? g_strdup(old_xdg) : NULL;
+    g_setenv("XDG_CONFIG_HOME", tmp, TRUE);
+
+    Session s;
+    g_assert_true(session_open(&s, tmp, ":memory:"));
+    ColoConfig *cfg = config_load();
+    ProtocolProfile *prof = agent_default_profile(cfg);
+
+    ColoServerConfig opts = {.host = "127.0.0.1", .port = 0, .api_only = false};
+    char err[256] = {0};
+    ColoServer *srv = colo_server_new(&s, cfg, prof, &opts, err, sizeof err);
+    g_assert_nonnull(srv);
+    g_assert_true(colo_server_start_async(srv));
+    int port = colo_server_port(srv);
+    g_assert_cmpint(port, >, 0);
+
+    // 1. Embedded Web UI served on /
+    g_autofree char *u_root = g_strdup_printf("http://127.0.0.1:%d/", port);
+    g_autofree char *r_root = NULL;
+    g_assert_cmpint(test_http_call("GET", u_root, NULL, NULL, &r_root), ==, 200);
+    g_assert_nonnull(strstr(r_root, "Colosseum"));
+    g_assert_nonnull(strstr(r_root, "Packs Studio"));
+
+    // 2. Health & Themes
+    g_autofree char *u_health = g_strdup_printf("http://127.0.0.1:%d/api/health", port);
+    g_autofree char *r_health = NULL;
+    g_assert_cmpint(test_http_call("GET", u_health, NULL, NULL, &r_health), ==, 200);
+    g_assert_nonnull(strstr(r_health, "\"ok\":true"));
+
+    g_autofree char *u_themes = g_strdup_printf("http://127.0.0.1:%d/api/themes", port);
+    g_autofree char *r_themes = NULL;
+    g_assert_cmpint(test_http_call("GET", u_themes, NULL, NULL, &r_themes), ==, 200);
+    g_assert_nonnull(strstr(r_themes, "Colosseum Marble"));
+    g_assert_nonnull(strstr(r_themes, "Catppuccin Latte"));
+
+    // 3. Packs CRUD + toggle + prompt preview
+    g_autofree char *u_packs = g_strdup_printf("http://127.0.0.1:%d/api/packs", port);
+    g_autofree char *r_create = NULL;
+    const char *pack_json =
+        "{\"name\":\"crm\",\"description\":\"CRM pack\",\"instructions\":\"Use CRM carefully.\","
+        "\"enabled\":true,\"scope\":\"global\",\"commands\":[{\"name\":\"lookup\",\"signature\":"
+        "\"&lookup <id>\",\"description\":\"Lookup record\",\"handler\":\"exec\","
+        "\"target\":\"echo ok\",\"takes_header\":true,\"takes_body\":false}]}";
+    g_assert_cmpint(test_http_call("POST", u_packs, pack_json, NULL, &r_create), ==, 200);
+    g_assert_nonnull(strstr(r_create, "\"name\":\"crm\""));
+
+    g_autofree char *u_prompt = g_strdup_printf("http://127.0.0.1:%d/api/prompt", port);
+    g_autofree char *r_prompt = NULL;
+    g_assert_cmpint(test_http_call("GET", u_prompt, NULL, NULL, &r_prompt), ==, 200);
+    g_assert_nonnull(strstr(r_prompt, "&lookup <id>"));
+
+    g_autofree char *u_web_pack = g_strdup_printf("http://127.0.0.1:%d/api/packs/web", port);
+    g_autofree char *r_toggle = NULL;
+    g_assert_cmpint(test_http_call("PATCH", u_web_pack, "{\"enabled\":false}", NULL, &r_toggle), ==,
+                    200);
+
+    g_autofree char *u_crm = g_strdup_printf("http://127.0.0.1:%d/api/packs/crm", port);
+    g_autofree char *r_del = NULL;
+    g_assert_cmpint(test_http_call("DELETE", u_crm, NULL, NULL, &r_del), ==, 200);
+    g_assert_nonnull(strstr(r_del, "\"ok\":true"));
+
+    colo_server_free(srv);
+
+    // 4. API-only + Bearer auth mode
+    ColoServerConfig api_opts = {
+        .host = "127.0.0.1", .port = 0, .api_only = true, .auth_token = "secret123"};
+    ColoServer *asrv = colo_server_new(&s, cfg, prof, &api_opts, err, sizeof err);
+    g_assert_nonnull(asrv);
+    g_assert_true(colo_server_start_async(asrv));
+    int aport = colo_server_port(asrv);
+
+    g_autofree char *au_root = g_strdup_printf("http://127.0.0.1:%d/", aport);
+    g_autofree char *ar_root = NULL;
+    g_assert_cmpint(test_http_call("GET", au_root, NULL, NULL, &ar_root), ==, 200);
+    g_assert_nonnull(strstr(ar_root, "\"mode\":\"api-only\""));
+
+    g_autofree char *au_packs = g_strdup_printf("http://127.0.0.1:%d/api/packs", aport);
+    g_autofree char *ar_unauth = NULL;
+    g_assert_cmpint(test_http_call("GET", au_packs, NULL, NULL, &ar_unauth), ==, 401);
+    g_autofree char *ar_auth = NULL;
+    g_assert_cmpint(test_http_call("GET", au_packs, NULL, "secret123", &ar_auth), ==, 200);
+
+    colo_server_free(asrv);
+    profile_free(prof);
+    config_free(cfg);
+    session_close(&s);
+
+    if (saved_xdg) {
+        g_setenv("XDG_CONFIG_HOME", saved_xdg, TRUE);
+    } else {
+        g_unsetenv("XDG_CONFIG_HOME");
+    }
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -2502,5 +2812,8 @@ int main(int argc, char **argv) {
     g_test_add_func("/session/activity", activity);
     g_test_add_func("/session/delete", deletion);
     g_test_add_func("/session/ask-and-timing", ask_and_timing);
+    g_test_add_func("/packs/custom-and-handlers", packs_custom_and_handlers);
+    g_test_add_func("/themes/registry", themes_registry);
+    g_test_add_func("/server/http-api-and-web", server_http_api_and_web);
     return g_test_run();
 }

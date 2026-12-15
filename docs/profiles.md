@@ -32,7 +32,11 @@ printf '&status Checking\n&read README.md:1-5\n&end\n' |
 | --- | --- |
 | `--root <dir>` | Workspace root directory (default: `.`). |
 | `--prompt <text>` | Run headlessly (repeatable for multi-turn scripts). |
+| `--json` | Emit structured JSON output + token/cache stats for `--prompt`. |
 | `--compact-between` | Trigger compaction between multiple `--prompt` turns. |
+| `serve` / `--serve` | Start the local HTTP/SSE web UI + backend API (`--host`, `--port`, `--open`, `--api-only`, `--token`, `--cors`, `--web-dir`). |
+| `web` / `--web` | Shortcut for `colo serve --open` (opens the local Web UI in the default browser). |
+| `stdio` / `--stdio` | Run as a zero-port NDJSON stdin/stdout backend engine. |
 | `--replay <file\|->` | Replay a raw protocol message offline (`-` reads stdin). |
 | `--finish <complete\|length\|unknown>` | Finish reason simulated during `--replay`. |
 | `--api <openai\|anthropic\|google>` | Explicitly select the wire protocol (auto-detected from `--base-url` for Anthropic and Google endpoints). |
@@ -52,7 +56,9 @@ printf '&status Checking\n&read README.md:1-5\n&end\n' |
 | `--profile <path.ini>` | Load a composable profile definition from an INI file. |
 | `--name <name>` | Override the agent's display name (default: `Colosseum`). |
 | `--role <desc>` | Override the agent's role description (default: `a coding agent harness`). |
-| `--packs <csv>` | Comma-separated command packs: `all`, `none`, `core`, `fs`, `exec`, `web`, `vision`, `subagents`, `skills`. |
+| `--packs <csv>` | Comma-separated command packs: `all`, `none`, `core`, `fs`, `exec`, `web`, `vision`, `subagents`, `skills`, or any loaded custom pack name. |
+| `--enable-pack <csv>` / `--disable-pack <csv>` | Selectively enable or disable built-in or custom packs by name. |
+| `--pack-file <path.ini>` / `--pack-dir <dir>` | Load custom pack `.ini` files (repeatable); auto-loads `$XDG_CONFIG_HOME/colosseum/packs/*.ini` and `.colosseum/packs/*.ini` unless `--no-default-packs` is set. |
 | `--enable <csv>` / `--disable <csv>` | Toggle individual commands (e.g. `--disable web,fetch --enable read`). |
 | `--no-thoughts` / `--with-thoughts` | Disable (default) or enable protocol `&thoughts`. |
 | `--no-status`, `--no-say` | Disable `&status` progress markers or `&say` user reporting (ideal for silent autonomous workers). |

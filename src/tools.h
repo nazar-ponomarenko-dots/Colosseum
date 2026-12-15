@@ -10,6 +10,9 @@ typedef struct {
     char *detail; // "low", "high", or NULL
 } ToolImage;
 
+typedef char *(*ToolExternalFn)(const CommandSpec *spec, const char *argument, const char *body,
+                                const char **kind, void *userdata);
+
 typedef struct {
     int root_fd;
     char *root_path;
@@ -33,6 +36,8 @@ typedef struct {
     volatile gint *cancel_flag; // optional external cancellation flag
     void (*on_before_mutate)(const char *abs_path, void *userdata);
     void *mutate_userdata;
+    ToolExternalFn on_external_tool;
+    void *external_userdata;
 } ToolContext;
 
 ToolContext *tool_context_new(int root_fd, const char *root_path);
@@ -42,6 +47,7 @@ void tool_context_set_cancel(ToolContext *tc, volatile gint *cancel_flag);
 void tool_context_set_mutate_hook(ToolContext *tc,
                                   void (*cb)(const char *abs_path, void *userdata),
                                   void *userdata);
+void tool_context_set_external_hook(ToolContext *tc, ToolExternalFn fn, void *userdata);
 void tool_context_set_llm(ToolContext *tc, const struct ColoConfig *cfg);
 void tool_context_share_hashes(ToolContext *tc, GHashTable *shared_hashes, GMutex *lock);
 void tool_context_set_owns(ToolContext *tc, const char *csv_globs);
@@ -58,6 +64,8 @@ void tool_image_free(gpointer data);
 // Execute one protocol action block. Sets *kind to "out" or "err", returns newly allocated
 // result text (without leading "§out " / "§err " prefix, matching Session event format).
 char *tool_execute(ToolContext *tc, const Block *block, const char **kind);
+char *tool_execute_with_profile(ToolContext *tc, const ProtocolProfile *prof, const Block *block,
+                                const char **kind);
 
 // List available skills from .colosseum/skills/*.md + built-in skills, or NULL if none.
 char *tools_list_skills(const char *root_path);

@@ -14,6 +14,7 @@ const Command commands[] = {
     {"/model", "Pick main, subagent (explore/work/review) & title models", false},
     {"/models", "Pick main, subagent (explore/work/review) & title models", false},
     {"/effort", "Set reasoning effort (off, low, medium, high)", false},
+    {"/packs", "List, enable, disable, or reload command packs", false},
     {"/undo", "Undo last turn & restore modified workspace files", false},
     {"/redo", "Restore workspace files from last /undo", false},
     {"/compact", "Compact conversation context into a new epoch (/compact [new])", false},
@@ -2656,6 +2657,73 @@ void submit(UI *u) {
                 save_config_with_notice(u, u->config->show_thoughts ? "Thoughts display enabled"
                                                                     : "Thoughts display hidden");
                 refresh(u);
+            }
+        } else if (!strcmp(copy, "/packs")) {
+            ProtocolProfile *prof = u->agent ? u->agent->profile : NULL;
+            if (!prof) {
+                notice(u, "No active profile.");
+            } else if (!arg || !*arg) {
+                g_autoptr(GString) msg = g_string_new("Packs: ");
+                for (guint i = 0; prof->packs && i < prof->packs->len; i++) {
+                    const PackInfo *pk = prof->packs->pdata[i];
+                    g_string_append_printf(msg, "%s%s[%s%s]", i ? ", " : "", pk->name,
+                                           pk->enabled ? "on" : "off",
+                                           pk->builtin ? "" : ",custom");
+                }
+                g_string_append(msg, " · /packs enable|disable|toggle <name> | reload");
+                notice(u, msg->str);
+            } else if (g_ascii_strcasecmp(arg, "reload") == 0) {
+                profile_load_default_packs(prof, u->session ? u->session->path : ".");
+                agent_refresh_system_prompt(u->agent);
+                notice(u, "Reloaded custom packs from config and workspace.");
+            } else {
+                g_auto(GStrv) parts = g_strsplit(arg, " ", 2);
+                const char *verb = parts[0] ? g_strstrip(parts[0]) : "";
+                const char *pname = (parts[0] && parts[1]) ? g_strstrip(parts[1]) : NULL;
+                if (!pname || !*pname) {
+                    notice(u, "Usage: /packs [enable|disable|toggle <name> | reload]");
+                } else {
+                    PackInfo *pk = profile_find_pack(prof, pname);
+                    if (!pk) {
+                        g_autofree char *e = g_strdup_printf("Unknown pack: %s", pname);
+                        notice(u, e);
+                    } else {
+                        bool want = pk->enabled;
+                        if (g_ascii_strcasecmp(verb, "enable") == 0 ||
+                            g_ascii_strcasecmp(verb, "on") == 0) {
+                            want = true;
+                        } else if (g_ascii_strcasecmp(verb, "disable") == 0 ||
+                                   g_ascii_strcasecmp(verb, "off") == 0) {
+                            want = false;
+                        } else if (g_ascii_strcasecmp(verb, "toggle") == 0) {
+                            want = !pk->enabled;
+                        } else {
+                            notice(u, "Usage: /packs [enable|disable|toggle <name> | reload]");
+                            pname = NULL;
+                        }
+                        if (pname) {
+                            profile_set_pack_enabled(prof, pk->name, want);
+                            agent_refresh_system_prompt(u->agent);
+                            if (pk->builtin) {
+                                config_set_pack_disabled(u->config, pk->name, !want);
+                                g_autofree char *okm =
+                                    g_strdup_printf("Pack '%s' %s", pk->name,
+                                                    want ? "enabled" : "disabled");
+                                save_config_with_notice(u, okm);
+                            } else {
+                                char serr[128] = {0};
+                                if (pk->source_path && *pk->source_path) {
+                                    profile_save_pack_file(prof, pk->name, pk->source_path, serr,
+                                                           sizeof serr);
+                                }
+                                g_autofree char *okm =
+                                    g_strdup_printf("Custom pack '%s' %s", pk->name,
+                                                    want ? "enabled" : "disabled");
+                                notice(u, okm);
+                            }
+                        }
+                    }
+                }
             }
         } else if (!strcmp(copy, "/read") && arg && *arg) {
             if (u->work) {

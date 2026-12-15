@@ -1,0 +1,432 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Colosseum — Native AI Agent Workspace</title>
+  <link rel="icon" type="image/svg+xml" href="/mark.svg">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Left Sidebar -->
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-left">
+          <div class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 100 100" width="24" height="24"><path d="M81 19.46A48 40 0 1 0 81 80.54L81 68.09A38.5 30.5 0 1 1 81 31.91ZM17.5 50a32.5 25 0 1 0 65.0 0a32.5 25 0 1 0 -65.0 0ZM27.5 50a22.5 15 0 1 1 45.0 0a22.5 15 0 1 1 -45.0 0Z" fill="currentColor" fill-rule="evenodd"/></svg>
+          </div>
+          <div class="brand-text">
+            <span class="brand-name">Colosseum</span>
+            <span class="brand-ver" id="brand-ver">v1.3.0</span>
+          </div>
+        </div>
+        <span class="conn-dot" id="conn-dot" title="Server status"></span>
+      </div>
+
+      <button class="btn-new-session" id="btn-new-session" title="Start a new session">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 5v14M5 12h14"/></svg>
+        <span>New Session</span>
+      </button>
+
+      <nav class="nav-list" aria-label="Workspace views">
+        <button class="nav-item active" data-view="chat">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          <span>Chat</span>
+        </button>
+        <button class="nav-item" data-view="packs">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><path d="M3.27 6.96 12 12.01l8.73-5.05M12 22.08V12"/></svg>
+          <span>Packs Studio</span>
+          <span class="nav-badge" id="badge-packs">0</span>
+        </button>
+        <button class="nav-item" data-view="themes">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.93 0 1.5-.67 1.5-1.5 0-.39-.15-.74-.39-1.01-.23-.26-.38-.61-.38-.99 0-.83.67-1.5 1.5-1.5H16c2.76 0 5-2.24 5-5 0-4.42-4.03-8-9-8z"/></svg>
+          <span>Themes</span>
+          <span class="nav-badge" id="badge-themes">30</span>
+        </button>
+        <button class="nav-item" data-view="providers">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><circle cx="6" cy="6.5" r="1" fill="currentColor"/><circle cx="6" cy="17.5" r="1" fill="currentColor"/></svg>
+          <span>Providers &amp; Models</span>
+        </button>
+        <button class="nav-item" data-view="backend">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+          <span>Backend API</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-section-hdr">
+        <span>Sessions</span>
+        <input type="search" id="session-search" class="mini-search" placeholder="Filter..." aria-label="Filter sessions">
+      </div>
+      <div class="session-list" id="session-list"></div>
+
+      <div class="sidebar-footer">
+        <div class="workspace-pill" id="workspace-pill" title="Active workspace directory">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+          <span id="workspace-path">.</span>
+        </div>
+        <button class="icon-btn" id="btn-cycle-theme" title="Quick cycle theme">
+          <span class="theme-dot" id="sidebar-theme-dot"></span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Content -->
+    <div class="main-column">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="icon-btn mobile-only" id="btn-sidebar-toggle" title="Toggle sidebar">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+          </button>
+          <h1 class="topbar-title" id="topbar-title">Session #1</h1>
+          <button class="model-pill" id="topbar-model-pill" title="Switch provider or model">
+            <span class="dot" id="provider-dot"></span>
+            <span id="topbar-model-label">Not connected</span>
+          </button>
+        </div>
+
+        <div class="topbar-right">
+          <label class="effort-wrap" title="Reasoning effort">
+            <span>Effort</span>
+            <select id="topbar-effort">
+              <option value="off">off</option>
+              <option value="low">low</option>
+              <option value="medium">medium</option>
+              <option value="high">high</option>
+            </select>
+          </label>
+          <div class="cache-pill" id="topbar-cache-pill" title="Warm KV-cache hit rate">
+            <span class="cache-dot"></span>
+            <span id="topbar-cache-text">0% cache</span>
+          </div>
+          <button class="btn-ghost" id="btn-compact" title="Compact context into a warm handover epoch">Compact</button>
+          <button class="btn-ghost" id="btn-undo" title="Undo last turn and restore files">Undo</button>
+          <button class="btn-ghost" id="btn-export" title="Export session as Markdown">Export</button>
+          <button class="icon-btn" id="btn-inspector-toggle" title="Toggle right inspector panel">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <div class="workspace-body">
+        <!-- VIEW: CHAT -->
+        <section class="view active" id="view-chat">
+          <div class="chat-scroll" id="chat-scroll">
+            <div class="welcome-hero" id="welcome-hero">
+              <div class="hero-emblem">
+                <svg viewBox="0 0 100 100" width="54" height="54"><path d="M81 19.46A48 40 0 1 0 81 80.54L81 68.09A38.5 30.5 0 1 1 81 31.91ZM17.5 50a32.5 25 0 1 0 65.0 0a32.5 25 0 1 0 -65.0 0ZM27.5 50a22.5 15 0 1 1 45.0 0a22.5 15 0 1 1 -45.0 0Z" fill="currentColor" fill-rule="evenodd"/></svg>
+              </div>
+              <h2>Colosseum</h2>
+              <p class="hero-sub">Native C23 agent harness &middot; plain-text <code>&amp;</code> protocol &middot; warm KV-cache epochs &middot; composable packs</p>
+              <div class="hero-packs-row" id="hero-packs-row"></div>
+              <div class="starter-grid">
+                <button class="starter-card" data-prompt="Explore this repository, summarize its architecture, and point out any potential improvements.">
+                  <span class="starter-title">Explore Architecture</span>
+                  <span class="starter-desc">Map key files, data flow, and improvement ideas</span>
+                </button>
+                <button class="starter-card" data-prompt="Run the test suite, diagnose any warnings or failures, and verify everything passes.">
+                  <span class="starter-title">Run &amp; Verify Tests</span>
+                  <span class="starter-desc">Execute checks and report exact observed results</span>
+                </button>
+                <button class="starter-card" data-prompt="Audit recent git changes for edge cases, memory leaks, or missing error handling.">
+                  <span class="starter-title">Code Review &amp; Audit</span>
+                  <span class="starter-desc">Inspect git diff and catch subtle bugs early</span>
+                </button>
+                <button class="starter-card" data-prompt="Design a plan for a new feature and ask me clarifying questions before coding.">
+                  <span class="starter-title">Plan a Feature</span>
+                  <span class="starter-desc">Draft an actionable &amp;plan with &amp;todo checklist</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="chat-messages" id="chat-messages"></div>
+            <div class="live-region" id="live-region" hidden></div>
+            <div class="ask-banner" id="ask-banner" hidden></div>
+          </div>
+
+          <div class="composer-shell">
+            <div class="status-strip" id="status-strip" hidden>
+              <span class="pulse-dot"></span>
+              <span id="status-strip-text">Working...</span>
+              <span class="queue-chip" id="queue-chip" hidden></span>
+            </div>
+            <form class="composer-box" id="composer-form">
+              <textarea id="composer-input" rows="1" placeholder="Ask Colosseum anything... (Enter to send, Shift+Enter for newline)"></textarea>
+              <div class="composer-bar">
+                <div class="composer-meta">
+                  <button type="button" class="chip-btn" id="composer-packs-chip" title="Manage active packs">Packs</button>
+                  <button type="button" class="chip-btn" id="composer-theme-chip" title="Change theme">Theme</button>
+                  <span class="composer-tokens" id="composer-tokens">0 tokens</span>
+                </div>
+                <div class="composer-actions">
+                  <button type="button" class="btn-danger" id="btn-stop" hidden>Stop</button>
+                  <button type="submit" class="btn-primary" id="btn-send">
+                    <span>Send</span>
+                    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </section>
+
+        <!-- VIEW: PACKS STUDIO -->
+        <section class="view" id="view-packs">
+          <div class="page-scroll">
+            <div class="page-header">
+              <div>
+                <h2>Packs Studio</h2>
+                <p class="page-sub">Enable or disable built-in packs, toggle individual <code>&amp;</code> commands, or add custom packs backed by shell commands, webhooks, or external API handlers.</p>
+              </div>
+              <div class="page-actions">
+                <button class="btn-ghost" id="btn-packs-prompt">Preview Prompt</button>
+                <button class="btn-ghost" id="btn-packs-reload">Reload Disk</button>
+                <button class="btn-primary" id="btn-pack-create">+ New Custom Pack</button>
+              </div>
+            </div>
+
+            <div class="prompt-preview-card" id="prompt-preview-card" hidden>
+              <div class="prompt-preview-hdr">
+                <div>
+                  <strong>Live Composed System Prompt</strong>
+                  <span class="muted-text" id="prompt-meta">0 chars</span>
+                </div>
+                <div class="page-actions">
+                  <button class="btn-ghost" id="btn-copy-prompt">Copy</button>
+                  <button class="btn-ghost" id="btn-close-prompt">Hide</button>
+                </div>
+              </div>
+              <pre class="prompt-code" id="prompt-code"></pre>
+            </div>
+
+            <div class="packs-paths" id="packs-paths"></div>
+
+            <h3 class="section-label">Built-in Packs</h3>
+            <div class="packs-grid" id="builtin-packs-grid"></div>
+
+            <div class="section-row">
+              <h3 class="section-label">Custom Packs</h3>
+              <span class="muted-text" id="custom-packs-count">0 custom packs</span>
+            </div>
+            <div class="packs-grid" id="custom-packs-grid"></div>
+          </div>
+        </section>
+
+        <!-- VIEW: THEMES GALLERY -->
+        <section class="view" id="view-themes">
+          <div class="page-scroll">
+            <div class="page-header">
+              <div>
+                <h2>Themes Gallery</h2>
+                <p class="page-sub">30 curated palettes inspired by OpenCode &amp; Colosseum — synced automatically with the native terminal TUI.</p>
+              </div>
+              <div class="page-actions">
+                <input type="search" id="theme-search" class="field-input compact" placeholder="Search 30 themes...">
+                <div class="seg-control" id="theme-filter">
+                  <button class="seg-btn active" data-filter="all">All</button>
+                  <button class="seg-btn" data-filter="dark">Dark</button>
+                  <button class="seg-btn" data-filter="light">Light</button>
+                </div>
+              </div>
+            </div>
+            <div class="themes-grid" id="themes-grid"></div>
+          </div>
+        </section>
+
+        <!-- VIEW: PROVIDERS & MODELS -->
+        <section class="view" id="view-providers">
+          <div class="page-scroll">
+            <div class="page-header">
+              <div>
+                <h2>Providers &amp; Model Routing</h2>
+                <p class="page-sub">Connect OpenAI, Anthropic, Google Gemini, or any OpenAI-compatible endpoint and route specialized models per role.</p>
+              </div>
+            </div>
+
+            <div class="two-col">
+              <div class="card">
+                <div class="card-hdr">
+                  <h3>Configured Providers</h3>
+                </div>
+                <div id="providers-list" class="provider-list"></div>
+
+                <div class="divider"></div>
+                <h4 class="sub-hdr">Add / Update Provider</h4>
+                <div class="preset-row">
+                  <button type="button" class="chip-btn" data-preset="openai">OpenAI</button>
+                  <button type="button" class="chip-btn" data-preset="anthropic">Anthropic</button>
+                  <button type="button" class="chip-btn" data-preset="google">Google Gemini</button>
+                  <button type="button" class="chip-btn" data-preset="local">Local / Ollama</button>
+                </div>
+                <form id="provider-form" class="form-stack">
+                  <div class="form-row">
+                    <label>Name<input class="field-input" id="prov-name" placeholder="OpenAI / TokenHarbor"></label>
+                    <label>Protocol
+                      <select class="field-input" id="prov-kind">
+                        <option value="openai">OpenAI-compatible</option>
+                        <option value="anthropic">Anthropic Messages</option>
+                        <option value="google">Google Gemini</option>
+                      </select>
+                    </label>
+                  </div>
+                  <label>Base URL<input class="field-input" id="prov-url" placeholder="https://api.openai.com/v1" required></label>
+                  <label>API Key<input class="field-input" id="prov-key" type="password" placeholder="sk-... (leave blank to keep existing)"></label>
+                  <label>Default Model<input class="field-input" id="prov-model" placeholder="e.g. claude-sonnet-4.6 or deepseek-v4.1-flash"></label>
+                  <div class="form-actions">
+                    <button type="submit" class="btn-primary">Save &amp; Select Provider</button>
+                  </div>
+                </form>
+              </div>
+
+              <div class="card">
+                <div class="card-hdr">
+                  <h3>Per-Role Model Routing</h3>
+                  <button class="btn-ghost" id="btn-fetch-models">Fetch Models</button>
+                </div>
+                <form id="routing-form" class="form-stack">
+                  <datalist id="models-datalist"></datalist>
+                  <label>Main Agent Model<input class="field-input" id="slot-main" list="models-datalist" placeholder="Primary model ID"></label>
+                  <label>Explore Subagent<input class="field-input" id="slot-explore" list="models-datalist" placeholder="Inherit Main"></label>
+                  <label>Work Subagent<input class="field-input" id="slot-work" list="models-datalist" placeholder="Inherit Main"></label>
+                  <label>Review / Critic Subagent<input class="field-input" id="slot-review" list="models-datalist" placeholder="Inherit Main"></label>
+                  <label>Auto-Title Model<input class="field-input" id="slot-title" list="models-datalist" placeholder="Inherit Main"></label>
+                  <div class="form-row">
+                    <label>Reasoning Effort
+                      <select class="field-input" id="cfg-effort">
+                        <option value="off">off</option>
+                        <option value="low">low</option>
+                        <option value="medium">medium</option>
+                        <option value="high">high</option>
+                      </select>
+                    </label>
+                  </div>
+                  <div class="toggle-list">
+                    <label class="check-row"><input type="checkbox" id="cfg-show-thoughts"><span>Display reasoning &amp; thoughts in UI</span></label>
+                    <label class="check-row"><input type="checkbox" id="cfg-thoughts-proto"><span>Require protocol <code>&amp;thoughts</code> block</span></label>
+                    <label class="check-row"><input type="checkbox" id="cfg-auto-title"><span>Automatically generate session titles</span></label>
+                  </div>
+                  <div class="form-actions">
+                    <button type="submit" class="btn-primary">Save Routing &amp; Settings</button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW: BACKEND API -->
+        <section class="view" id="view-backend">
+          <div class="page-scroll">
+            <div class="page-header">
+              <div>
+                <h2>Headless Backend &amp; API</h2>
+                <p class="page-sub">Use Colosseum as an embeddable agentic engine for bots, CI pipelines, IDE plugins, or custom apps via HTTP/SSE (<code>colo serve --api-only</code>) or NDJSON pipes (<code>colo stdio</code>).</p>
+              </div>
+              <div class="page-actions">
+                <span class="endpoint-badge" id="api-base-badge">http://127.0.0.1:4096</span>
+              </div>
+            </div>
+
+            <div class="two-col">
+              <div class="card">
+                <div class="card-hdr">
+                  <h3>Quick Integration Snippets</h3>
+                  <div class="seg-control" id="snippet-tabs">
+                    <button class="seg-btn active" data-snip="curl">cURL</button>
+                    <button class="seg-btn" data-snip="python">Python</button>
+                    <button class="seg-btn" data-snip="js">JS / TS</button>
+                    <button class="seg-btn" data-snip="stdio">Stdio</button>
+                    <button class="seg-btn" data-snip="pack">Pack INI</button>
+                  </div>
+                </div>
+                <pre class="code-panel" id="api-snippet-code"></pre>
+                <div class="form-actions">
+                  <button class="btn-ghost" id="btn-copy-snippet">Copy Snippet</button>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-hdr">
+                  <h3>Live <code>POST /api/run</code> Playground</h3>
+                </div>
+                <p class="muted-text">Execute an isolated, stateless agent turn with custom pack selection right against this backend.</p>
+                <form id="playground-form" class="form-stack">
+                  <label>Prompt<textarea class="field-input" id="pg-prompt" rows="3" placeholder="List the top-level files in this workspace and summarize in one sentence."></textarea></label>
+                  <label>Enabled Packs for this call</label>
+                  <div class="pg-packs" id="pg-packs"></div>
+                  <div class="form-actions">
+                    <button type="submit" class="btn-primary" id="pg-run-btn">Run via /api/run</button>
+                  </div>
+                </form>
+                <pre class="code-panel" id="pg-output" hidden></pre>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- RIGHT INSPECTOR -->
+        <aside class="inspector" id="inspector">
+          <div class="inspector-tabs">
+            <button class="insp-tab active" data-tab="todo">Todo</button>
+            <button class="insp-tab" data-tab="plan">Plan</button>
+            <button class="insp-tab" data-tab="diff">Diff</button>
+            <button class="insp-tab" data-tab="agents">Agents</button>
+            <button class="insp-tab" data-tab="stats">Stats</button>
+          </div>
+          <div class="inspector-body">
+            <div class="insp-pane active" id="insp-todo"></div>
+            <div class="insp-pane" id="insp-plan"></div>
+            <div class="insp-pane" id="insp-diff">
+              <div class="insp-toolbar">
+                <span class="muted-text">Workspace Git Diff</span>
+                <button class="chip-btn" id="btn-refresh-diff">Refresh</button>
+              </div>
+              <div id="diff-content"></div>
+            </div>
+            <div class="insp-pane" id="insp-agents"></div>
+            <div class="insp-pane" id="insp-stats"></div>
+          </div>
+        </aside>
+      </div>
+    </div>
+  </div>
+
+  <!-- Custom Pack Modal -->
+  <div class="modal-backdrop" id="pack-modal" hidden>
+    <div class="modal">
+      <div class="modal-hdr">
+        <h3 id="pack-modal-title">Create Custom Pack</h3>
+        <button class="icon-btn" id="pack-modal-close">&times;</button>
+      </div>
+      <form id="pack-form" class="modal-body form-stack">
+        <div class="form-row">
+          <label>Pack Name (slug)<input class="field-input" id="pk-name" placeholder="crm, devops, trading" required pattern="[A-Za-z0-9][A-Za-z0-9_\-]*"></label>
+          <label>Scope
+            <select class="field-input" id="pk-scope">
+              <option value="global">Global (~/.config/colosseum/packs)</option>
+              <option value="workspace">Workspace (.colosseum/packs)</option>
+            </select>
+          </label>
+        </div>
+        <label>Description<input class="field-input" id="pk-desc" placeholder="What this pack enables the agent to do"></label>
+        <label>Extra System Prompt Instructions (optional)<textarea class="field-input" id="pk-instr" rows="2" placeholder="Rules or conventions included in the system prompt whenever this pack is enabled."></textarea></label>
+        <label class="check-row"><input type="checkbox" id="pk-enabled" checked><span>Enabled immediately</span></label>
+
+        <div class="section-row">
+          <h4 class="sub-hdr">Pack Commands (<code>&amp;command</code>)</h4>
+          <button type="button" class="chip-btn" id="btn-add-cmd-row">+ Add Command</button>
+        </div>
+        <div id="pk-commands-list" class="cmd-editor-list"></div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn-ghost" id="pack-modal-cancel">Cancel</button>
+          <button type="submit" class="btn-primary">Save Pack</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="toast-stack" id="toast-stack"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -385,6 +385,7 @@ ColoConfig *config_load(void) {
     cfg->thoughts_protocol = false;
     cfg->use_primer = true;
     cfg->auto_title = true;
+    cfg->disabled_packs = g_strdup("");
     cfg->recent_models = g_ptr_array_new_with_free_func(g_free);
     cfg->providers = g_ptr_array_new_with_free_func(provider_free);
     cfg->active_provider = g_strdup("");
@@ -540,6 +541,10 @@ ColoConfig *config_load(void) {
             cfg->auto_title = at;
         }
         g_clear_error(&err);
+        g_autofree char *dp = g_key_file_get_string(kf, "protocol", "disabled_packs", NULL);
+        if (dp) {
+            config_set_disabled_packs(cfg, dp);
+        }
     }
 
     // Environment overrides if config values are empty.
@@ -664,6 +669,9 @@ bool config_save(const ColoConfig *cfg, GError **err) {
     g_key_file_set_boolean(kf, "ui", "auto_title", cfg->auto_title);
     g_key_file_set_boolean(kf, "protocol", "thoughts", cfg->thoughts_protocol);
     g_key_file_set_boolean(kf, "protocol", "primer", cfg->use_primer);
+    if (cfg->disabled_packs && *cfg->disabled_packs) {
+        g_key_file_set_string(kf, "protocol", "disabled_packs", cfg->disabled_packs);
+    }
 
     for (guint i = 0; cfg->providers && i < cfg->providers->len; i++) {
         ProviderConfig *p = cfg->providers->pdata[i];
@@ -755,6 +763,7 @@ void config_free(ColoConfig *cfg) {
     g_free(cfg->gladius_bin);
     g_free(cfg->gladius_account);
     g_free(cfg->effort);
+    g_free(cfg->disabled_packs);
     g_free(cfg->active_provider);
     if (cfg->recent_models) {
         g_ptr_array_unref(cfg->recent_models);
@@ -1048,6 +1057,73 @@ bool config_set_effort(ColoConfig *cfg, const char *effort) {
         }
     }
     return false;
+}
+
+void config_set_disabled_packs(ColoConfig *cfg, const char *csv) {
+    if (!cfg) {
+        return;
+    }
+    g_autoptr(GString) norm = g_string_new(NULL);
+    if (csv && *csv) {
+        g_auto(GStrv) parts = g_strsplit(csv, ",", -1);
+        for (char **p = parts; *p; p++) {
+            char *s = g_strstrip(*p);
+            if (!*s) {
+                continue;
+            }
+            bool dup = false;
+            if (norm->len) {
+                g_auto(GStrv) cur = g_strsplit(norm->str, ",", -1);
+                for (char **c = cur; *c; c++) {
+                    if (g_ascii_strcasecmp(*c, s) == 0) {
+                        dup = true;
+                        break;
+                    }
+                }
+            }
+            if (!dup) {
+                g_string_append_printf(norm, "%s%s", norm->len ? "," : "", s);
+            }
+        }
+    }
+    g_free(cfg->disabled_packs);
+    cfg->disabled_packs = g_string_free(g_steal_pointer(&norm), false);
+}
+
+bool config_is_pack_disabled(const ColoConfig *cfg, const char *pack_name) {
+    if (!cfg || !cfg->disabled_packs || !*cfg->disabled_packs || !pack_name || !*pack_name) {
+        return false;
+    }
+    g_auto(GStrv) parts = g_strsplit(cfg->disabled_packs, ",", -1);
+    for (char **p = parts; *p; p++) {
+        char *s = g_strstrip(*p);
+        if (*s && g_ascii_strcasecmp(s, pack_name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void config_set_pack_disabled(ColoConfig *cfg, const char *pack_name, bool disabled) {
+    if (!cfg || !pack_name || !*pack_name) {
+        return;
+    }
+    g_autoptr(GString) next = g_string_new(NULL);
+    if (cfg->disabled_packs && *cfg->disabled_packs) {
+        g_auto(GStrv) parts = g_strsplit(cfg->disabled_packs, ",", -1);
+        for (char **p = parts; *p; p++) {
+            char *s = g_strstrip(*p);
+            if (!*s || g_ascii_strcasecmp(s, pack_name) == 0) {
+                continue;
+            }
+            g_string_append_printf(next, "%s%s", next->len ? "," : "", s);
+        }
+    }
+    if (disabled) {
+        g_string_append_printf(next, "%s%s", next->len ? "," : "", pack_name);
+    }
+    g_free(cfg->disabled_packs);
+    cfg->disabled_packs = g_string_free(g_steal_pointer(&next), false);
 }
 
 void config_set_gladius_bin(ColoConfig *cfg, const char *bin) {

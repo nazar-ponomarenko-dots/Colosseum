@@ -1,16 +1,19 @@
 #include "agent.h"
 #include "config.h"
 #include "gladius.h"
+#include "server.h"
 #include "ui.h"
 #include <errno.h>
 #include <getopt.h>
+#include <json-glib/json-glib.h>
 #include <locale.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 
 #ifndef COLOSSEUM_VERSION
-#define COLOSSEUM_VERSION "1.2.0"
+#define COLOSSEUM_VERSION "1.3.0"
 #endif
 
 static int replay(Session *s, const char *path, Finish finish, bool verbose) {
@@ -73,6 +76,13 @@ static int replay(Session *s, const char *path, Finish finish, bool verbose) {
     return accepted ? 0 : 2;
 }
 
+static char *builder_to_json(JsonBuilder *b) {
+    g_autoptr(JsonGenerator) gen = json_generator_new();
+    g_autoptr(JsonNode) root = json_builder_get_root(b);
+    json_generator_set_root(gen, root);
+    return json_generator_to_data(gen, NULL);
+}
+
 static void headless_on_status(const char *st, void *ud) {
     bool verbose = *(bool *)ud;
     if (verbose && st && *st) {
@@ -81,17 +91,23 @@ static void headless_on_status(const char *st, void *ud) {
 }
 
 static int run_headless(Session *s, ColoConfig *cfg, ProtocolProfile *prof, GPtrArray *prompts,
-                        bool compact_between, bool verbose) {
+                        bool compact_between, bool verbose, bool json_out) {
     Agent *agent = agent_new(s, cfg, prof);
     AgentCallbacks cb = {.on_status = headless_on_status, .userdata = &verbose};
     int exit_code = 0;
+    gint64 total_t0 = g_get_monotonic_time();
+    AgentOutcome last_out = AGENT_DONE;
+    g_autofree char *last_say = NULL;
+
     for (guint i = 0; i < prompts->len; i++) {
         const char *prompt = prompts->pdata[i];
         session_note(s, prompt);
         AgentOutcome out = agent_run_user(agent, prompt, &cb);
-        g_autofree char *say = session_latest(s, "say");
-        if (say && *say) {
-            printf("%s\n", say);
+        last_out = out;
+        g_free(last_say);
+        last_say = session_latest(s, "say");
+        if (!json_out && last_say && *last_say) {
+            printf("%s\n", last_say);
         }
         if (verbose) {
             const AgentStats *st = &agent->stats;
@@ -101,13 +117,16 @@ static int run_headless(Session *s, ColoConfig *cfg, ProtocolProfile *prof, GPtr
             g_autofree char *reasoning = session_latest(s, "reasoning");
             fprintf(stderr,
                     "[turn %u] epoch=%d steps=%d in=%d out=%d cached=%d (total_in=%" G_GINT64_FORMAT
-                    " total_cached=%" G_GINT64_FORMAT " %d%%) reasoning_chars=%zu\n",
+                    " total_out=%" G_GINT64_FORMAT " total_cached=%" G_GINT64_FORMAT
+                    " %d%%) reasoning_chars=%zu\n",
                     i + 1, st->epoch, st->steps, st->last_prompt_tokens, st->last_completion_tokens,
-                    st->last_cached_tokens, st->total_prompt_tokens, st->total_cached_tokens,
-                    hit_pct, reasoning ? strlen(reasoning) : 0);
+                    st->last_cached_tokens, st->total_prompt_tokens, st->total_completion_tokens,
+                    st->total_cached_tokens, hit_pct, reasoning ? strlen(reasoning) : 0);
         }
         if (out == AGENT_ERROR) {
-            fprintf(stderr, "colo: %s\n", agent->last_error ? agent->last_error : "agent error");
+            if (!json_out) {
+                fprintf(stderr, "colo: %s\n", agent->last_error ? agent->last_error : "agent error");
+            }
             exit_code = 1;
             break;
         }
@@ -117,17 +136,340 @@ static int run_headless(Session *s, ColoConfig *cfg, ProtocolProfile *prof, GPtr
             fprintf(stderr, "[compact] ok=%d %s\n", ok ? 1 : 0, csum ? csum : "");
         }
     }
+
+    if (json_out) {
+        gint64 elapsed_ms = (g_get_monotonic_time() - total_t0) / 1000;
+        const AgentStats *st = &agent->stats;
+        int hit_pct = st->total_prompt_tokens > 0
+                          ? (int)((st->total_cached_tokens * 100) / st->total_prompt_tokens)
+                          : 0;
+        g_autoptr(JsonBuilder) b = json_builder_new();
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "ok");
+        json_builder_add_boolean_value(b, exit_code == 0);
+        json_builder_set_member_name(b, "outcome");
+        json_builder_add_string_value(b, last_out == AGENT_DONE          ? "done"
+                                         : last_out == AGENT_WAITING_ASK ? "ask"
+                                         : last_out == AGENT_CANCELLED   ? "cancelled"
+                                                                         : "error");
+        json_builder_set_member_name(b, "model");
+        json_builder_add_string_value(b, cfg->model ? cfg->model : "");
+        json_builder_set_member_name(b, "say");
+        json_builder_add_string_value(b, last_say ? last_say : "");
+        if (agent->last_error) {
+            json_builder_set_member_name(b, "error");
+            json_builder_add_string_value(b, agent->last_error);
+        }
+        json_builder_set_member_name(b, "elapsed_ms");
+        json_builder_add_int_value(b, elapsed_ms);
+        json_builder_set_member_name(b, "stats");
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "epoch");
+        json_builder_add_int_value(b, st->epoch);
+        json_builder_set_member_name(b, "compactions");
+        json_builder_add_int_value(b, st->compactions);
+        json_builder_set_member_name(b, "steps");
+        json_builder_add_int_value(b, st->steps);
+        json_builder_set_member_name(b, "prompt_tokens");
+        json_builder_add_int_value(b, st->total_prompt_tokens);
+        json_builder_set_member_name(b, "completion_tokens");
+        json_builder_add_int_value(b, st->total_completion_tokens);
+        json_builder_set_member_name(b, "cached_tokens");
+        json_builder_add_int_value(b, st->total_cached_tokens);
+        json_builder_set_member_name(b, "reasoning_tokens");
+        json_builder_add_int_value(b, st->total_reasoning_tokens);
+        json_builder_set_member_name(b, "cache_hit_pct");
+        json_builder_add_int_value(b, hit_pct);
+        json_builder_end_object(b);
+        json_builder_end_object(b);
+        g_autofree char *js = builder_to_json(b);
+        printf("%s\n", js);
+        fflush(stdout);
+    }
+
     agent_free(agent);
     return exit_code;
 }
 
+// ---------- Stdio NDJSON Headless Backend Mode ----------
+
+static void stdio_emit(const char *type, JsonBuilder *b) {
+    g_autofree char *js = builder_to_json(b);
+    (void)type;
+    printf("%s\n", js);
+    fflush(stdout);
+}
+
+static void stdio_on_status(const char *st, void *ud) {
+    (void)ud;
+    g_autoptr(JsonBuilder) b = json_builder_new();
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "type");
+    json_builder_add_string_value(b, "status");
+    json_builder_set_member_name(b, "status");
+    json_builder_add_string_value(b, st ? st : "");
+    json_builder_end_object(b);
+    stdio_emit("status", b);
+}
+
+static void stdio_on_tool_start(const char *name, const char *arg, const char *body, void *ud) {
+    (void)ud;
+    (void)body;
+    g_autoptr(JsonBuilder) b = json_builder_new();
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "type");
+    json_builder_add_string_value(b, "tool_start");
+    json_builder_set_member_name(b, "name");
+    json_builder_add_string_value(b, name ? name : "");
+    json_builder_set_member_name(b, "argument");
+    json_builder_add_string_value(b, arg ? arg : "");
+    json_builder_end_object(b);
+    stdio_emit("tool_start", b);
+}
+
+static void stdio_on_tool_result(const char *name, const char *arg, const char *kind,
+                                 const char *output, void *ud) {
+    (void)ud;
+    g_autoptr(JsonBuilder) b = json_builder_new();
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "type");
+    json_builder_add_string_value(b, "tool_result");
+    json_builder_set_member_name(b, "name");
+    json_builder_add_string_value(b, name ? name : "");
+    json_builder_set_member_name(b, "argument");
+    json_builder_add_string_value(b, arg ? arg : "");
+    json_builder_set_member_name(b, "kind");
+    json_builder_add_string_value(b, kind ? kind : "out");
+    json_builder_set_member_name(b, "output");
+    json_builder_add_string_value(b, output ? output : "");
+    json_builder_end_object(b);
+    stdio_emit("tool_result", b);
+}
+
+static int run_stdio_backend(Session *s, ColoConfig *cfg, ProtocolProfile *prof) {
+    Agent *agent = agent_new(s, cfg, prof);
+    AgentCallbacks cb = {
+        .on_status = stdio_on_status,
+        .on_tool_start = stdio_on_tool_start,
+        .on_tool_result = stdio_on_tool_result,
+    };
+
+    {
+        g_autoptr(JsonBuilder) b = json_builder_new();
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "type");
+        json_builder_add_string_value(b, "ready");
+        json_builder_set_member_name(b, "version");
+        json_builder_add_string_value(b, COLOSSEUM_VERSION);
+        json_builder_set_member_name(b, "root");
+        json_builder_add_string_value(b, s->path ? s->path : ".");
+        json_builder_set_member_name(b, "connected");
+        json_builder_add_boolean_value(b, config_is_connected(cfg));
+        json_builder_end_object(b);
+        stdio_emit("ready", b);
+    }
+
+    char line[65536];
+    while (fgets(line, sizeof line, stdin)) {
+        g_strstrip(line);
+        if (!*line) {
+            continue;
+        }
+        g_autoptr(JsonParser) parser = json_parser_new();
+        if (!json_parser_load_from_data(parser, line, -1, NULL)) {
+            g_autoptr(JsonBuilder) b = json_builder_new();
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "type");
+            json_builder_add_string_value(b, "error");
+            json_builder_set_member_name(b, "error");
+            json_builder_add_string_value(b, "Invalid JSON input line");
+            json_builder_end_object(b);
+            stdio_emit("error", b);
+            continue;
+        }
+        JsonNode *root = json_parser_get_root(parser);
+        if (!root || !JSON_NODE_HOLDS_OBJECT(root)) {
+            continue;
+        }
+        JsonObject *obj = json_node_get_object(root);
+        const char *type = json_object_has_member(obj, "type")
+                               ? json_object_get_string_member(obj, "type")
+                               : "";
+        if (g_str_equal(type, "quit") || g_str_equal(type, "exit")) {
+            break;
+        }
+        if (g_str_equal(type, "packs")) {
+            g_autoptr(JsonBuilder) b = json_builder_new();
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "type");
+            json_builder_add_string_value(b, "packs");
+            json_builder_set_member_name(b, "packs");
+            json_builder_begin_array(b);
+            for (guint i = 0; agent->profile->packs && i < agent->profile->packs->len; i++) {
+                const PackInfo *pk = agent->profile->packs->pdata[i];
+                json_builder_begin_object(b);
+                json_builder_set_member_name(b, "name");
+                json_builder_add_string_value(b, pk->name);
+                json_builder_set_member_name(b, "builtin");
+                json_builder_add_boolean_value(b, pk->builtin);
+                json_builder_set_member_name(b, "enabled");
+                json_builder_add_boolean_value(b, pk->enabled);
+                json_builder_end_object(b);
+            }
+            json_builder_end_array(b);
+            json_builder_end_object(b);
+            stdio_emit("packs", b);
+        } else if (g_str_equal(type, "pack_toggle")) {
+            const char *pname = json_object_has_member(obj, "pack")
+                                    ? json_object_get_string_member(obj, "pack")
+                                    : "";
+            bool en = json_object_has_member(obj, "enabled")
+                          ? json_object_get_boolean_member(obj, "enabled")
+                          : true;
+            bool ok = profile_set_pack_enabled(agent->profile, pname, en);
+            if (ok) {
+                agent_refresh_system_prompt(agent);
+            }
+            g_autoptr(JsonBuilder) b = json_builder_new();
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "type");
+            json_builder_add_string_value(b, "pack_toggle");
+            json_builder_set_member_name(b, "ok");
+            json_builder_add_boolean_value(b, ok);
+            json_builder_set_member_name(b, "pack");
+            json_builder_add_string_value(b, pname);
+            json_builder_set_member_name(b, "enabled");
+            json_builder_add_boolean_value(b, en);
+            json_builder_end_object(b);
+            stdio_emit("pack_toggle", b);
+        } else if (g_str_equal(type, "pack_load")) {
+            const char *path = json_object_has_member(obj, "path")
+                                   ? json_object_get_string_member(obj, "path")
+                                   : "";
+            char perr[256] = {0};
+            bool ok = profile_load_pack_file(agent->profile, path, perr, sizeof perr);
+            if (ok) {
+                agent_refresh_system_prompt(agent);
+            }
+            g_autoptr(JsonBuilder) b = json_builder_new();
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "type");
+            json_builder_add_string_value(b, "pack_load");
+            json_builder_set_member_name(b, "ok");
+            json_builder_add_boolean_value(b, ok);
+            if (!ok) {
+                json_builder_set_member_name(b, "error");
+                json_builder_add_string_value(b, perr);
+            }
+            json_builder_end_object(b);
+            stdio_emit("pack_load", b);
+        } else if (g_str_equal(type, "prompt")) {
+            g_autofree char *pr = prompt_build(agent->profile);
+            g_autoptr(JsonBuilder) b = json_builder_new();
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "type");
+            json_builder_add_string_value(b, "prompt");
+            json_builder_set_member_name(b, "prompt");
+            json_builder_add_string_value(b, pr);
+            json_builder_end_object(b);
+            stdio_emit("prompt", b);
+        } else if (g_str_equal(type, "reset")) {
+            session_new(s);
+            agent_reset(agent);
+            g_autoptr(JsonBuilder) b = json_builder_new();
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "type");
+            json_builder_add_string_value(b, "reset");
+            json_builder_set_member_name(b, "ok");
+            json_builder_add_boolean_value(b, TRUE);
+            json_builder_set_member_name(b, "session_id");
+            json_builder_add_int_value(b, s->id);
+            json_builder_end_object(b);
+            stdio_emit("reset", b);
+        } else if (g_str_equal(type, "compact")) {
+            g_autofree char *csum = NULL;
+            bool ok = agent_compact(agent, "manual", &cb, &csum);
+            g_autoptr(JsonBuilder) b = json_builder_new();
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "type");
+            json_builder_add_string_value(b, "compact");
+            json_builder_set_member_name(b, "ok");
+            json_builder_add_boolean_value(b, ok);
+            json_builder_set_member_name(b, "summary");
+            json_builder_add_string_value(b, csum ? csum : "");
+            json_builder_end_object(b);
+            stdio_emit("compact", b);
+        } else if (g_str_equal(type, "run")) {
+            const char *prompt = json_object_has_member(obj, "prompt")
+                                     ? json_object_get_string_member(obj, "prompt")
+                                     : "";
+            gint64 t0 = g_get_monotonic_time();
+            session_note(s, prompt);
+            AgentOutcome out = agent_run_user(agent, prompt, &cb);
+            gint64 elapsed_ms = (g_get_monotonic_time() - t0) / 1000;
+            g_autofree char *say = session_latest(s, "say");
+            const AgentStats *st = &agent->stats;
+            g_autoptr(JsonBuilder) b = json_builder_new();
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "type");
+            json_builder_add_string_value(b, "done");
+            json_builder_set_member_name(b, "ok");
+            json_builder_add_boolean_value(b, out != AGENT_ERROR);
+            json_builder_set_member_name(b, "say");
+            json_builder_add_string_value(b, say ? say : "");
+            if (out == AGENT_ERROR && agent->last_error) {
+                json_builder_set_member_name(b, "error");
+                json_builder_add_string_value(b, agent->last_error);
+            }
+            json_builder_set_member_name(b, "elapsed_ms");
+            json_builder_add_int_value(b, elapsed_ms);
+            json_builder_set_member_name(b, "prompt_tokens");
+            json_builder_add_int_value(b, st->total_prompt_tokens);
+            json_builder_set_member_name(b, "completion_tokens");
+            json_builder_add_int_value(b, st->total_completion_tokens);
+            json_builder_set_member_name(b, "cached_tokens");
+            json_builder_add_int_value(b, st->total_cached_tokens);
+            json_builder_end_object(b);
+            stdio_emit("done", b);
+        } else {
+            g_autoptr(JsonBuilder) b = json_builder_new();
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "type");
+            json_builder_add_string_value(b, "error");
+            json_builder_set_member_name(b, "error");
+            json_builder_add_string_value(b, "Unknown stdio command type");
+            json_builder_end_object(b);
+            stdio_emit("error", b);
+        }
+    }
+
+    agent_free(agent);
+    return 0;
+}
+
 static ProtocolProfile *build_profile_from_cli(const ColoConfig *cfg, bool for_print_prompt,
+                                               const char *workspace_root, bool load_default_packs,
+                                               GPtrArray *pack_dirs, GPtrArray *pack_files,
                                                const char *profile_path, const char *agent_name,
                                                const char *agent_role, const char *packs_csv,
+                                               const char *enable_packs_csv,
+                                               const char *disable_packs_csv,
                                                const char *enable_csv, const char *disable_csv,
                                                int thoughts_opt, int status_opt, int say_opt,
                                                char *err, size_t err_size) {
     ProtocolProfile *prof = for_print_prompt ? profile_new_default() : agent_default_profile(cfg);
+    if (load_default_packs && !for_print_prompt) {
+        profile_load_default_packs(prof, workspace_root);
+    }
+    for (guint i = 0; pack_dirs && i < pack_dirs->len; i++) {
+        profile_load_packs_dir(prof, pack_dirs->pdata[i]);
+    }
+    for (guint i = 0; pack_files && i < pack_files->len; i++) {
+        if (!profile_load_pack_file(prof, pack_files->pdata[i], err, err_size)) {
+            profile_free(prof);
+            return NULL;
+        }
+    }
     if (profile_path) {
         if (!profile_load_file(prof, profile_path, err, err_size)) {
             profile_free(prof);
@@ -136,14 +478,74 @@ static ProtocolProfile *build_profile_from_cli(const ColoConfig *cfg, bool for_p
     }
     profile_set_identity(prof, agent_name, agent_role);
     if (packs_csv) {
-        bool ok = true;
-        unsigned mask = profile_parse_pack_list(packs_csv, &ok);
-        if (!ok) {
-            snprintf(err, err_size, "unknown pack in --packs=%s", packs_csv);
-            profile_free(prof);
-            return NULL;
+        // Support built-in pack names (all, none, core, fs, ...) AND loaded custom pack names!
+        bool has_all = false;
+        unsigned builtin_mask = 0;
+        g_autoptr(GPtrArray) custom_enable = g_ptr_array_new_with_free_func(g_free);
+        g_auto(GStrv) parts = g_strsplit(packs_csv, ",", -1);
+        for (char **it = parts; *it; it++) {
+            char *s = g_strstrip(*it);
+            if (!*s || g_str_equal(s, "none")) {
+                continue;
+            }
+            if (g_str_equal(s, "all")) {
+                has_all = true;
+                builtin_mask |= PACK_ALL;
+                continue;
+            }
+            bool bok = false;
+            unsigned bit = profile_parse_pack_list(s, &bok);
+            if (bok && bit) {
+                builtin_mask |= bit;
+            } else if (profile_find_pack(prof, s)) {
+                g_ptr_array_add(custom_enable, g_strdup(s));
+            } else {
+                snprintf(err, err_size, "unknown pack in --packs=%s", s);
+                profile_free(prof);
+                return NULL;
+            }
         }
-        profile_set_packs(prof, mask);
+        profile_set_packs(prof, builtin_mask);
+        if (!has_all) {
+            for (guint i = 0; prof->packs && i < prof->packs->len; i++) {
+                PackInfo *pk = prof->packs->pdata[i];
+                if (!pk->builtin) {
+                    profile_set_pack_enabled(prof, pk->name, false);
+                }
+            }
+        } else {
+            for (guint i = 0; prof->packs && i < prof->packs->len; i++) {
+                PackInfo *pk = prof->packs->pdata[i];
+                if (!pk->builtin) {
+                    profile_set_pack_enabled(prof, pk->name, true);
+                }
+            }
+        }
+        for (guint i = 0; i < custom_enable->len; i++) {
+            profile_set_pack_enabled(prof, custom_enable->pdata[i], true);
+        }
+    }
+    if (disable_packs_csv) {
+        g_auto(GStrv) parts = g_strsplit(disable_packs_csv, ",", -1);
+        for (char **it = parts; *it; it++) {
+            char *s = g_strstrip(*it);
+            if (*s && !profile_set_pack_enabled(prof, s, false)) {
+                snprintf(err, err_size, "unknown pack in --disable-pack=%s", s);
+                profile_free(prof);
+                return NULL;
+            }
+        }
+    }
+    if (enable_packs_csv) {
+        g_auto(GStrv) parts = g_strsplit(enable_packs_csv, ",", -1);
+        for (char **it = parts; *it; it++) {
+            char *s = g_strstrip(*it);
+            if (*s && !profile_set_pack_enabled(prof, s, true)) {
+                snprintf(err, err_size, "unknown pack in --enable-pack=%s", s);
+                profile_free(prof);
+                return NULL;
+            }
+        }
     }
     if (thoughts_opt >= 0) {
         profile_set_thoughts(prof, (ThoughtsMode)thoughts_opt);
@@ -180,7 +582,8 @@ int main(int argc, char **argv) {
     umask(0077);
     const char *root = ".", *file = NULL, *db = NULL;
     const char *profile_path = NULL, *agent_name = NULL, *agent_role = NULL;
-    const char *packs_csv = NULL, *enable_csv = NULL, *disable_csv = NULL;
+    const char *packs_csv = NULL, *enable_packs_csv = NULL, *disable_packs_csv = NULL;
+    const char *enable_csv = NULL, *disable_csv = NULL;
     const char *cli_url = NULL, *cli_key = NULL, *cli_model = NULL, *cli_effort = NULL;
     const char *cli_api = NULL;
     const char *cli_model_explore = NULL, *cli_model_work = NULL;
@@ -190,14 +593,50 @@ int main(int argc, char **argv) {
     bool motion = getenv("COLOSSEUM_REDUCED_MOTION") == NULL;
     Finish finish = COMPLETE;
     bool verbose = false, print_prompt = false, compact_between = false;
+    bool json_out = false, stdio_mode = false, load_default_packs = true;
+    bool serve_mode = false, api_only = false, open_browser = false;
+    const char *srv_host = "127.0.0.1";
+    int srv_port = 4096;
+    const char *srv_token = getenv("COLOSSEUM_SERVER_TOKEN");
+    const char *srv_cors = "*";
+    const char *srv_web_dir = NULL;
+
     int thoughts_opt = -1, status_opt = -1, say_opt = -1, auto_title_opt = -1;
     g_autoptr(GPtrArray) prompts = g_ptr_array_new();
+    g_autoptr(GPtrArray) pack_files = g_ptr_array_new();
+    g_autoptr(GPtrArray) pack_dirs = g_ptr_array_new();
+
+    // Support friendly subcommands: `colo serve ...`, `colo web ...`, `colo stdio ...`
+    if (argc >= 2 && argv[1][0] != '-') {
+        if (g_str_equal(argv[1], "serve")) {
+            serve_mode = true;
+            argv[1] = argv[0];
+            argv++;
+            argc--;
+        } else if (g_str_equal(argv[1], "web")) {
+            serve_mode = true;
+            open_browser = true;
+            argv[1] = argv[0];
+            argv++;
+            argc--;
+        } else if (g_str_equal(argv[1], "stdio")) {
+            stdio_mode = true;
+            argv[1] = argv[0];
+            argv++;
+            argc--;
+        }
+    }
 
     enum {
         OPT_PROFILE = 1000,
         OPT_NAME,
         OPT_ROLE,
         OPT_PACKS,
+        OPT_ENABLE_PACK,
+        OPT_DISABLE_PACK,
+        OPT_PACK_FILE,
+        OPT_PACK_DIR,
+        OPT_NO_DEFAULT_PACKS,
         OPT_ENABLE,
         OPT_DISABLE,
         OPT_NO_THOUGHTS,
@@ -213,6 +652,17 @@ int main(int argc, char **argv) {
         OPT_EFFORT,
         OPT_PROMPT,
         OPT_COMPACT_BETWEEN,
+        OPT_JSON,
+        OPT_STDIO,
+        OPT_SERVE,
+        OPT_WEB,
+        OPT_HOST,
+        OPT_PORT,
+        OPT_API_ONLY,
+        OPT_OPEN,
+        OPT_TOKEN,
+        OPT_CORS,
+        OPT_WEB_DIR,
         OPT_GLADIUS,
         OPT_GLADIUS_BIN,
         OPT_GLADIUS_ACCOUNT,
@@ -241,6 +691,17 @@ int main(int argc, char **argv) {
         {"effort", 1, NULL, OPT_EFFORT},
         {"prompt", 1, NULL, OPT_PROMPT},
         {"compact-between", 0, NULL, OPT_COMPACT_BETWEEN},
+        {"json", 0, NULL, OPT_JSON},
+        {"stdio", 0, NULL, OPT_STDIO},
+        {"serve", 0, NULL, OPT_SERVE},
+        {"web", 0, NULL, OPT_WEB},
+        {"host", 1, NULL, OPT_HOST},
+        {"port", 1, NULL, OPT_PORT},
+        {"api-only", 0, NULL, OPT_API_ONLY},
+        {"open", 0, NULL, OPT_OPEN},
+        {"token", 1, NULL, OPT_TOKEN},
+        {"cors", 1, NULL, OPT_CORS},
+        {"web-dir", 1, NULL, OPT_WEB_DIR},
         {"gladius", 0, NULL, OPT_GLADIUS},
         {"gladius-bin", 1, NULL, OPT_GLADIUS_BIN},
         {"gladius-account", 1, NULL, OPT_GLADIUS_ACCOUNT},
@@ -248,6 +709,11 @@ int main(int argc, char **argv) {
         {"name", 1, NULL, OPT_NAME},
         {"role", 1, NULL, OPT_ROLE},
         {"packs", 1, NULL, OPT_PACKS},
+        {"enable-pack", 1, NULL, OPT_ENABLE_PACK},
+        {"disable-pack", 1, NULL, OPT_DISABLE_PACK},
+        {"pack-file", 1, NULL, OPT_PACK_FILE},
+        {"pack-dir", 1, NULL, OPT_PACK_DIR},
+        {"no-default-packs", 0, NULL, OPT_NO_DEFAULT_PACKS},
         {"enable", 1, NULL, OPT_ENABLE},
         {"disable", 1, NULL, OPT_DISABLE},
         {"no-thoughts", 0, NULL, OPT_NO_THOUGHTS},
@@ -281,6 +747,45 @@ int main(int argc, char **argv) {
             break;
         case OPT_COMPACT_BETWEEN:
             compact_between = true;
+            break;
+        case OPT_JSON:
+            json_out = true;
+            break;
+        case OPT_STDIO:
+            stdio_mode = true;
+            break;
+        case OPT_SERVE:
+            serve_mode = true;
+            break;
+        case OPT_WEB:
+            serve_mode = true;
+            open_browser = true;
+            break;
+        case OPT_HOST:
+            srv_host = optarg;
+            break;
+        case OPT_PORT:
+            srv_port = atoi(optarg);
+            if (srv_port < 0 || srv_port > 65535) {
+                fputs("Invalid --port (expected 0-65535)\n", stderr);
+                return 2;
+            }
+            break;
+        case OPT_API_ONLY:
+            api_only = true;
+            serve_mode = true;
+            break;
+        case OPT_OPEN:
+            open_browser = true;
+            break;
+        case OPT_TOKEN:
+            srv_token = optarg;
+            break;
+        case OPT_CORS:
+            srv_cors = optarg;
+            break;
+        case OPT_WEB_DIR:
+            srv_web_dir = optarg;
             break;
         case OPT_GLADIUS:
             cli_gladius = true;
@@ -336,6 +841,21 @@ int main(int argc, char **argv) {
         case OPT_PACKS:
             packs_csv = optarg;
             break;
+        case OPT_ENABLE_PACK:
+            enable_packs_csv = optarg;
+            break;
+        case OPT_DISABLE_PACK:
+            disable_packs_csv = optarg;
+            break;
+        case OPT_PACK_FILE:
+            g_ptr_array_add(pack_files, (gpointer)optarg);
+            break;
+        case OPT_PACK_DIR:
+            g_ptr_array_add(pack_dirs, (gpointer)optarg);
+            break;
+        case OPT_NO_DEFAULT_PACKS:
+            load_default_packs = false;
+            break;
         case OPT_ENABLE:
             enable_csv = optarg;
             break;
@@ -367,26 +887,35 @@ int main(int argc, char **argv) {
             puts("Colosseum (colo) " COLOSSEUM_VERSION);
             return 0;
         case 'h':
-            puts("Colosseum (colo) " COLOSSEUM_VERSION " · composable AI coding agent harness\n"
-                 "colo [--root DIR] [--memory] [--no-motion] [--no-auto-title] [--version]\n"
-                 "     [--api openai|anthropic|google] [--base-url URL] [--api-key KEY]\n"
-                 "     [--model ID] [--effort off|low|medium|high]\n"
-                 "     [--model-explore ID] [--model-work ID] [--model-review ID] [--model-title ID]\n"
-                 "colo --prompt TEXT [--prompt TEXT ...] [--compact-between] [--verbose]\n"
-                 "colo --replay FILE|- [--verbose] [--finish complete|length|error|filter|unknown]\n"
-                 "colo --print-prompt [--profile FILE] [--name NAME] [--role ROLE]\n"
-                 "                    [--packs core,fs,exec,web,vision,subagents,skills|none]\n"
-                 "                    [--enable CMD,...] [--disable CMD,...]\n"
-                 "                    [--no-thoughts|--with-thoughts] [--no-status] [--no-say]\n\n"
-                 "Inside the TUI: /connect sets endpoint & API key (OpenAI, Anthropic, Google),\n"
-                 "/model picks models per role, /plan views the agent's plan, /todo views tasks,\n"
-                 "/effort sets reasoning effort, /compact compacts context, Ctrl+Q quits.");
+            puts("Colosseum (colo) " COLOSSEUM_VERSION " · composable AI coding agent harness\n\n"
+                 "TUI:\n"
+                 "  colo [--root DIR] [--memory] [--no-motion] [--no-auto-title] [--version]\n"
+                 "       [--api openai|anthropic|google] [--base-url URL] [--api-key KEY]\n"
+                 "       [--model ID] [--effort off|low|medium|high]\n"
+                 "       [--model-explore ID] [--model-work ID] [--model-review ID] [--model-title ID]\n\n"
+                 "Web Server & Headless Backend:\n"
+                 "  colo serve [--host 127.0.0.1] [--port 4096] [--open] [--api-only]\n"
+                 "             [--token SECRET] [--cors ORIGIN] [--web-dir DIR]\n"
+                 "  colo web   [--port 4096]            (shortcut for `colo serve --open`)\n"
+                 "  colo stdio [--root DIR]             (NDJSON stdin/stdout backend engine)\n"
+                 "  colo --prompt TEXT [--json] [--compact-between] [--verbose]\n"
+                 "  colo --replay FILE|- [--verbose] [--finish complete|length|error|filter|unknown]\n\n"
+                 "Packs & Composable Profiles:\n"
+                 "  colo [--profile FILE] [--pack-file FILE] [--pack-dir DIR] [--no-default-packs]\n"
+                 "       [--packs all|none|core,fs,exec,web,vision,subagents,skills,<custom>]\n"
+                 "       [--enable-pack NAME,...] [--disable-pack NAME,...]\n"
+                 "       [--enable CMD,...] [--disable CMD,...] [--print-prompt]\n"
+                 "       [--name NAME] [--role ROLE] [--no-thoughts|--with-thoughts] [--no-status] [--no-say]\n\n"
+                 "Inside the TUI: /connect, /providers, /model, /packs, /plan, /todo, /theme,\n"
+                 "/effort, /compact, /undo, /help, Ctrl+Q quits.");
             return 0;
         default:
             return 2;
         }
     }
-    if (optind != argc || (!file && !print_prompt && !prompts->len && (finish != COMPLETE || verbose))) {
+    if (optind != argc ||
+        (!file && !print_prompt && !prompts->len && !serve_mode && !stdio_mode &&
+         (finish != COMPLETE || verbose))) {
         fputs("See --help for usage\n", stderr);
         return 2;
     }
@@ -493,8 +1022,9 @@ int main(int argc, char **argv) {
 
     char perr[256] = {0};
     ProtocolProfile *prof = build_profile_from_cli(
-        cfg, print_prompt, profile_path, agent_name, agent_role, packs_csv, enable_csv, disable_csv,
-        thoughts_opt, status_opt, say_opt, perr, sizeof perr);
+        cfg, print_prompt, root, load_default_packs, pack_dirs, pack_files, profile_path,
+        agent_name, agent_role, packs_csv, enable_packs_csv, disable_packs_csv, enable_csv,
+        disable_csv, thoughts_opt, status_opt, say_opt, perr, sizeof perr);
     if (!prof) {
         fprintf(stderr, "colo: profile error: %s\n", perr);
         config_free(cfg);
@@ -522,8 +1052,31 @@ int main(int argc, char **argv) {
     if (file) {
         code = replay(&s, file, finish, verbose);
         profile_free(prof);
+    } else if (serve_mode) {
+        ColoServerConfig sopts = {
+            .host = srv_host,
+            .port = srv_port,
+            .api_only = api_only,
+            .open_browser = open_browser,
+            .auth_token = srv_token,
+            .cors_origin = srv_cors,
+            .web_dir = srv_web_dir,
+        };
+        char serr[256] = {0};
+        ColoServer *srv = colo_server_new(&s, cfg, prof, &sopts, serr, sizeof serr);
+        if (!srv) {
+            fprintf(stderr, "colo serve: %s\n", serr);
+            profile_free(prof);
+            code = 1;
+        } else {
+            code = colo_server_run(srv);
+            colo_server_free(srv);
+            profile_free(prof);
+        }
+    } else if (stdio_mode) {
+        code = run_stdio_backend(&s, cfg, prof);
     } else if (prompts->len > 0) {
-        code = run_headless(&s, cfg, prof, prompts, compact_between, verbose);
+        code = run_headless(&s, cfg, prof, prompts, compact_between, verbose, json_out);
     } else {
         code = run_tui(&s, cfg, prof, motion);
     }

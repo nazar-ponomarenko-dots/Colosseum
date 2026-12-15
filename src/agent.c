@@ -262,6 +262,15 @@ ProtocolProfile *agent_default_profile(const ColoConfig *cfg) {
     // Depth-0 main agent enables all real implemented spec commands; &report is for depth >= 1.
     profile_set_command_enabled(p, "patch", true);
     profile_set_command_enabled(p, "report", false);
+    if (cfg && cfg->disabled_packs && *cfg->disabled_packs) {
+        g_auto(GStrv) parts = g_strsplit(cfg->disabled_packs, ",", -1);
+        for (char **it = parts; *it; it++) {
+            char *s = g_strstrip(*it);
+            if (*s) {
+                profile_set_pack_enabled(p, s, false);
+            }
+        }
+    }
     return p;
 }
 
@@ -963,6 +972,29 @@ void agent_sync_profile(Agent *a) {
     }
 }
 
+void agent_refresh_system_prompt(Agent *a) {
+    if (!a || !a->profile) {
+        return;
+    }
+    if (!a->epoch_started) {
+        init_epoch_prefix(a);
+        return;
+    }
+    if (a->history && a->history->len > 0) {
+        LlmMessage *sys = a->history->pdata[0];
+        if (sys && g_str_equal(sys->role, "system")) {
+            g_free(sys->content);
+            sys->content = prompt_build(a->profile);
+        }
+    }
+}
+
+void agent_set_external_tool_hook(Agent *a, ToolExternalFn fn, void *userdata) {
+    if (a && a->tools) {
+        tool_context_set_external_hook(a->tools, fn, userdata);
+    }
+}
+
 static bool title_should_cancel(void *ud) {
     volatile gint *flag = ud;
     return flag && g_atomic_int_get(flag) != 0;
@@ -1540,7 +1572,8 @@ static gpointer subagent_thread_fn(gpointer data) {
                     sub_set_live_status(sub, "step %d · &%s", step + 1, blk->name);
                 }
                 const char *kind = "out";
-                g_autofree char *res = tool_execute(sub->tools, blk, &kind);
+                g_autofree char *res =
+                    tool_execute_with_profile(sub->tools, sub->profile, blk, &kind);
                 sub_append_trace(sub, "step %d: &%s%s%s -> %s", step + 1, blk->name,
                                  (blk->argument && *blk->argument) ? " " : "",
                                  (blk->argument && *blk->argument) ? blk->argument : "", kind);
@@ -2268,7 +2301,7 @@ char *agent_exec_runtime_command(Agent *a, const Block *blk, const AgentCallback
     if (g_str_equal(n, "wait")) {
         return do_wait(a, arg, cb, kind);
     }
-    return tool_execute(a->tools, blk, kind);
+    return tool_execute_with_profile(a->tools, a->profile, blk, kind);
 }
 
 // ---------- Live streaming parser ----------
@@ -3698,8 +3731,16 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
                             : g_strdup_printf("Running &%s", blk->name);
                     cb->on_status(st, cb->userdata);
                 }
+                if (cb && cb->on_tool_start) {
+                    cb->on_tool_start(blk->name, blk->argument ? blk->argument : "",
+                                      blk->body ? blk->body->str : "", cb->userdata);
+                }
                 const char *kind = "out";
                 char *result = agent_exec_runtime_command(a, blk, cb, &kind);
+                if (cb && cb->on_tool_result) {
+                    cb->on_tool_result(blk->name, blk->argument ? blk->argument : "", kind, result,
+                                       cb->userdata);
+                }
                 ToolEvent *te = g_new0(ToolEvent, 1);
                 te->kind = g_strdup(kind);
                 te->body = g_strdup(result);

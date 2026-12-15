@@ -1,0 +1,40 @@
+#pragma once
+#include "agent.h"
+#include "config.h"
+#include "profile.h"
+#include <glib.h>
+#include <stdbool.h>
+
+typedef struct {
+    const char *host;        // default "127.0.0.1"
+    int port;                // default 4096 (0 = ephemeral OS port)
+    bool api_only;           // true = headless backend API only (no Web UI)
+    bool open_browser;       // true = auto-open default browser on startup
+    const char *auth_token;  // optional Bearer token (NULL = unauthenticated localhost)
+    const char *cors_origin; // optional CORS origin (default "*" if set or localhost)
+    const char *web_dir;     // optional disk dir override for hot-reloading web UI
+} ColoServerConfig;
+
+typedef struct ColoServer ColoServer;
+
+// Create a Colosseum HTTP/SSE backend + web server wrapping an open Session/Config/Profile.
+// Ownership of session/cfg/prof stays with caller (must outlive server).
+ColoServer *colo_server_new(Session *session, ColoConfig *cfg, ProtocolProfile *prof,
+                            const ColoServerConfig *opts, char *err, size_t err_size);
+
+// Return the bound TCP port (useful when opts->port == 0).
+int colo_server_port(const ColoServer *srv);
+
+// Start serving in a background thread (non-blocking).
+bool colo_server_start_async(ColoServer *srv);
+
+// Run the accept loop in the current thread until stopped (e.g. SIGINT or colo_server_stop).
+int colo_server_run(ColoServer *srv);
+
+// Cooperatively stop the server and wake all SSE / pending tool-call waiters.
+void colo_server_stop(ColoServer *srv);
+
+void colo_server_free(ColoServer *srv);
+
+// Utility: open URL in OS default browser (best-effort).
+void colo_open_browser(const char *url);

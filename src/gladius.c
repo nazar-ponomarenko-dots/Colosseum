@@ -301,6 +301,7 @@ static bool http_request_json(const char *base_url, const char *token, const cha
         }
         return false;
     }
+    llm_configure_curl_ssl(curl);
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Accept: application/json");
     if (json_body) {
@@ -1219,6 +1220,7 @@ static bool gladius_recover_turn_stream(const char *base_url, const char *token,
         g_string_free(rst.reasoning, true);
         return false;
     }
+    llm_configure_curl_ssl(curl);
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
     headers = curl_slist_append(headers, "Accept: text/event-stream");
@@ -1397,6 +1399,7 @@ LlmResponse *gladius_turn_stream(const ColoConfig *cfg, GPtrArray *messages,
             g_string_free(st.reasoning, true);
             return resp;
         }
+        llm_configure_curl_ssl(curl);
 
         struct curl_slist *headers = NULL;
         headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -2175,6 +2178,7 @@ bool gladius_stream_job_events(const ColoConfig *cfg, const char *job_id,
         }
         return false;
     }
+    llm_configure_curl_ssl(curl);
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Accept: text/event-stream");
     g_autofree char *auth = NULL;

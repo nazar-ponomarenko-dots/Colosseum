@@ -5,6 +5,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <json-glib/json-glib.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -260,6 +261,13 @@ void tool_context_set_mutate_hook(ToolContext *tc,
     if (tc) {
         tc->on_before_mutate = cb;
         tc->mutate_userdata = userdata;
+    }
+}
+
+void tool_context_set_external_hook(ToolContext *tc, ToolExternalFn fn, void *userdata) {
+    if (tc) {
+        tc->on_external_tool = fn;
+        tc->external_userdata = userdata;
     }
 }
 
@@ -2314,6 +2322,7 @@ static char *do_fetch(ToolContext *tc, const char *arg, const char *body, const 
         *kind = "err";
         return g_strdup("fetch io: curl init failed");
     }
+    llm_configure_curl_ssl(curl);
     g_autoptr(GString) buf = g_string_new(NULL);
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
@@ -2428,6 +2437,7 @@ static char *do_web(ToolContext *tc, const char *arg, const char **kind) {
         *kind = "err";
         return g_strdup("web io: curl init failed");
     }
+    llm_configure_curl_ssl(curl);
     char *escaped = curl_easy_escape(curl, q->str, (int)q->len);
     const char *df = recent_days <= 0   ? ""
                      : recent_days <= 1 ? "&df=d"
@@ -2708,11 +2718,306 @@ char *tools_list_skills(const char *root_path) {
     return g_string_free(out, false);
 }
 
-char *tool_execute(ToolContext *tc, const Block *block, const char **kind) {
+static char *do_custom_exec(ToolContext *tc, const CommandSpec *spec, const char *arg,
+                            const char *body, const char **kind) {
+    if (!spec->handler_target || !*spec->handler_target) {
+        *kind = "err";
+        return g_strdup_printf("%s config: missing exec command", spec->name);
+    }
+    int timeout_sec = spec->timeout_sec > 0 ? CLAMP(spec->timeout_sec, 1, 600) : 30;
+    g_autofree char *run_dir = g_build_filename(tc->root_path, ".colosseum", "run", NULL);
+    g_mkdir_with_parents(run_dir, 0700);
+    int seq = ++tc->bg_seq;
+    g_autofree char *in_path = g_strdup_printf("%s/custom-in-%d-%d.txt", run_dir, (int)getpid(), seq);
+    g_autofree char *log_path = g_strdup_printf("%s/custom-out-%d-%d.log", run_dir, (int)getpid(), seq);
+    if (!g_file_set_contents(in_path, body ? body : "", -1, NULL)) {
+        *kind = "err";
+        return g_strdup_printf("%s io: failed to write stdin buffer", spec->name);
+    }
+
+    gint64 t0 = g_get_monotonic_time();
+    gint64 deadline = t0 + (gint64)timeout_sec * G_USEC_PER_SEC;
+    bool timed_out = false, cancelled = false, child_done = false;
+    int exit_code = 0;
+
+#ifdef _WIN32
+    int infd = open(in_path, O_RDONLY | O_BINARY);
+    int logfd = open(log_path, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, 0600);
+    if (infd < 0 || logfd < 0) {
+        if (infd >= 0) {
+            close(infd);
+        }
+        if (logfd >= 0) {
+            close(logfd);
+        }
+        unlink(in_path);
+        unlink(log_path);
+        *kind = "err";
+        return g_strdup_printf("%s io: %s", spec->name, g_strerror(errno));
+    }
+    int errfd = dup(logfd);
+    g_autofree char *bash = find_win_bash();
+    char **envp = build_scrubbed_win_env();
+    envp = g_environ_setenv(envp, "COLO_CMD", spec->name, TRUE);
+    envp = g_environ_setenv(envp, "COLO_PACK", spec->pack_name ? spec->pack_name : "custom", TRUE);
+    envp = g_environ_setenv(envp, "COLO_ARG", arg ? arg : "", TRUE);
+    envp = g_environ_setenv(envp, "COLO_ROOT", tc->root_path ? tc->root_path : ".", TRUE);
+
+    char *bash_argv[] = {bash ? bash : (char *)"bash", "-c", spec->handler_target, NULL};
+    char *cmd_argv[] = {"cmd.exe", "/C", spec->handler_target, NULL};
+    char **argv = bash ? bash_argv : cmd_argv;
+    GSpawnFlags flags = G_SPAWN_DO_NOT_REAP_CHILD | (bash ? 0 : G_SPAWN_SEARCH_PATH);
+    GPid child_pid = (GPid)0;
+    g_autoptr(GError) gerr = NULL;
+    bool ok = g_spawn_async_with_fds(tc->root_path, argv, envp, flags, NULL, NULL, &child_pid,
+                                     infd, logfd, errfd >= 0 ? errfd : logfd, &gerr);
+    g_strfreev(envp);
+    close(infd);
+    if (errfd >= 0) {
+        close(errfd);
+    }
+    close(logfd);
+    if (!ok) {
+        unlink(in_path);
+        unlink(log_path);
+        *kind = "err";
+        return g_strdup_printf("%s io: %s", spec->name, gerr ? gerr->message : "spawn failed");
+    }
+    while (!child_done) {
+        if (WaitForSingleObject((HANDLE)child_pid, 0) == WAIT_OBJECT_0) {
+            DWORD wcode = 0;
+            GetExitCodeProcess((HANDLE)child_pid, &wcode);
+            exit_code = (int)wcode;
+            g_spawn_close_pid(child_pid);
+            child_done = true;
+            break;
+        }
+        if (is_cancelled(tc)) {
+            cancelled = true;
+            TerminateProcess((HANDLE)child_pid, 1);
+            WaitForSingleObject((HANDLE)child_pid, 2000);
+            g_spawn_close_pid(child_pid);
+            break;
+        }
+        if (g_get_monotonic_time() >= deadline) {
+            timed_out = true;
+            TerminateProcess((HANDLE)child_pid, 1);
+            WaitForSingleObject((HANDLE)child_pid, 2000);
+            g_spawn_close_pid(child_pid);
+            break;
+        }
+        g_usleep(20000);
+    }
+#else
+    int infd = open(in_path, O_RDONLY | O_CLOEXEC);
+    int logfd = open(log_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (infd < 0 || logfd < 0) {
+        if (infd >= 0) {
+            close(infd);
+        }
+        if (logfd >= 0) {
+            close(logfd);
+        }
+        unlink(in_path);
+        unlink(log_path);
+        *kind = "err";
+        return g_strdup_printf("%s io: %s", spec->name, g_strerror(errno));
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(infd);
+        close(logfd);
+        unlink(in_path);
+        unlink(log_path);
+        *kind = "err";
+        return g_strdup_printf("%s io: fork failed: %s", spec->name, g_strerror(errno));
+    }
+    if (pid == 0) {
+        setsid();
+        dup2(infd, STDIN_FILENO);
+        dup2(logfd, STDOUT_FILENO);
+        dup2(logfd, STDERR_FILENO);
+        close(infd);
+        close(logfd);
+        if (tc->root_path && chdir(tc->root_path) < 0) {
+            _exit(127);
+        }
+        scrub_child_env();
+        setenv("COLO_CMD", spec->name, 1);
+        setenv("COLO_PACK", spec->pack_name ? spec->pack_name : "custom", 1);
+        setenv("COLO_ARG", arg ? arg : "", 1);
+        setenv("COLO_ROOT", tc->root_path ? tc->root_path : ".", 1);
+        execl("/bin/sh", "sh", "-c", spec->handler_target, (char *)NULL);
+        _exit(127);
+    }
+    close(infd);
+    close(logfd);
+    int status = 0;
+    while (!child_done) {
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid) {
+            child_done = true;
+            exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+            break;
+        }
+        if (is_cancelled(tc)) {
+            cancelled = true;
+            kill(-pid, SIGKILL);
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+            }
+            break;
+        }
+        if (g_get_monotonic_time() >= deadline) {
+            timed_out = true;
+            kill(-pid, SIGKILL);
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+            }
+            break;
+        }
+        g_usleep(20000);
+    }
+#endif
+
+    g_autofree char *raw_out = NULL;
+    g_file_get_contents(log_path, &raw_out, NULL, NULL);
+    unlink(in_path);
+    unlink(log_path);
+
+    if (cancelled) {
+        *kind = "err";
+        return g_strdup_printf("%s cancelled", spec->name);
+    }
+    if (timed_out) {
+        *kind = "err";
+        return g_strdup_printf("%s timeout: exceeded %ds", spec->name, timeout_sec);
+    }
+    g_autofree char *spill = NULL;
+    g_autofree char *formatted = format_bash_output(tc, raw_out ? raw_out : "", 200, 32000, &spill);
+    g_strchomp(formatted);
+    if (exit_code == 0) {
+        *kind = "out";
+        return *formatted ? g_strdup_printf("%s\n%s", spec->name, formatted)
+                          : g_strdup_printf("%s ok", spec->name);
+    }
+    *kind = "err";
+    return *formatted ? g_strdup_printf("%s exit=%d\n%s", spec->name, exit_code, formatted)
+                      : g_strdup_printf("%s exit=%d", spec->name, exit_code);
+}
+
+static char *do_custom_webhook(ToolContext *tc, const CommandSpec *spec, const char *arg,
+                               const char *body, const char **kind) {
+    if (!spec->handler_target ||
+        (!g_str_has_prefix(spec->handler_target, "http://") &&
+         !g_str_has_prefix(spec->handler_target, "https://"))) {
+        *kind = "err";
+        return g_strdup_printf("%s config: webhook must be http:// or https://", spec->name);
+    }
+    g_autoptr(JsonBuilder) b = json_builder_new();
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "command");
+    json_builder_add_string_value(b, spec->name);
+    json_builder_set_member_name(b, "pack");
+    json_builder_add_string_value(b, spec->pack_name ? spec->pack_name : "custom");
+    json_builder_set_member_name(b, "argument");
+    json_builder_add_string_value(b, arg ? arg : "");
+    json_builder_set_member_name(b, "body");
+    json_builder_add_string_value(b, body ? body : "");
+    json_builder_set_member_name(b, "root");
+    json_builder_add_string_value(b, tc && tc->root_path ? tc->root_path : ".");
+    json_builder_end_object(b);
+    g_autoptr(JsonGenerator) gen = json_generator_new();
+    g_autoptr(JsonNode) root_node = json_builder_get_root(b);
+    json_generator_set_root(gen, root_node);
+    g_autofree char *payload = json_generator_to_data(gen, NULL);
+
+    CURL *curl = curl_easy_init();
+    if (!curl) {
+        *kind = "err";
+        return g_strdup_printf("%s io: curl init failed", spec->name);
+    }
+    llm_configure_curl_ssl(curl);
+    struct curl_slist *headers = NULL;
+    headers = curl_slist_append(headers, "Content-Type: application/json");
+    headers = curl_slist_append(headers, "Accept: application/json, text/plain");
+
+    g_autoptr(GString) buf = g_string_new(NULL);
+    long timeout = spec->timeout_sec > 0 ? CLAMP(spec->timeout_sec, 1, 600) : 30;
+    curl_easy_setopt(curl, CURLOPT_URL, spec->handler_target);
+    curl_easy_setopt(curl, CURLOPT_POST, 1L);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, payload);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeout);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, fetch_write_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, buf);
+    CURLcode rc = curl_easy_perform(curl);
+    long status = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+
+    if (rc != CURLE_OK && rc != CURLE_WRITE_ERROR) {
+        *kind = "err";
+        return g_strdup_printf("%s webhook network: %s", spec->name, curl_easy_strerror(rc));
+    }
+    bool ok = status >= 200 && status < 300;
+    g_autofree char *output = NULL;
+    g_autoptr(JsonParser) parser = json_parser_new();
+    if (buf->len > 0 && json_parser_load_from_data(parser, buf->str, (gssize)buf->len, NULL)) {
+        JsonNode *r = json_parser_get_root(parser);
+        if (r && JSON_NODE_HOLDS_OBJECT(r)) {
+            JsonObject *obj = json_node_get_object(r);
+            if (json_object_has_member(obj, "ok") && !json_object_get_null_member(obj, "ok")) {
+                ok = json_object_get_boolean_member(obj, "ok");
+            }
+            if (json_object_has_member(obj, "output") &&
+                !json_object_get_null_member(obj, "output")) {
+                output = g_strdup(json_object_get_string_member(obj, "output"));
+            } else if (json_object_has_member(obj, "error") &&
+                       !json_object_get_null_member(obj, "error")) {
+                output = g_strdup(json_object_get_string_member(obj, "error"));
+            }
+        }
+    }
+    if (!output) {
+        output = g_utf8_make_valid(buf->str, (gssize)buf->len);
+    }
+    g_strchomp(output);
+    *kind = ok ? "out" : "err";
+    if (!*output) {
+        return ok ? g_strdup_printf("%s ok", spec->name)
+                  : g_strdup_printf("%s webhook HTTP %ld", spec->name, status);
+    }
+    return g_strdup_printf("%s\n%s", spec->name, output);
+}
+
+char *tool_execute_with_profile(ToolContext *tc, const ProtocolProfile *prof, const Block *block,
+                                const char **kind) {
     tc->step++;
     const char *n = block->name;
     const char *arg = block->argument ? block->argument : "";
     const char *body = block->body ? block->body->str : "";
+
+    if (prof) {
+        const CommandSpec *spec = profile_find_command(prof, n, strlen(n));
+        if (spec && spec->custom) {
+            if (!spec->enabled) {
+                *kind = "err";
+                return g_strdup_printf("%s unavailable: custom command is disabled", n);
+            }
+            if (spec->handler_kind == CMD_HANDLER_EXEC) {
+                return do_custom_exec(tc, spec, arg, body, kind);
+            }
+            if (spec->handler_kind == CMD_HANDLER_WEBHOOK) {
+                return do_custom_webhook(tc, spec, arg, body, kind);
+            }
+            if (tc->on_external_tool) {
+                return tc->on_external_tool(spec, arg, body, kind, tc->external_userdata);
+            }
+            *kind = "err";
+            return g_strdup_printf(
+                "%s unavailable: external custom command has no active host handler", n);
+        }
+    }
 
     if (g_str_equal(n, "read")) {
         return do_read(tc, arg, kind);
@@ -2767,4 +3072,8 @@ char *tool_execute(ToolContext *tc, const Block *block, const char **kind) {
     }
     *kind = "err";
     return g_strdup_printf("%s unavailable: command is not enabled in this runtime", n);
+}
+
+char *tool_execute(ToolContext *tc, const Block *block, const char **kind) {
+    return tool_execute_with_profile(tc, NULL, block, kind);
 }

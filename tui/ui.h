@@ -4,30 +4,9 @@
 #include "config.h"
 #include "gladius.h"
 #include "llm.h"
+#include "themes.h"
 #include <opentui.h>
 
-typedef enum {
-    INK,
-    PANEL,
-    RAISED,
-    BORDER,
-    MUTED,
-    TEXT,
-    ACCENT,
-    ADDED,
-    REMOVED,
-    COMMENT,
-    KEYWORD,
-    FUNCTION,
-    STRING,
-    NUMBER,
-    TYPE,
-    HEADING,
-    LINK,
-    CODE,
-    EMPHASIS,
-    COLOR_COUNT
-} Color;
 typedef struct {
     GString *text;
     GByteArray *styles;
@@ -35,15 +14,6 @@ typedef struct {
 RichText *rich_text(const char *text, bool markdown);
 void rich_free(RichText *r);
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(RichText, rich_free)
-typedef struct {
-    const char *name;
-    int rgb[COLOR_COUNT];
-} Theme;
-extern const Theme themes[];
-extern const int theme_count;
-int theme_load(void);
-bool theme_save(int index, GError **error);
-int blend(int a, int b, double amount);
 
 typedef enum {
     CHAT,

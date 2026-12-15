@@ -1,6 +1,27 @@
 #include "profile.h"
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
+
+typedef struct {
+    const char *name;
+    const char *description;
+    unsigned bit;
+} BuiltinPackDef;
+
+static const BuiltinPackDef builtin_packs[] = {
+    {"core", "Core protocol blocks (&thoughts, &status, &plan, &todo, &say, &ask, &end)",
+     PACK_CORE},
+    {"fs", "Workspace filesystem tools (&read, &find, &grep, &write, &edit, &patch, &mv, &rm)",
+     PACK_FS},
+    {"exec", "Shell & async job tools (&bash, &bg, &bglog, &bgkill, &timer, &wait)", PACK_EXEC},
+    {"web", "Internet search & page fetching (&web, &fetch)", PACK_WEB},
+    {"vision", "Direct visual image inspection (&look)", PACK_VISION},
+    {"subagents", "Multi-agent delegation & critique (&sub, &submsg, &subfree, &report)",
+     PACK_SUBAGENTS},
+    {"skills", "Reusable skills, log digestion & compaction handover (&skill, &digest, &handover)",
+     PACK_SKILLS},
+};
 
 typedef struct {
     const char *name;
@@ -8,86 +29,119 @@ typedef struct {
     const char *description;
     CmdGroup group;
     unsigned pack;
+    const char *pack_name;
     bool takes_header;
     bool takes_body;
 } BuiltinCmd;
 
 static const BuiltinCmd builtins[] = {
     {"thoughts", "&thoughts", "Brief private reasoning (English, max 100 words).",
-     CMD_GROUP_THOUGHTS, PACK_CORE, false, true},
-    {"status", "&status <at most 8 words>", "Live progress indicator shown to the user. Skip in final report.",
-     CMD_GROUP_STATUS, PACK_CORE, true, false},
+     CMD_GROUP_THOUGHTS, PACK_CORE, "core", false, true},
+    {"status", "&status <at most 8 words>",
+     "Live progress indicator shown to the user. Skip in final report.", CMD_GROUP_STATUS,
+     PACK_CORE, "core", true, false},
     {"plan", "&plan",
-     "Detailed technical execution plan for the agent (English). Send at kickoff of non-trivial tasks and update when scope changes.",
-     CMD_GROUP_PLAN, PACK_CORE, false, true},
-    {"todo", "&todo", "Body: one item per line starting with [ ], [~], or [x] (no - or * bullet). Send full list.",
-     CMD_GROUP_TODO, PACK_CORE, false, true},
-    {"say", "&say", "Message to the user. Always before action commands; required in final turn when enabled.",
-     CMD_GROUP_SAY, PACK_CORE, false, true},
+     "Detailed technical execution plan for the agent (English). Send at kickoff of non-trivial "
+     "tasks and update when scope changes.",
+     CMD_GROUP_PLAN, PACK_CORE, "core", false, true},
+    {"todo", "&todo",
+     "Body: one item per line starting with [ ], [~], or [x] (no - or * bullet). Send full list.",
+     CMD_GROUP_TODO, PACK_CORE, "core", false, true},
+    {"say", "&say",
+     "Message to the user. Always before action commands; required in final turn when enabled.",
+     CMD_GROUP_SAY, PACK_CORE, "core", false, true},
     {"read", "&read <path>[:<from>-<to>]", "Read a file with line numbers, or list a directory.",
-     CMD_GROUP_ACTION, PACK_FS, true, false},
+     CMD_GROUP_ACTION, PACK_FS, "fs", true, false},
     {"find", "&find <glob> [in=<dir>] [n=100] [ignored]", "Find paths by glob, sorted.",
-     CMD_GROUP_ACTION, PACK_FS, true, false},
+     CMD_GROUP_ACTION, PACK_FS, "fs", true, false},
     {"grep", "&grep <path> [n=100] [ctx=0] [mode=lines|files|count] [glob=<g>] [ci] [lit]",
-     "Body: pattern. Start with mode=files.", CMD_GROUP_ACTION, PACK_FS, true, true},
-    {"write", "&write <path>", "Body: full file (auto-creates parent dirs). For new files, or existing files already read/written in this session.",
-     CMD_GROUP_ACTION, PACK_FS, true, true},
-    {"edit", "&edit <path> [all]", "Body: one or more &search / &replace pairs (exact match; unique unless all).",
-     CMD_GROUP_ACTION, PACK_FS, true, true},
-    {"patch", "&patch <path>", "Body: unified diff patch for an existing file.",
-     CMD_GROUP_ACTION, PACK_FS, true, true},
-    {"mv", "&mv <src> <dst>", "Move or rename a path.",
-     CMD_GROUP_ACTION, PACK_FS, true, false},
-    {"rm", "&rm <path>", "Move a file to trash (no recursive directory delete).",
-     CMD_GROUP_ACTION, PACK_FS, true, false},
+     "Body: pattern. Start with mode=files.", CMD_GROUP_ACTION, PACK_FS, "fs", true, true},
+    {"write", "&write <path>",
+     "Body: full file (auto-creates parent dirs). For new files, or existing files already "
+     "read/written in this session.",
+     CMD_GROUP_ACTION, PACK_FS, "fs", true, true},
+    {"edit", "&edit <path> [all]",
+     "Body: one or more &search / &replace pairs (exact match; unique unless all).",
+     CMD_GROUP_ACTION, PACK_FS, "fs", true, true},
+    {"patch", "&patch <path>", "Body: unified diff patch for an existing file.", CMD_GROUP_ACTION,
+     PACK_FS, "fs", true, true},
+    {"mv", "&mv <src> <dst>", "Move or rename a path.", CMD_GROUP_ACTION, PACK_FS, "fs", true,
+     false},
+    {"rm", "&rm <path>", "Move a file to trash (no recursive directory delete).", CMD_GROUP_ACTION,
+     PACK_FS, "fs", true, false},
     {"bash", "&bash <timeout-sec> [cwd=<dir>] [n=<lines>]",
-     "Body: shell script. No TTY/stdin; cd does not persist (use cwd=).", CMD_GROUP_ACTION, PACK_EXEC, true, true},
+     "Body: shell script. No TTY/stdin; cd does not persist (use cwd=).", CMD_GROUP_ACTION,
+     PACK_EXEC, "exec", true, true},
     {"bg", "&bg <name> [t=<sec>] [ready=\"<substring>\"] [wait=<sec>]",
-     "Body: script. Start background process; stop with &bgkill.", CMD_GROUP_ACTION, PACK_EXEC, true, true},
-    {"bglog", "&bglog <name> [n=50] [new]", "Tail of a background process log.",
-     CMD_GROUP_ACTION, PACK_EXEC, true, false},
-    {"bgkill", "&bgkill <name>", "Stop a background process.",
-     CMD_GROUP_ACTION, PACK_EXEC, true, false},
+     "Body: script. Start background process; stop with &bgkill.", CMD_GROUP_ACTION, PACK_EXEC,
+     "exec", true, true},
+    {"bglog", "&bglog <name> [n=50] [new]", "Tail of a background process log.", CMD_GROUP_ACTION,
+     PACK_EXEC, "exec", true, false},
+    {"bgkill", "&bgkill <name>", "Stop a background process.", CMD_GROUP_ACTION, PACK_EXEC, "exec",
+     true, false},
     {"timer", "&timer <sec|ISO8601> [label]", "Set a timer (&timer off <label> cancels).",
-     CMD_GROUP_ACTION, PACK_EXEC, true, false},
+     CMD_GROUP_ACTION, PACK_EXEC, "exec", true, false},
     {"wait", "&wait [t=<sec>]", "Wait for subagents, background processes, or timers.",
-     CMD_GROUP_ACTION, PACK_EXEC, true, false},
-    {"web", "&web [n=5] [site=<domain>] [recent=<days>] <query>", "Web search results (titles and URLs).",
-     CMD_GROUP_ACTION, PACK_WEB, true, false},
-    {"fetch", "&fetch <url>", "Body: what to extract.",
-     CMD_GROUP_ACTION, PACK_WEB, true, true},
+     CMD_GROUP_ACTION, PACK_EXEC, "exec", true, false},
+    {"web", "&web [n=5] [site=<domain>] [recent=<days>] <query>",
+     "Web search results (titles and URLs).", CMD_GROUP_ACTION, PACK_WEB, "web", true, false},
+    {"fetch", "&fetch <url>", "Body: what to extract.", CMD_GROUP_ACTION, PACK_WEB, "web", true,
+     true},
     {"look", "&look <path|url> [<path|url> ...] [detail=low|high]",
-     "Inspect up to 4 images directly (one-line command, no body).", CMD_GROUP_ACTION, PACK_VISION, true, false},
-    {"digest", "&digest <path> [n=<lines>]", "Body: question about a long log.",
-     CMD_GROUP_ACTION, PACK_SKILLS, true, true},
+     "Inspect up to 4 images directly (one-line command, no body).", CMD_GROUP_ACTION, PACK_VISION,
+     "vision", true, false},
+    {"digest", "&digest <path> [n=<lines>]", "Body: question about a long log.", CMD_GROUP_ACTION,
+     PACK_SKILLS, "skills", true, true},
     {"skill", "&skill <name>", "Load a matching skill listed in §env (once per epoch).",
-     CMD_GROUP_ACTION, PACK_SKILLS, true, false},
+     CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, false},
     {"handover", "&handover", "Compact handover summary when requested by §compact.",
-     CMD_GROUP_ACTION, PACK_SKILLS, false, true},
+     CMD_GROUP_ACTION, PACK_SKILLS, "skills", false, true},
     {"ask", "&ask <question> [multi]",
      "Body: 2-5 options as label | explanation (first = recommended). Last command before &end.",
-     CMD_GROUP_ASK, PACK_CORE, true, true},
+     CMD_GROUP_ASK, PACK_CORE, "core", true, true},
     {"sub", "&sub <name> [role=explore|work|review] [model=<alias>] [owns=<globs>] [fork]",
-     "Body: self-contained brief.", CMD_GROUP_ACTION, PACK_SUBAGENTS, true, true},
-    {"submsg", "&submsg <name>", "Body: message to a live subagent.",
-     CMD_GROUP_ACTION, PACK_SUBAGENTS, true, true},
-    {"subfree", "&subfree <name>[,<name>]", "Free or cancel subagents.",
-     CMD_GROUP_ACTION, PACK_SUBAGENTS, true, false},
-    {"report", "&report [status=done|partial|blocked|failed] [verdict=pass|revise] [better=N same=N worse=N]",
-     "Last block of a subagent's final message before &end.", CMD_GROUP_REPORT, PACK_SUBAGENTS, true, true},
+     "Body: self-contained brief.", CMD_GROUP_ACTION, PACK_SUBAGENTS, "subagents", true, true},
+    {"submsg", "&submsg <name>", "Body: message to a live subagent.", CMD_GROUP_ACTION,
+     PACK_SUBAGENTS, "subagents", true, true},
+    {"subfree", "&subfree <name>[,<name>]", "Free or cancel subagents.", CMD_GROUP_ACTION,
+     PACK_SUBAGENTS, "subagents", true, false},
+    {"report",
+     "&report [status=done|partial|blocked|failed] [verdict=pass|revise] [better=N same=N worse=N]",
+     "Last block of a subagent's final message before &end.", CMD_GROUP_REPORT, PACK_SUBAGENTS,
+     "subagents", true, true},
     {"end", "&end", "Mandatory last line of every message. No body. Stop immediately after it.",
-     CMD_GROUP_END, PACK_CORE, false, false},
+     CMD_GROUP_END, PACK_CORE, "core", false, false},
 };
+
+static void pack_info_free(gpointer data) {
+    PackInfo *pk = data;
+    if (!pk) {
+        return;
+    }
+    g_free(pk->name);
+    g_free(pk->description);
+    g_free(pk->instructions);
+    g_free(pk->source_path);
+    g_free(pk);
+}
 
 static void cmd_free(gpointer data) {
     CommandSpec *c = data;
+    if (!c) {
+        return;
+    }
     g_free(c->name);
     g_free(c->signature);
     g_free(c->description);
+    g_free(c->pack_name);
+    g_free(c->handler_target);
     g_free(c);
 }
 
 static CommandSpec *find_mut(ProtocolProfile *p, const char *name) {
+    if (!p || !name) {
+        return NULL;
+    }
     for (guint i = 0; i < p->commands->len; i++) {
         CommandSpec *c = p->commands->pdata[i];
         if (g_str_equal(c->name, name)) {
@@ -97,21 +151,102 @@ static CommandSpec *find_mut(ProtocolProfile *p, const char *name) {
     return NULL;
 }
 
+bool profile_valid_slug(const char *name) {
+    if (!name || !*name || strlen(name) > 48) {
+        return false;
+    }
+    if (!g_ascii_isalnum(name[0])) {
+        return false;
+    }
+    for (const char *p = name; *p; p++) {
+        if (!g_ascii_isalnum(*p) && *p != '_' && *p != '-') {
+            return false;
+        }
+    }
+    return true;
+}
+
+const char *profile_handler_name(CustomCommandHandler kind) {
+    switch (kind) {
+    case CMD_HANDLER_EXEC:
+        return "exec";
+    case CMD_HANDLER_WEBHOOK:
+        return "webhook";
+    case CMD_HANDLER_EXTERNAL:
+        return "external";
+    default:
+        return "builtin";
+    }
+}
+
+PackInfo *profile_find_pack(const ProtocolProfile *p, const char *pack_name) {
+    if (!p || !p->packs || !pack_name || !*pack_name) {
+        return NULL;
+    }
+    for (guint i = 0; i < p->packs->len; i++) {
+        PackInfo *pk = p->packs->pdata[i];
+        if (g_ascii_strcasecmp(pk->name, pack_name) == 0) {
+            return pk;
+        }
+    }
+    return NULL;
+}
+
+static void refresh_builtin_pack_states(ProtocolProfile *p) {
+    if (!p || !p->packs) {
+        return;
+    }
+    for (guint i = 0; i < p->packs->len; i++) {
+        PackInfo *pk = p->packs->pdata[i];
+        if (!pk->builtin) {
+            continue;
+        }
+        bool any = false;
+        for (guint j = 0; j < p->commands->len; j++) {
+            const CommandSpec *c = p->commands->pdata[j];
+            if (!c->custom && (c->pack & pk->builtin_bit)) {
+                // `&end` is always enabled; core counts as enabled if any other core block is on.
+                if (pk->builtin_bit == PACK_CORE && g_str_equal(c->name, "end")) {
+                    continue;
+                }
+                if (c->enabled) {
+                    any = true;
+                    break;
+                }
+            }
+        }
+        pk->enabled = any;
+    }
+}
+
 static ProtocolProfile *alloc_base(const char *name, const char *role) {
     ProtocolProfile *p = g_new0(ProtocolProfile, 1);
     p->agent_name = g_strdup(name && *name ? name : "Colosseum");
     p->role_description = g_strdup(role && *role ? role : "a coding agent harness");
     p->commands = g_ptr_array_new_with_free_func(cmd_free);
+    p->packs = g_ptr_array_new_with_free_func(pack_info_free);
+    for (size_t i = 0; i < G_N_ELEMENTS(builtin_packs); i++) {
+        PackInfo *pk = g_new0(PackInfo, 1);
+        pk->name = g_strdup(builtin_packs[i].name);
+        pk->description = g_strdup(builtin_packs[i].description);
+        pk->builtin = true;
+        pk->builtin_bit = builtin_packs[i].bit;
+        pk->enabled = false;
+        g_ptr_array_add(p->packs, pk);
+    }
     for (size_t i = 0; i < G_N_ELEMENTS(builtins); i++) {
         CommandSpec *c = g_new0(CommandSpec, 1);
         c->name = g_strdup(builtins[i].name);
         c->signature = g_strdup(builtins[i].signature);
         c->description = g_strdup(builtins[i].description);
+        c->pack_name = g_strdup(builtins[i].pack_name);
         c->group = builtins[i].group;
         c->pack = builtins[i].pack;
         c->takes_header = builtins[i].takes_header;
         c->takes_body = builtins[i].takes_body;
         c->enabled = false;
+        c->handler_kind = CMD_HANDLER_NONE;
+        c->timeout_sec = 30;
         g_ptr_array_add(p->commands, c);
     }
     return p;
@@ -146,16 +281,19 @@ static void sync_flags(ProtocolProfile *p) {
         } else if (p->vision == VISION_PROXY) {
             c->takes_body = true;
             g_free(c->description);
-            c->description = g_strdup("Body: what to check or compare (up to 4 images, via vision proxy).");
+            c->description =
+                g_strdup("Body: what to check or compare (up to 4 images, via vision proxy).");
         } else {
             c->takes_body = false;
             g_free(c->description);
-            c->description = g_strdup("Inspect up to 4 images directly (one-line command, no body).");
+            c->description =
+                g_strdup("Inspect up to 4 images directly (one-line command, no body).");
         }
     }
     if ((c = find_mut(p, "end"))) {
         c->enabled = true;
     }
+    refresh_builtin_pack_states(p);
 }
 
 ProtocolProfile *profile_new_default(void) {
@@ -199,6 +337,7 @@ ProtocolProfile *profile_new_local(void) {
             c->enabled = true;
         }
     }
+    refresh_builtin_pack_states(p);
     return p;
 }
 
@@ -220,13 +359,72 @@ ProtocolProfile *profile_new_minimal(const char *agent_name, const char *role_de
     return p;
 }
 
+ProtocolProfile *profile_clone(const ProtocolProfile *src) {
+    if (!src) {
+        return profile_new_default();
+    }
+    ProtocolProfile *p = g_new0(ProtocolProfile, 1);
+    p->agent_name = g_strdup(src->agent_name ? src->agent_name : "Colosseum");
+    p->role_description = g_strdup(src->role_description ? src->role_description : "a coding agent harness");
+    p->thoughts = src->thoughts;
+    p->enable_status = src->enable_status;
+    p->enable_say = src->enable_say;
+    p->require_final_say = src->require_final_say;
+    p->enable_plan = src->enable_plan;
+    p->enable_todo = src->enable_todo;
+    p->enable_ask = src->enable_ask;
+    p->enable_scratch = src->enable_scratch;
+    p->vision = src->vision;
+    p->parse_mode = src->parse_mode;
+    p->end_required = src->end_required;
+    p->warn_trailing = src->warn_trailing;
+    p->packs = g_ptr_array_new_with_free_func(pack_info_free);
+    for (guint i = 0; src->packs && i < src->packs->len; i++) {
+        const PackInfo *sp = src->packs->pdata[i];
+        PackInfo *dp = g_new0(PackInfo, 1);
+        dp->name = g_strdup(sp->name);
+        dp->description = g_strdup(sp->description);
+        dp->instructions = g_strdup(sp->instructions);
+        dp->source_path = g_strdup(sp->source_path);
+        dp->builtin_bit = sp->builtin_bit;
+        dp->builtin = sp->builtin;
+        dp->enabled = sp->enabled;
+        g_ptr_array_add(p->packs, dp);
+    }
+    p->commands = g_ptr_array_new_with_free_func(cmd_free);
+    for (guint i = 0; src->commands && i < src->commands->len; i++) {
+        const CommandSpec *sc = src->commands->pdata[i];
+        CommandSpec *dc = g_new0(CommandSpec, 1);
+        dc->name = g_strdup(sc->name);
+        dc->signature = g_strdup(sc->signature);
+        dc->description = g_strdup(sc->description);
+        dc->pack_name = g_strdup(sc->pack_name);
+        dc->group = sc->group;
+        dc->pack = sc->pack;
+        dc->enabled = sc->enabled;
+        dc->takes_header = sc->takes_header;
+        dc->takes_body = sc->takes_body;
+        dc->custom = sc->custom;
+        dc->handler_kind = sc->handler_kind;
+        dc->handler_target = g_strdup(sc->handler_target);
+        dc->timeout_sec = sc->timeout_sec;
+        g_ptr_array_add(p->commands, dc);
+    }
+    return p;
+}
+
 void profile_free(ProtocolProfile *p) {
     if (!p) {
         return;
     }
     g_free(p->agent_name);
     g_free(p->role_description);
-    g_ptr_array_unref(p->commands);
+    if (p->commands) {
+        g_ptr_array_unref(p->commands);
+    }
+    if (p->packs) {
+        g_ptr_array_unref(p->packs);
+    }
     g_free(p);
 }
 
@@ -265,6 +463,55 @@ void profile_set_packs(ProtocolProfile *p, unsigned pack_mask) {
     sync_flags(p);
 }
 
+bool profile_set_pack_enabled(ProtocolProfile *p, const char *pack_name, bool enabled) {
+    if (!p || !pack_name || !*pack_name) {
+        return false;
+    }
+    PackInfo *pk = profile_find_pack(p, pack_name);
+    if (!pk) {
+        return false;
+    }
+    pk->enabled = enabled;
+    if (pk->builtin) {
+        if (pk->builtin_bit == PACK_CORE) {
+            p->enable_status = enabled;
+            p->enable_say = enabled;
+            p->require_final_say = enabled;
+            p->enable_plan = enabled;
+            p->enable_todo = enabled;
+            p->enable_ask = enabled;
+            if (!enabled) {
+                p->thoughts = THOUGHTS_OFF;
+            }
+        } else if (pk->builtin_bit == PACK_VISION) {
+            p->vision = enabled ? (p->vision == VISION_NONE ? VISION_NATIVE : p->vision)
+                                : VISION_NONE;
+        }
+        for (guint i = 0; i < p->commands->len; i++) {
+            CommandSpec *c = p->commands->pdata[i];
+            if (!c->custom && (c->pack & pk->builtin_bit)) {
+                if (g_str_equal(c->name, "end")) {
+                    c->enabled = true;
+                } else if (g_str_equal(c->name, "patch") && enabled) {
+                    // Keep patch off by default when toggling fs on; user can enable explicitly.
+                    c->enabled = false;
+                } else {
+                    c->enabled = enabled;
+                }
+            }
+        }
+        sync_flags(p);
+    } else {
+        for (guint i = 0; i < p->commands->len; i++) {
+            CommandSpec *c = p->commands->pdata[i];
+            if (c->custom && c->pack_name && g_ascii_strcasecmp(c->pack_name, pk->name) == 0) {
+                c->enabled = enabled;
+            }
+        }
+    }
+    return true;
+}
+
 bool profile_set_command_enabled(ProtocolProfile *p, const char *name, bool enabled) {
     CommandSpec *c = find_mut(p, name);
     if (!c) {
@@ -292,6 +539,7 @@ bool profile_set_command_enabled(ProtocolProfile *p, const char *name, bool enab
     if (g_str_equal(name, "end")) {
         c->enabled = true;
     }
+    refresh_builtin_pack_states(p);
     return true;
 }
 
@@ -330,39 +578,151 @@ void profile_set_vision(ProtocolProfile *p, VisionMode mode) {
     sync_flags(p);
 }
 
-void profile_add_custom_command(ProtocolProfile *p, const char *name, const char *signature,
-                                const char *description, bool takes_header, bool takes_body) {
-    if (!name || !*name) {
+PackInfo *profile_upsert_custom_pack(ProtocolProfile *p, const char *name, const char *description,
+                                     const char *instructions, bool enabled,
+                                     const char *source_path) {
+    if (!p || !name || !*name) {
+        return NULL;
+    }
+    PackInfo *pk = profile_find_pack(p, name);
+    if (pk) {
+        if (pk->builtin) {
+            return NULL;
+        }
+        g_free(pk->description);
+        g_free(pk->instructions);
+        pk->description = g_strdup(description ? description : "");
+        pk->instructions = g_strdup(instructions ? instructions : "");
+        if (source_path && *source_path) {
+            g_free(pk->source_path);
+            pk->source_path = g_strdup(source_path);
+        }
+        pk->enabled = enabled;
+        return pk;
+    }
+    pk = g_new0(PackInfo, 1);
+    pk->name = g_strdup(name);
+    pk->description = g_strdup(description ? description : "");
+    pk->instructions = g_strdup(instructions ? instructions : "");
+    pk->source_path = g_strdup(source_path ? source_path : "");
+    pk->builtin = false;
+    pk->builtin_bit = 0;
+    pk->enabled = enabled;
+    g_ptr_array_add(p->packs, pk);
+    return pk;
+}
+
+void profile_clear_pack_commands(ProtocolProfile *p, const char *pack_name) {
+    if (!p || !pack_name || !*pack_name) {
         return;
     }
+    for (gint i = (gint)p->commands->len - 1; i >= 0; i--) {
+        CommandSpec *c = p->commands->pdata[i];
+        if (c->custom && c->pack_name && g_ascii_strcasecmp(c->pack_name, pack_name) == 0) {
+            g_ptr_array_remove_index(p->commands, (guint)i);
+        }
+    }
+}
+
+bool profile_delete_custom_pack(ProtocolProfile *p, const char *pack_name, bool delete_file,
+                                char *err, size_t err_size) {
+    if (!p || !pack_name || !*pack_name) {
+        if (err && err_size) {
+            snprintf(err, err_size, "missing pack name");
+        }
+        return false;
+    }
+    for (guint i = 0; i < p->packs->len; i++) {
+        PackInfo *pk = p->packs->pdata[i];
+        if (g_ascii_strcasecmp(pk->name, pack_name) == 0) {
+            if (pk->builtin) {
+                if (err && err_size) {
+                    snprintf(err, err_size, "cannot delete built-in pack '%s'", pack_name);
+                }
+                return false;
+            }
+            if (delete_file && pk->source_path && *pk->source_path) {
+                if (g_file_test(pk->source_path, G_FILE_TEST_EXISTS) &&
+                    remove(pk->source_path) != 0) {
+                    if (err && err_size) {
+                        snprintf(err, err_size, "failed to remove %s: %s", pk->source_path,
+                                 g_strerror(errno));
+                    }
+                    return false;
+                }
+            }
+            profile_clear_pack_commands(p, pk->name);
+            g_ptr_array_remove_index(p->packs, i);
+            return true;
+        }
+    }
+    if (err && err_size) {
+        snprintf(err, err_size, "pack '%s' not found", pack_name);
+    }
+    return false;
+}
+
+void profile_add_pack_command(ProtocolProfile *p, const char *pack_name, const char *name,
+                              const char *signature, const char *description, bool takes_header,
+                              bool takes_body, CustomCommandHandler handler_kind,
+                              const char *handler_target, int timeout_sec, bool enabled) {
+    if (!p || !name || !*name) {
+        return;
+    }
+    const char *pname = (pack_name && *pack_name) ? pack_name : "custom";
+    if (!profile_find_pack(p, pname)) {
+        profile_upsert_custom_pack(p, pname, "Custom command pack", "", enabled, NULL);
+    }
+    if (timeout_sec <= 0) {
+        timeout_sec = 30;
+    }
+    g_autofree char *default_sig = g_strdup_printf("&%s", name);
+    const char *sig = (signature && *signature) ? signature : default_sig;
+
     CommandSpec *existing = find_mut(p, name);
     if (existing) {
         g_free(existing->signature);
         g_free(existing->description);
-        existing->signature = g_strdup(signature && *signature ? signature : name);
+        g_free(existing->pack_name);
+        g_free(existing->handler_target);
+        existing->signature = g_strdup(sig);
         existing->description = g_strdup(description ? description : "");
+        existing->pack_name = g_strdup(pname);
         existing->takes_header = takes_header;
         existing->takes_body = takes_body;
-        existing->enabled = true;
+        existing->enabled = enabled;
         existing->custom = true;
+        existing->handler_kind = handler_kind;
+        existing->handler_target = g_strdup(handler_target ? handler_target : "");
+        existing->timeout_sec = timeout_sec;
         return;
     }
     CommandSpec *c = g_new0(CommandSpec, 1);
     c->name = g_strdup(name);
-    c->signature = g_strdup(signature && *signature ? signature : name);
+    c->signature = g_strdup(sig);
     c->description = g_strdup(description ? description : "");
+    c->pack_name = g_strdup(pname);
     c->group = CMD_GROUP_ACTION;
     c->pack = 0;
     c->takes_header = takes_header;
     c->takes_body = takes_body;
-    c->enabled = true;
+    c->enabled = enabled;
     c->custom = true;
+    c->handler_kind = handler_kind;
+    c->handler_target = g_strdup(handler_target ? handler_target : "");
+    c->timeout_sec = timeout_sec;
     // Insert right before &end so &end stays last in command listing.
     if (p->commands->len > 0) {
         g_ptr_array_insert(p->commands, (gint)p->commands->len - 1, c);
     } else {
         g_ptr_array_add(p->commands, c);
     }
+}
+
+void profile_add_custom_command(ProtocolProfile *p, const char *name, const char *signature,
+                                const char *description, bool takes_header, bool takes_body) {
+    profile_add_pack_command(p, "custom", name, signature, description, takes_header, takes_body,
+                             CMD_HANDLER_EXTERNAL, "", 30, true);
 }
 
 const CommandSpec *profile_find_command(const ProtocolProfile *p, const char *name, size_t len) {
@@ -430,6 +790,246 @@ unsigned profile_parse_pack_list(const char *csv, bool *ok) {
     return mask;
 }
 
+static void parse_command_group(GKeyFile *kf, const char *group, const char *cname,
+                                ProtocolProfile *p, const char *default_pack, bool pack_enabled) {
+    g_autofree char *sig = g_key_file_get_string(kf, group, "signature", NULL);
+    g_autofree char *desc = g_key_file_get_string(kf, group, "description", NULL);
+    g_autofree char *cpack = g_key_file_get_string(kf, group, "pack", NULL);
+    g_autofree char *exec_cmd = g_key_file_get_string(kf, group, "exec", NULL);
+    g_autofree char *webhook = g_key_file_get_string(kf, group, "webhook", NULL);
+    g_autofree char *handler = g_key_file_get_string(kf, group, "handler", NULL);
+    bool hdr = g_key_file_has_key(kf, group, "header", NULL)
+                   ? g_key_file_get_boolean(kf, group, "header", NULL)
+                   : true;
+    bool body = g_key_file_has_key(kf, group, "body", NULL)
+                    ? g_key_file_get_boolean(kf, group, "body", NULL)
+                    : false;
+    bool enabled = pack_enabled;
+    if (g_key_file_has_key(kf, group, "enabled", NULL)) {
+        enabled = pack_enabled && g_key_file_get_boolean(kf, group, "enabled", NULL);
+    }
+    int timeout = 30;
+    if (g_key_file_has_key(kf, group, "timeout", NULL)) {
+        g_autoptr(GError) terr = NULL;
+        int t = g_key_file_get_integer(kf, group, "timeout", &terr);
+        if (!terr && t > 0 && t <= 600) {
+            timeout = t;
+        }
+    }
+
+    CustomCommandHandler hkind = CMD_HANDLER_EXTERNAL;
+    const char *htarget = "";
+    if (exec_cmd && *exec_cmd) {
+        hkind = CMD_HANDLER_EXEC;
+        htarget = exec_cmd;
+    } else if (webhook && *webhook) {
+        hkind = CMD_HANDLER_WEBHOOK;
+        htarget = webhook;
+    } else if (handler && g_ascii_strcasecmp(handler, "external") == 0) {
+        hkind = CMD_HANDLER_EXTERNAL;
+        htarget = "";
+    }
+
+    const char *pname = (cpack && *cpack) ? cpack : default_pack;
+    profile_add_pack_command(p, pname, cname, sig, desc, hdr, body, hkind, htarget, timeout,
+                             enabled);
+}
+
+char *profile_packs_dir(void) {
+    const char *xdg = g_getenv("XDG_CONFIG_HOME");
+    const char *base = (xdg && *xdg) ? xdg : g_get_user_config_dir();
+    return g_build_filename(base, "colosseum", "packs", NULL);
+}
+
+char *profile_workspace_packs_dir(const char *workspace_root) {
+    if (!workspace_root || !*workspace_root) {
+        return NULL;
+    }
+    return g_build_filename(workspace_root, ".colosseum", "packs", NULL);
+}
+
+bool profile_load_pack_file(ProtocolProfile *p, const char *path, char *err, size_t err_size) {
+    if (!p || !path || !*path) {
+        if (err && err_size) {
+            snprintf(err, err_size, "invalid pack path");
+        }
+        return false;
+    }
+    g_autoptr(GKeyFile) kf = g_key_file_new();
+    g_autoptr(GError) gerr = NULL;
+    if (!g_key_file_load_from_file(kf, path, G_KEY_FILE_NONE, &gerr)) {
+        if (err && err_size) {
+            snprintf(err, err_size, "%s", gerr->message);
+        }
+        return false;
+    }
+
+    g_autofree char *name = g_key_file_get_string(kf, "pack", "name", NULL);
+    if (!name || !*name) {
+        g_autofree char *base = g_path_get_basename(path);
+        char *dot = strrchr(base, '.');
+        if (dot) {
+            *dot = '\0';
+        }
+        g_free(name);
+        name = g_strdup(base);
+    }
+    g_strstrip(name);
+    if (!profile_valid_slug(name)) {
+        if (err && err_size) {
+            snprintf(err, err_size, "invalid pack name '%s'", name);
+        }
+        return false;
+    }
+    PackInfo *existing = profile_find_pack(p, name);
+    if (existing && existing->builtin) {
+        if (err && err_size) {
+            snprintf(err, err_size, "custom pack cannot reuse built-in name '%s'", name);
+        }
+        return false;
+    }
+
+    g_autofree char *desc = g_key_file_get_string(kf, "pack", "description", NULL);
+    g_autofree char *instr = g_key_file_get_string(kf, "pack", "instructions", NULL);
+    bool enabled = g_key_file_has_key(kf, "pack", "enabled", NULL)
+                       ? g_key_file_get_boolean(kf, "pack", "enabled", NULL)
+                       : true;
+
+    profile_upsert_custom_pack(p, name, desc ? desc : "", instr ? instr : "", enabled, path);
+    profile_clear_pack_commands(p, name);
+
+    g_auto(GStrv) groups = g_key_file_get_groups(kf, NULL);
+    for (char **g = groups; groups && *g; g++) {
+        if (!g_str_has_prefix(*g, "command.")) {
+            continue;
+        }
+        const char *cname = *g + strlen("command.");
+        if (!*cname || !profile_valid_slug(cname)) {
+            continue;
+        }
+        parse_command_group(kf, *g, cname, p, name, enabled);
+    }
+    return true;
+}
+
+bool profile_save_pack_file(ProtocolProfile *p, const char *pack_name, const char *path,
+                            char *err, size_t err_size) {
+    PackInfo *pk = profile_find_pack(p, pack_name);
+    if (!pk || pk->builtin) {
+        if (err && err_size) {
+            snprintf(err, err_size, "custom pack '%s' not found", pack_name ? pack_name : "");
+        }
+        return false;
+    }
+    g_autofree char *target = NULL;
+    if (path && *path) {
+        target = g_strdup(path);
+    } else if (pk->source_path && *pk->source_path) {
+        target = g_strdup(pk->source_path);
+    } else {
+        g_autofree char *dir = profile_packs_dir();
+        target = g_strdup_printf("%s/%s.ini", dir, pk->name);
+    }
+    g_autofree char *dir = g_path_get_dirname(target);
+    if (g_mkdir_with_parents(dir, 0700) < 0) {
+        if (err && err_size) {
+            snprintf(err, err_size, "could not create pack directory: %s", g_strerror(errno));
+        }
+        return false;
+    }
+
+    g_autoptr(GKeyFile) kf = g_key_file_new();
+    g_key_file_set_string(kf, "pack", "name", pk->name);
+    g_key_file_set_string(kf, "pack", "description", pk->description ? pk->description : "");
+    if (pk->instructions && *pk->instructions) {
+        g_key_file_set_string(kf, "pack", "instructions", pk->instructions);
+    }
+    g_key_file_set_boolean(kf, "pack", "enabled", pk->enabled);
+
+    for (guint i = 0; i < p->commands->len; i++) {
+        const CommandSpec *c = p->commands->pdata[i];
+        if (!c->custom || !c->pack_name || g_ascii_strcasecmp(c->pack_name, pk->name) != 0) {
+            continue;
+        }
+        g_autofree char *grp = g_strdup_printf("command.%s", c->name);
+        g_key_file_set_string(kf, grp, "signature", c->signature ? c->signature : "");
+        g_key_file_set_string(kf, grp, "description", c->description ? c->description : "");
+        g_key_file_set_boolean(kf, grp, "header", c->takes_header);
+        g_key_file_set_boolean(kf, grp, "body", c->takes_body);
+        g_key_file_set_boolean(kf, grp, "enabled", c->enabled);
+        if (c->timeout_sec > 0 && c->timeout_sec != 30) {
+            g_key_file_set_integer(kf, grp, "timeout", c->timeout_sec);
+        }
+        if (c->handler_kind == CMD_HANDLER_EXEC && c->handler_target && *c->handler_target) {
+            g_key_file_set_string(kf, grp, "exec", c->handler_target);
+        } else if (c->handler_kind == CMD_HANDLER_WEBHOOK && c->handler_target &&
+                   *c->handler_target) {
+            g_key_file_set_string(kf, grp, "webhook", c->handler_target);
+        } else {
+            g_key_file_set_string(kf, grp, "handler", "external");
+        }
+    }
+
+    g_autoptr(GError) gerr = NULL;
+    gsize len = 0;
+    g_autofree char *data = g_key_file_to_data(kf, &len, &gerr);
+    if (!data ||
+        !g_file_set_contents_full(target, data, (gssize)len, G_FILE_SET_CONTENTS_CONSISTENT, 0600,
+                                  &gerr)) {
+        if (err && err_size) {
+            snprintf(err, err_size, "%s", gerr ? gerr->message : "failed to save pack");
+        }
+        return false;
+    }
+    g_free(pk->source_path);
+    pk->source_path = g_strdup(target);
+    return true;
+}
+
+static gint cmp_str_ptr(gconstpointer a, gconstpointer b) {
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+    return g_strcmp0(sa, sb);
+}
+
+int profile_load_packs_dir(ProtocolProfile *p, const char *dir) {
+    if (!p || !dir || !*dir || !g_file_test(dir, G_FILE_TEST_IS_DIR)) {
+        return 0;
+    }
+    GDir *d = g_dir_open(dir, 0, NULL);
+    if (!d) {
+        return 0;
+    }
+    g_autoptr(GPtrArray) files = g_ptr_array_new_with_free_func(g_free);
+    const char *entry;
+    while ((entry = g_dir_read_name(d)) != NULL) {
+        if (g_str_has_suffix(entry, ".ini")) {
+            g_ptr_array_add(files, g_build_filename(dir, entry, NULL));
+        }
+    }
+    g_dir_close(d);
+    g_ptr_array_sort(files, cmp_str_ptr);
+    int loaded = 0;
+    for (guint i = 0; i < files->len; i++) {
+        if (profile_load_pack_file(p, files->pdata[i], NULL, 0)) {
+            loaded++;
+        }
+    }
+    return loaded;
+}
+
+void profile_load_default_packs(ProtocolProfile *p, const char *workspace_root) {
+    if (!p) {
+        return;
+    }
+    g_autofree char *global_dir = profile_packs_dir();
+    profile_load_packs_dir(p, global_dir);
+    if (workspace_root && *workspace_root) {
+        g_autofree char *ws_dir = profile_workspace_packs_dir(workspace_root);
+        profile_load_packs_dir(p, ws_dir);
+    }
+}
+
 bool profile_load_file(ProtocolProfile *p, const char *path, char *err, size_t err_size) {
     g_autoptr(GKeyFile) kf = g_key_file_new();
     g_autoptr(GError) gerr = NULL;
@@ -487,7 +1087,8 @@ bool profile_load_file(ProtocolProfile *p, const char *path, char *err, size_t e
             profile_set_todo(p, g_key_file_get_boolean(kf, "profile", "todo", NULL));
         }
         if (g_key_file_has_key(kf, "profile", "ask", NULL)) {
-            profile_set_command_enabled(p, "ask", g_key_file_get_boolean(kf, "profile", "ask", NULL));
+            profile_set_command_enabled(p, "ask",
+                                        g_key_file_get_boolean(kf, "profile", "ask", NULL));
         }
         if (g_key_file_has_key(kf, "profile", "scratch", NULL)) {
             p->enable_scratch = g_key_file_get_boolean(kf, "profile", "scratch", NULL);
@@ -527,8 +1128,24 @@ bool profile_load_file(ProtocolProfile *p, const char *path, char *err, size_t e
             }
         }
     }
-    // Custom commands: [command.<name>]
+    // Custom packs declared inline: [pack.<name>]
     g_auto(GStrv) groups = g_key_file_get_groups(kf, NULL);
+    for (char **g = groups; groups && *g; g++) {
+        if (!g_str_has_prefix(*g, "pack.")) {
+            continue;
+        }
+        const char *pname = *g + strlen("pack.");
+        if (!*pname || !profile_valid_slug(pname)) {
+            continue;
+        }
+        g_autofree char *desc = g_key_file_get_string(kf, *g, "description", NULL);
+        g_autofree char *instr = g_key_file_get_string(kf, *g, "instructions", NULL);
+        bool en = g_key_file_has_key(kf, *g, "enabled", NULL)
+                      ? g_key_file_get_boolean(kf, *g, "enabled", NULL)
+                      : true;
+        profile_upsert_custom_pack(p, pname, desc ? desc : "", instr ? instr : "", en, NULL);
+    }
+    // Custom commands: [command.<name>]
     for (char **g = groups; groups && *g; g++) {
         if (!g_str_has_prefix(*g, "command.")) {
             continue;
@@ -537,15 +1154,11 @@ bool profile_load_file(ProtocolProfile *p, const char *path, char *err, size_t e
         if (!*cname) {
             continue;
         }
-        g_autofree char *sig = g_key_file_get_string(kf, *g, "signature", NULL);
-        g_autofree char *desc = g_key_file_get_string(kf, *g, "description", NULL);
-        bool hdr = g_key_file_has_key(kf, *g, "header", NULL)
-                       ? g_key_file_get_boolean(kf, *g, "header", NULL)
-                       : true;
-        bool body = g_key_file_has_key(kf, *g, "body", NULL)
-                        ? g_key_file_get_boolean(kf, *g, "body", NULL)
-                        : false;
-        profile_add_custom_command(p, cname, sig, desc, hdr, body);
+        g_autofree char *cpack = g_key_file_get_string(kf, *g, "pack", NULL);
+        const char *pname = (cpack && *cpack) ? cpack : "custom";
+        PackInfo *pk = profile_find_pack(p, pname);
+        bool pen = pk ? pk->enabled : true;
+        parse_command_group(kf, *g, cname, p, pname, pen);
     }
     return true;
 }

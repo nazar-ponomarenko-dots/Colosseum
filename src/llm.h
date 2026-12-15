@@ -121,3 +121,6 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
 
 // Fetch model list from GET <base_url>/models.
 bool llm_fetch_models(const ColoConfig *cfg, GPtrArray **models_out, char **err_out);
+
+// Configure portable TLS/CA verification (uses Windows native cert store + bundled CA fallback).
+void llm_configure_curl_ssl(void *curl_handle);

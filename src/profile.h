@@ -26,20 +26,41 @@ typedef enum {
     PACK_ALL = 0x7fu
 } CmdPack;
 
+typedef enum {
+    CMD_HANDLER_NONE = 0,
+    CMD_HANDLER_EXEC,
+    CMD_HANDLER_WEBHOOK,
+    CMD_HANDLER_EXTERNAL
+} CustomCommandHandler;
+
 typedef enum { THOUGHTS_OFF = 0, THOUGHTS_OPTIONAL, THOUGHTS_REQUIRED } ThoughtsMode;
 typedef enum { VISION_NATIVE = 0, VISION_PROXY, VISION_NONE } VisionMode;
 typedef enum { PARSE_STRICT = 0, PARSE_LENIENT } ParseMode;
 
 typedef struct {
     char *name;
+    char *description;
+    char *instructions; // Optional prompt instructions included when pack is enabled.
+    char *source_path;  // Disk .ini file path for custom packs (NULL for builtins / in-memory).
+    unsigned builtin_bit;
+    bool builtin;
+    bool enabled;
+} PackInfo;
+
+typedef struct {
+    char *name;
     char *signature;
     char *description;
+    char *pack_name; // "core", "fs", ..., or custom pack name
     CmdGroup group;
     unsigned pack;
     bool enabled;
     bool takes_header;
     bool takes_body;
     bool custom;
+    CustomCommandHandler handler_kind;
+    char *handler_target; // shell command (exec) or URL (webhook)
+    int timeout_sec;      // default 30
 } CommandSpec;
 
 typedef struct {
@@ -58,6 +79,7 @@ typedef struct {
     bool end_required;
     bool warn_trailing;
     GPtrArray *commands; // CommandSpec*
+    GPtrArray *packs;    // PackInfo* (built-in + custom packs)
 } ProtocolProfile;
 
 // Full customizable coding profile (thoughts=off, vision=native, scratch=on, lenient).
@@ -66,10 +88,14 @@ ProtocolProfile *profile_new_default(void);
 ProtocolProfile *profile_new_local(void);
 // Minimal blank-slate profile (only &end enabled) for custom agents (support, trading, etc.).
 ProtocolProfile *profile_new_minimal(const char *agent_name, const char *role_description);
+// Deep copy of an existing profile (including custom packs and handlers).
+ProtocolProfile *profile_clone(const ProtocolProfile *src);
 void profile_free(ProtocolProfile *p);
 
 void profile_set_identity(ProtocolProfile *p, const char *name, const char *role);
 void profile_set_packs(ProtocolProfile *p, unsigned pack_mask);
+bool profile_set_pack_enabled(ProtocolProfile *p, const char *pack_name, bool enabled);
+PackInfo *profile_find_pack(const ProtocolProfile *p, const char *pack_name);
 bool profile_set_command_enabled(ProtocolProfile *p, const char *name, bool enabled);
 void profile_set_thoughts(ProtocolProfile *p, ThoughtsMode mode);
 void profile_set_status(ProtocolProfile *p, bool enabled);
@@ -77,12 +103,44 @@ void profile_set_say(ProtocolProfile *p, bool enabled, bool require_final);
 void profile_set_plan(ProtocolProfile *p, bool enabled);
 void profile_set_todo(ProtocolProfile *p, bool enabled);
 void profile_set_vision(ProtocolProfile *p, VisionMode mode);
+
 void profile_add_custom_command(ProtocolProfile *p, const char *name, const char *signature,
                                 const char *description, bool takes_header, bool takes_body);
+void profile_add_pack_command(ProtocolProfile *p, const char *pack_name, const char *name,
+                              const char *signature, const char *description, bool takes_header,
+                              bool takes_body, CustomCommandHandler handler_kind,
+                              const char *handler_target, int timeout_sec, bool enabled);
+
+// Create or update a custom pack metadata entry (creates if missing).
+PackInfo *profile_upsert_custom_pack(ProtocolProfile *p, const char *name, const char *description,
+                                     const char *instructions, bool enabled,
+                                     const char *source_path);
+// Remove all commands belonging to a custom pack (used before replacing its commands).
+void profile_clear_pack_commands(ProtocolProfile *p, const char *pack_name);
+// Delete a custom pack from the profile (and optionally unlink its .ini file).
+bool profile_delete_custom_pack(ProtocolProfile *p, const char *pack_name, bool delete_file,
+                                char *err, size_t err_size);
+
 const CommandSpec *profile_find_command(const ProtocolProfile *p, const char *name, size_t len);
 bool profile_has_command(const ProtocolProfile *p, const char *name);
 bool profile_has_pack_enabled(const ProtocolProfile *p, unsigned pack);
 unsigned profile_parse_pack_list(const char *csv, bool *ok);
+const char *profile_handler_name(CustomCommandHandler kind);
+bool profile_valid_slug(const char *name);
+
+// Standard pack directories: $XDG_CONFIG_HOME/colosseum/packs and <root>/.colosseum/packs.
+char *profile_packs_dir(void);
+char *profile_workspace_packs_dir(const char *workspace_root);
+
+// Load a single custom pack .ini file ([pack] + [command.<name>]).
+bool profile_load_pack_file(ProtocolProfile *p, const char *path, char *err, size_t err_size);
+// Save an existing custom pack from the profile to disk (path or default packs dir if NULL).
+bool profile_save_pack_file(ProtocolProfile *p, const char *pack_name, const char *path,
+                            char *err, size_t err_size);
+// Scan a directory for *.ini pack files and load them (returns number loaded).
+int profile_load_packs_dir(ProtocolProfile *p, const char *dir);
+// Load packs from global config packs dir and optional workspace .colosseum/packs dir.
+void profile_load_default_packs(ProtocolProfile *p, const char *workspace_root);
 
 // Load overrides from an INI/GKeyFile profile (e.g. colo.conf).
 bool profile_load_file(ProtocolProfile *p, const char *path, char *err, size_t err_size);

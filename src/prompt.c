@@ -217,6 +217,14 @@ char *prompt_build(const ProtocolProfile *p) {
     }
     g_string_append(out, "\n");
 
+    // # Custom pack instructions
+    for (guint i = 0; p->packs && i < p->packs->len; i++) {
+        const PackInfo *pk = p->packs->pdata[i];
+        if (!pk->builtin && pk->enabled && pk->instructions && *pk->instructions) {
+            g_string_append_printf(out, "# Pack: %s\n%s\n\n", pk->name, pk->instructions);
+        }
+    }
+
     // # Workspace scratch & sketchpad
     if (p->enable_scratch && has_fs) {
         g_string_append(

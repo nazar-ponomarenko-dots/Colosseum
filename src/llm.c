@@ -5,8 +5,43 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #define RETRY_AFTER_MAX_MS 120000
+
+void llm_configure_curl_ssl(void *curl_handle) {
+    CURL *curl = (CURL *)curl_handle;
+    if (!curl) {
+        return;
+    }
+#ifdef _WIN32
+#ifdef CURLSSLOPT_NATIVE_CA
+    curl_easy_setopt(curl, CURLOPT_SSL_OPTIONS, (long)CURLSSLOPT_NATIVE_CA);
+#endif
+    static gsize ca_once = 0;
+    static char *ca_path = NULL;
+    if (g_once_init_enter(&ca_once)) {
+        wchar_t wexe[MAX_PATH * 4];
+        DWORD n = GetModuleFileNameW(NULL, wexe, (DWORD)G_N_ELEMENTS(wexe));
+        if (n > 0 && n < (DWORD)G_N_ELEMENTS(wexe)) {
+            g_autofree char *exe = g_utf16_to_utf8((const gunichar2 *)wexe, -1, NULL, NULL, NULL);
+            if (exe) {
+                g_autofree char *dir = g_path_get_dirname(exe);
+                g_autofree char *cand = g_build_filename(dir, "ca-bundle.crt", NULL);
+                if (g_file_test(cand, G_FILE_TEST_IS_REGULAR)) {
+                    ca_path = g_steal_pointer(&cand);
+                }
+            }
+        }
+        g_once_init_leave(&ca_once, 1);
+    }
+    if (ca_path) {
+        curl_easy_setopt(curl, CURLOPT_CAINFO, ca_path);
+    }
+#endif
+}
 
 static void ensure_curl_init(void) {
     static gsize inited = 0;
@@ -1669,6 +1704,7 @@ static LlmResponse *run_stream_attempt(LlmProto proto, const ColoConfig *cfg, co
         resp->finish = STREAM_ERROR;
         return resp;
     }
+    llm_configure_curl_ssl(curl);
     StreamState st = {
         .proto = proto,
         .line_buf = g_string_new(NULL),
@@ -2160,6 +2196,7 @@ bool llm_fetch_models(const ColoConfig *cfg, GPtrArray **models_out, char **err_
             }
             return false;
         }
+        llm_configure_curl_ssl(curl);
         g_string_set_size(buf, 0);
         struct curl_slist *headers = NULL;
         headers = curl_slist_append(headers, "Accept: application/json");

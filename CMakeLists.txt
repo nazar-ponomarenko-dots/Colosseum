@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(Colosseum VERSION 1.2.0 LANGUAGES C)
+project(Colosseum VERSION 1.3.0 LANGUAGES C)
 set(CMAKE_C_STANDARD 23)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
@@ -23,6 +23,21 @@ pkg_check_modules(SQLITE REQUIRED IMPORTED_TARGET sqlite3)
 pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl)
 pkg_check_modules(JSON_GLIB REQUIRED IMPORTED_TARGET json-glib-1.0)
 
+set(WEB_ASSETS_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/web_assets.h")
+add_custom_command(
+  OUTPUT "${WEB_ASSETS_HEADER}"
+  COMMAND ${CMAKE_COMMAND}
+    -DWEB_DIR=${CMAKE_CURRENT_SOURCE_DIR}/web
+    -DOUT_HEADER=${WEB_ASSETS_HEADER}
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedWebAssets.cmake
+  DEPENDS
+    ${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedWebAssets.cmake
+    ${CMAKE_CURRENT_SOURCE_DIR}/web/index.html
+    ${CMAKE_CURRENT_SOURCE_DIR}/web/styles.css
+    ${CMAKE_CURRENT_SOURCE_DIR}/web/app.js
+    ${CMAKE_CURRENT_SOURCE_DIR}/web/mark.svg
+  COMMENT "Embedding web UI assets into web_assets.h")
+
 add_library(arena_core
   src/config.c
   src/profile.c
@@ -34,31 +49,37 @@ add_library(arena_core
   src/gladius.c
   src/llm.c
   src/session.c
-  src/agent.c)
-target_include_directories(arena_core PUBLIC src)
+  src/agent.c
+  src/themes.c
+  src/server.c
+  "${WEB_ASSETS_HEADER}")
+target_include_directories(arena_core PUBLIC src "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_link_libraries(arena_core PUBLIC
   PkgConfig::GLIB
   PkgConfig::SQLITE
   PkgConfig::CURL
   PkgConfig::JSON_GLIB)
 if(WIN32)
-  target_link_libraries(arena_core PUBLIC bcrypt)
+  target_link_libraries(arena_core PUBLIC bcrypt ws2_32 shell32)
 endif()
 
 include(cmake/OpenTUI.cmake)
 pkg_check_modules(CMARK REQUIRED IMPORTED_TARGET libcmark)
-add_executable(colo
+set(COLO_SOURCES
   src/main.c
   tui/terminal.c
   tui/view.c
   tui/chat.c
   tui/art.c
-  tui/theme.c
   tui/commands.c
   tui/diff.c
   tui/selection.c
   tui/rich.c
   tui/image.c)
+if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows/colosseum.rc")
+  list(APPEND COLO_SOURCES packaging/windows/colosseum.rc)
+endif()
+add_executable(colo ${COLO_SOURCES})
 target_include_directories(colo PRIVATE tui)
 target_link_libraries(colo PRIVATE arena_core OpenTUI PkgConfig::CMARK)
 if(NOT MSVC)

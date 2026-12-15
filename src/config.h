@@ -47,6 +47,7 @@ typedef struct ColoConfig {
     bool thoughts_protocol;
     bool use_primer;
     bool auto_title;
+    char *disabled_packs;     // CSV of pack names disabled by default (e.g. "web,vision")
     GPtrArray *recent_models; // char* (synced with active provider)
     GPtrArray *providers;     // ProviderConfig*
     char *active_provider;    // ProviderConfig.id
@@ -82,6 +83,9 @@ bool config_consume_oneshot_prepared(ColoConfig *cfg, const char *claimed_sessio
 void config_set_gladius_bin(ColoConfig *cfg, const char *bin);
 void config_set_gladius_account(ColoConfig *cfg, const char *account);
 bool config_set_effort(ColoConfig *cfg, const char *effort);
+void config_set_disabled_packs(ColoConfig *cfg, const char *csv);
+bool config_is_pack_disabled(const ColoConfig *cfg, const char *pack_name);
+void config_set_pack_disabled(ColoConfig *cfg, const char *pack_name, bool disabled);
 bool config_is_anthropic(const ColoConfig *cfg);
 bool config_is_google(const ColoConfig *cfg);
 bool config_is_gladius(const ColoConfig *cfg);
