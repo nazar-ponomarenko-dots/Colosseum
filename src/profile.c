@@ -632,6 +632,7 @@ bool profile_set_mode(ProtocolProfile *p, const char *mode_name) {
         return true;
     }
     if (g_ascii_strcasecmp(mode, "custom") == 0) {
+        bool was_plain = p->plain_chat;
         for (guint i = 0; p->packs && i < p->packs->len; i++) {
             PackInfo *pk = p->packs->pdata[i];
             if (!pk->builtin && pk->is_persona) {
@@ -641,6 +642,19 @@ bool profile_set_mode(ProtocolProfile *p, const char *mode_name) {
         g_free(p->active_mode);
         p->active_mode = g_strdup("custom");
         p->plain_chat = false;
+        if (was_plain) {
+            p->enable_status = true;
+            p->enable_say = true;
+            p->require_final_say = true;
+            p->enable_plan = true;
+            p->enable_todo = true;
+            p->enable_ask = true;
+            p->enable_scratch = true;
+            p->vision = VISION_NATIVE;
+            profile_set_packs(p, PACK_ALL);
+            profile_set_command_enabled(p, "patch", false);
+            profile_set_command_enabled(p, "report", false);
+        }
         return true;
     }
 
@@ -1225,17 +1239,30 @@ static void parse_command_group(GKeyFile *kf, const char *group, const char *cna
                              enabled);
 }
 
+static char *normalize_native_path(char *path) {
+#ifdef _WIN32
+    if (path) {
+        for (char *p = path; *p; p++) {
+            if (*p == '/') {
+                *p = '\\';
+            }
+        }
+    }
+#endif
+    return path;
+}
+
 char *profile_packs_dir(void) {
     const char *xdg = g_getenv("XDG_CONFIG_HOME");
     const char *base = (xdg && *xdg) ? xdg : g_get_user_config_dir();
-    return g_build_filename(base, "colosseum", "packs", NULL);
+    return normalize_native_path(g_build_filename(base, "colosseum", "packs", NULL));
 }
 
 char *profile_workspace_packs_dir(const char *workspace_root) {
     if (!workspace_root || !*workspace_root) {
         return NULL;
     }
-    return g_build_filename(workspace_root, ".colosseum", "packs", NULL);
+    return normalize_native_path(g_build_filename(workspace_root, ".colosseum", "packs", NULL));
 }
 
 bool profile_load_pack_file(ProtocolProfile *p, const char *path, char *err, size_t err_size) {
@@ -1378,7 +1405,7 @@ bool profile_save_pack_file(ProtocolProfile *p, const char *pack_name, const cha
         target = g_strdup(pk->source_path);
     } else {
         g_autofree char *dir = profile_packs_dir();
-        target = g_strdup_printf("%s/%s.ini", dir, pk->name);
+        target = g_strdup_printf("%s%c%s.ini", dir, G_DIR_SEPARATOR, pk->name);
     }
     if (g_str_has_suffix(target, ".lua")) {
         lua_pack_set_file_enabled(target, pk->enabled);
@@ -1691,7 +1718,7 @@ bool profile_install_pack_content(ProtocolProfile *p, const char *filename, cons
     }
 
     g_autofree char *final_path =
-        g_strdup_printf("%s/%s.%s", dest_dir, pack_name, is_lua ? "lua" : "ini");
+        g_strdup_printf("%s%c%s.%s", dest_dir, G_DIR_SEPARATOR, pack_name, is_lua ? "lua" : "ini");
     if (!g_file_set_contents_full(final_path, content, -1, G_FILE_SET_CONTENTS_CONSISTENT, 0600,
                                   &gerr)) {
         if (err && err_size) {

@@ -440,11 +440,27 @@ static int l_colo_http(lua_State *L) {
     return 1;
 }
 
-static int l_colo_json_encode(lua_State *L) {
+// Convert any Lua value (including bare scalars) into an owned JsonNode.
+// JsonBuilder refuses top-level scalars, so wrap the value in a temporary array.
+static JsonNode *lua_value_to_json_node(lua_State *L, int idx) {
     g_autoptr(JsonBuilder) b = json_builder_new();
-    lua_to_json_builder(L, 1, b, 0);
-    g_autoptr(JsonGenerator) gen = json_generator_new();
+    json_builder_begin_array(b);
+    lua_to_json_builder(L, idx, b, 0);
+    json_builder_end_array(b);
     g_autoptr(JsonNode) root = json_builder_get_root(b);
+    if (!root || !JSON_NODE_HOLDS_ARRAY(root)) {
+        return json_node_new(JSON_NODE_NULL);
+    }
+    JsonArray *arr = json_node_get_array(root);
+    if (json_array_get_length(arr) == 0) {
+        return json_node_new(JSON_NODE_NULL);
+    }
+    return json_node_copy(json_array_get_element(arr, 0));
+}
+
+static int l_colo_json_encode(lua_State *L) {
+    g_autoptr(JsonGenerator) gen = json_generator_new();
+    g_autoptr(JsonNode) root = lua_value_to_json_node(L, 1);
     json_generator_set_root(gen, root);
     g_autofree char *s = json_generator_to_data(gen, NULL);
     lua_pushstring(L, s ? s : "null");
@@ -473,7 +489,9 @@ static char *pack_state_path(const LuaExecCtx *ctx) {
             *p = '_';
         }
     }
-    g_autofree char *dir = g_build_filename(g_get_user_state_dir(), "colosseum", "pack-state", NULL);
+    const char *xdg_state = g_getenv("XDG_STATE_HOME");
+    const char *state_base = (xdg_state && *xdg_state) ? xdg_state : g_get_user_state_dir();
+    g_autofree char *dir = g_build_filename(state_base, "colosseum", "pack-state", NULL);
     g_mkdir_with_parents(dir, 0700);
     return g_strdup_printf("%s/%s.json", dir, safe);
 }
@@ -530,12 +548,7 @@ static int l_colo_state_set(lua_State *L) {
     if (lua_isnoneornil(L, 2)) {
         json_object_remove_member(obj, key);
     } else {
-        g_autoptr(JsonBuilder) vb = json_builder_new();
-        lua_to_json_builder(L, 2, vb, 0);
-        JsonNode *vnode = json_builder_get_root(vb);
-        if (vnode) {
-            json_object_set_member(obj, key, vnode);
-        }
+        json_object_set_member(obj, key, lua_value_to_json_node(L, 2));
     }
 
     JsonNode *out_root = json_node_new(JSON_NODE_OBJECT);

@@ -2,6 +2,29 @@
 
 All notable changes to Colosseum (`colo`) are documented in this file.
 
+## [1.6.1] - 2026-12-16
+
+### Added
+- **Built-in WebUI LuaJIT & INI Code Editor:** Live syntax-highlighted code editor right inside Packs Studio (`Lua / INI Editor` + `Edit Lua` / `Edit INI` on custom pack cards) with line numbers, Tab/auto-indent, `Ctrl+S` save, drag-and-drop file loading, contextual API cheatsheet, and one-click starter templates (`Lua Tool`, `Lua Vision`, `Lua Persona + Watch`, `INI Pack`).
+- **GitHub Pages Landing & Docs Site (`docs/index.html` + `.github/workflows/pages.yml`):** Vesper-themed static landing page with Colosseum logo, repository link, 1-click copyable Linux/macOS install command, direct Windows online installer download button, and built-in interactive Markdown documentation reader.
+
+### Changed
+- **Vesper default everywhere:** Vesper (`#101010` / `#FFC799`) is now the default color theme across both the Terminal TUI and Web UI.
+- **Version-agnostic Windows Online Installer:** Renamed to `colosseum-windows-x64-setup.exe` (always fetches and verifies the latest GitHub release dynamically without hardcoding a version number).
+- **Packs Studio presets & UX:** Built-in presets (`Agent Coding` and Personas) now lock built-in packs, commands, identity, and prompt (with a 1-click **Switch to Custom** banner); removed redundant core command checkboxes in Custom mode; persisted individual `&command` chip toggles to `config.ini`; clarified the **Replace default instructions** option; normalized and formatted Global/Workspace pack paths cleanly with click-to-copy.
+- **Chat message Undo:** Added an **Undo** button right next to **Copy** on both user messages and assistant replies, backed by turn-targeted rollback (`POST /api/sessions/:id/undo` with `{"turn": <id>}`).
+
+### Fixed
+- **Chronological thoughts & actions in WebUI:** Thoughts and tool calls under a shared status block are now interleaved in exact per-turn chronological order (`Thought → Tool(s)` per step) instead of grouping all thoughts at the top above all tool calls.
+- **Linux standalone portability:** Linux release tarballs now recursively bundle all non-glibc shared libraries (`libglib-2.0`, `libgobject-2.0`, `libgio-2.0`, `libjson-glib`, `libcurl`, `libsqlite3`, `libluajit`, `libcmark`, OpenSSL, etc.) into `lib/` with `$ORIGIN` RPATH (no `LD_LIBRARY_PATH` pollution) and auto-detect distro CA certificate bundles across Debian/Ubuntu, Fedora/RHEL, Arch, and openSUSE.
+- **Clean Windows out-of-the-box reliability:**
+  - `&bash` and `&bg` now fall back to PowerShell (UTF-8 `-EncodedCommand` / `.ps1`) instead of single-line `cmd.exe /C` when Git Bash / MSYS2 is absent, and `§env` accurately reports the active shell (`bash`, `powershell`, or `cmd.exe`).
+  - `&bash` and `&bg` immediately return an actionable parse error when the command body is empty (preventing `/usr/bin/bash: -c: option requires an argument` retry loops).
+  - `&grep` includes a built-in pure-C PCRE2 fallback (`GRegex`) when neither `rg` nor `grep` is installed on Windows.
+  - `&patch` returns a clear hint to use `&edit` when the external `patch` utility is not installed.
+- **LuaJIT `colo.state_set` / `colo.json_encode` scalar bug:** Fixed a GLib `JsonBuilder` assertion crash when storing bare strings/numbers/booleans via `colo.state_set()`.
+- **Custom pack creation API:** Fixed `POST /api/packs` rejecting persona fields when `Agent Coding` mode was active.
+
 ## [1.6.0] - 2026-12-16
 
 ### Added

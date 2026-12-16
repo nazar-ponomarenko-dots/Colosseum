@@ -544,7 +544,7 @@ static char *build_env_section_ex(const char *root_path, const ColoConfig *cfg,
     }
     g_string_append_printf(s, "os: %s\n", os_str);
     if (has_fs || has_exec) {
-        g_string_append_printf(s, "shell: bash\n");
+        g_string_append_printf(s, "shell: %s\n", tools_active_shell_desc());
         g_string_append_printf(s, "cwd: %s\n", root_path ? root_path : ".");
         g_string_append_printf(s, "project-root: %s\n", root_path ? root_path : ".");
         g_autofree char *tmp_norm = g_build_filename(g_get_tmp_dir(), "colosseum-scratch", NULL);

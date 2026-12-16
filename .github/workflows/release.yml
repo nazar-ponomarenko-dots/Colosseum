@@ -54,7 +54,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build pkg-config \
+            cmake ninja-build pkg-config patchelf \
             libglib2.0-dev libsqlite3-dev libcurl4-openssl-dev \
             libjson-glib-dev libcmark-dev libluajit-5.1-dev python3
 
@@ -116,20 +116,87 @@ jobs:
           ctest --test-dir build --output-on-failure
 
           STAGE="dist/colosseum-${TAG}-${TARGET}"
-          mkdir -p "${STAGE}"
+          mkdir -p "${STAGE}/lib"
           cmake --install build --prefix "${STAGE}"
+          if [ -f "${STAGE}/libopentui.so" ]; then
+            mv "${STAGE}/libopentui.so" "${STAGE}/lib/libopentui.so"
+          fi
 
-          # Bundle distro-version-sensitive libs (cmark, json-glib, luajit) alongside libopentui.so.
-          for pat in 'libcmark\.so' 'libjson-glib-1\.0\.so' 'libluajit-5\.1\.so'; do
-            line=$(ldd "${STAGE}/colo" | awk -v p="$pat" '$1 ~ p && $3 ~ /^\// {print $1, $3; exit}')
-            if [ -n "$line" ]; then
-              soname=$(awk '{print $1}' <<<"$line")
-              src=$(awk '{print $2}' <<<"$line")
-              cp -L "$src" "${STAGE}/${soname}"
-            fi
-          done
+          # Recursively bundle all non-glibc shared libraries into lib/ so colo runs on minimal/headless
+          # Linux systems without preinstalled libglib/libgobject/libcurl/libjson-glib/libluajit/libcmark.
+          python3 - "${STAGE}" <<'PY'
+          import os, re, shutil, stat, subprocess, sys
+
+          stage = os.path.abspath(sys.argv[1])
+          lib_dir = os.path.join(stage, "lib")
+          exe = os.path.join(stage, "colo")
+
+          # Core host glibc/kernel/dynamic-loader libraries that MUST match the host OS.
+          HOST_EXCLUDES = re.compile(
+              r"^(linux-vdso|linux-gate|ld-linux|ld64|libc|libm|libpthread|libdl|librt|"
+              r"libresolv|libutil|libnsl|libanl|libcrypt|libnss_|libgcc_s|libstdc\+\+)\.so(\.|$)"
+          )
+
+          def ldd_deps(path):
+              out = subprocess.check_output(["ldd", path], text=True)
+              deps = []
+              for line in out.splitlines():
+                  line = line.strip()
+                  if not line or "=>" not in line:
+                      continue
+                  left, right = line.split("=>", 1)
+                  soname = left.strip()
+                  right = right.strip()
+                  if right.startswith("not found"):
+                      raise RuntimeError(f"Unresolved library in {path}: {soname}")
+                  target = right.split(" (", 1)[0].strip()
+                  if target.startswith("/") and os.path.exists(target):
+                      deps.append((soname, target))
+              return deps
+
+          queue = [exe]
+          opentui = os.path.join(lib_dir, "libopentui.so")
+          if os.path.exists(opentui):
+              queue.append(opentui)
+          seen = set()
+
+          while queue:
+              cur = queue.pop(0)
+              if cur in seen:
+                  continue
+              seen.add(cur)
+              for soname, src in ldd_deps(cur):
+                  if HOST_EXCLUDES.match(soname):
+                      continue
+                  dst = os.path.join(lib_dir, soname)
+                  if not os.path.exists(dst):
+                      shutil.copy2(os.path.realpath(src), dst)
+                      st = os.stat(dst)
+                      os.chmod(dst, st.st_mode | stat.S_IWUSR)
+                      queue.append(dst)
+
+          # Patch RPATH ($ORIGIN) on colo and every bundled .so so no LD_LIBRARY_PATH is needed.
+          subprocess.check_call(["patchelf", "--force-rpath", "--set-rpath", "$ORIGIN/lib:$ORIGIN", exe])
+          for fn in sorted(os.listdir(lib_dir)):
+              full = os.path.join(lib_dir, fn)
+              if os.path.isfile(full):
+                  subprocess.check_call(["patchelf", "--force-rpath", "--set-rpath", "$ORIGIN", full])
+
+          # Verify every dependency of colo resolves either to our bundled lib/ or host glibc allowlist.
+          for soname, resolved in ldd_deps(exe):
+              if HOST_EXCLUDES.match(soname):
+                  continue
+              if not os.path.abspath(resolved).startswith(lib_dir + os.sep):
+                  raise RuntimeError(f"Unbundled Linux dependency left in colo: {soname} => {resolved}")
+          print(f"Bundled {len(os.listdir(lib_dir))} shared libraries into {lib_dir}")
+          PY
+
+          if [ -f /etc/ssl/certs/ca-certificates.crt ]; then
+            cp -L /etc/ssl/certs/ca-certificates.crt "${STAGE}/ca-bundle.crt"
+          fi
           cp README.md LICENSE "${STAGE}/"
           chmod +x "${STAGE}/colo"
+          ldd "${STAGE}/colo"
           "${STAGE}/colo" --version
           tar -C dist -czf "dist/colosseum-${TAG}-${TARGET}.tar.gz" "colosseum-${TAG}-${TARGET}"
 
@@ -290,22 +357,21 @@ jobs:
           # 1. Portable self-contained ZIP
           (cd dist && zip -r "colosseum-${TAG}-${TARGET}.zip" "colosseum-${TAG}-${TARGET}")
 
-          # 2. Lightweight Online Windows Setup Installer (.exe, ~250 KB, zero external DLLs)
-          VER="${TAG#v}"
+          # 2. Lightweight Version-Agnostic Online Windows Setup Installer (~350 KB, always installs latest release)
           mkdir -p build/installer
           windres packaging/windows/installer/installer.rc -O coff -o build/installer/installer.res
-          gcc -O2 -Wall -Wextra -municode -mwindows -DAPP_VERSION_RAW="${VER}" \
+          gcc -O2 -Wall -Wextra -municode -mwindows \
             packaging/windows/installer/installer.c build/installer/installer.res \
-            -o "dist/colosseum-${TAG}-${TARGET}-setup.exe" \
+            -o "dist/colosseum-${TARGET}-setup.exe" \
             -Wl,-Bstatic -lz -Wl,-Bdynamic \
             -lwinhttp -lbcrypt -lgdiplus -ldwmapi -lcomctl32 -lole32 -lshell32 -luuid -ladvapi32 -lgdi32 -luser32
           # Verify installer has zero MSYS2 DLL dependencies
-          if ldd "dist/colosseum-${TAG}-${TARGET}-setup.exe" | grep -qi '/ucrt64/'; then
+          if ldd "dist/colosseum-${TARGET}-setup.exe" | grep -qi '/ucrt64/'; then
             echo "Installer unexpectedly depends on MSYS2 DLLs!"
-            ldd "dist/colosseum-${TAG}-${TARGET}-setup.exe"
+            ldd "dist/colosseum-${TARGET}-setup.exe"
             exit 1
           fi
-          ls -lh "dist/colosseum-${TAG}-${TARGET}.zip" "dist/colosseum-${TAG}-${TARGET}-setup.exe"
+          ls -lh "dist/colosseum-${TAG}-${TARGET}.zip" "dist/colosseum-${TARGET}-setup.exe"
 
       - name: Upload release archive artifact
         uses: actions/upload-artifact@v4

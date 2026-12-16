@@ -1,16 +1,34 @@
 # Custom Themes Guide
 
-Colosseum Harness ships with 30 built-in color palettes and supports user-defined custom themes in **JSON** or **INI** format. Selecting a theme syncs automatically between the **Terminal TUI** (`/theme`) and the **Web UI** (**Themes Gallery**).
+Colosseum Harness ships with 30 built-in color palettes (**Vesper** is the default across both the Terminal TUI and Web UI) and supports user-defined custom themes in **JSON** or **INI** format. Selecting a theme writes its name to `<config>/theme` and syncs automatically between the **Terminal TUI** (`/theme`) and the **Web UI** (**Themes Gallery**).
 
 ---
 
-## 1. Where Custom Themes Live
+## 1. Where Custom Themes Live & How to Install Them
 
-Colosseum automatically scans two directories on startup and reload:
-1. **Global user themes:** `$XDG_CONFIG_HOME/colosseum/themes/` (Windows: `%LOCALAPPDATA%\colosseum\themes\` or `%APPDATA%\colosseum\themes\`)
-2. **Workspace themes:** `<workspace>/.colosseum/themes/`
+Colosseum automatically scans two directories on startup and reload (and saves the active theme name to `<config>/theme`):
 
-You can also create, visually edit, import, export, and delete custom themes directly in **Web UI → Themes → + Custom Theme / Import JSON**, or via the HTTP API (`GET /api/themes`, `POST /api/themes`, `GET /api/themes/:id/export`, `DELETE /api/themes/:id`).
+| Scope | Windows | Linux / macOS |
+| --- | --- | --- |
+| **Global user themes** | `%LOCALAPPDATA%\colosseum\themes\` | `~/.config/colosseum/themes/` (or `$XDG_CONFIG_HOME/colosseum/themes/`) |
+| **Workspace themes** | `<workspace>\.colosseum\themes\` | `<workspace>/.colosseum/themes/` |
+| **Active theme file** | `%LOCALAPPDATA%\colosseum\theme` | `~/.config/colosseum/theme` |
+
+### Installing a Theme File Manually
+
+```powershell
+# Windows (PowerShell)
+New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\colosseum\themes" | Out-Null
+Copy-Item .\examples\midnight-amber.json "$env:LOCALAPPDATA\colosseum\themes\"
+```
+
+```sh
+# Linux / macOS
+mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/colosseum/themes"
+cp ./examples/midnight-amber.json "${XDG_CONFIG_HOME:-$HOME/.config}/colosseum/themes/"
+```
+
+Then run `/theme` in the TUI or open **Web UI → Themes** (no restart needed in Web UI; restart or `/theme` picks up new disk files). You can also create, visually edit, import, export, and delete custom themes directly in **Web UI → Themes → + Custom Theme / Import JSON**, or via the HTTP API (`GET /api/themes`, `POST /api/themes`, `GET /api/themes/:id/export`, `DELETE /api/themes/:id`).
 
 ---
 

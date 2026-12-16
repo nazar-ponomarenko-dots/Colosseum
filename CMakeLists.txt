@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(Colosseum VERSION 1.6.0 LANGUAGES C)
+project(Colosseum VERSION 1.6.1 LANGUAGES C)
 set(CMAKE_C_STANDARD 23)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
@@ -97,8 +97,9 @@ if(APPLE)
     INSTALL_RPATH "@executable_path;@executable_path/lib")
 elseif(UNIX)
   set_target_properties(colo PROPERTIES
-    BUILD_RPATH "\$ORIGIN;${OPENTUI_ROOT}"
-    INSTALL_RPATH "\$ORIGIN")
+    BUILD_RPATH "\$ORIGIN;\$ORIGIN/lib;${OPENTUI_ROOT}"
+    INSTALL_RPATH "\$ORIGIN/lib:\$ORIGIN")
+  target_link_options(colo PRIVATE "LINKER:--disable-new-dtags")
 endif()
 
 add_custom_command(TARGET colo POST_BUILD

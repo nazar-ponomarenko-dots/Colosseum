@@ -8,12 +8,16 @@
 
 Colosseum supports four top-level operating modes, switchable from CLI (`colo mode` / `--mode`), TUI (`/mode`), Web UI (**Packs Studio → Agent Mode & Personas**), or HTTP API (`PATCH /api/profile`):
 
-| Mode | Purpose | `&` Protocol | Built-in Packs |
+| Mode | Purpose | `&` Protocol | Built-in Packs & Prompt Editing |
 | --- | --- | --- | --- |
-| **`agent-coding`** *(default)* | Software engineering agent | Enabled | `core`, `fs`, `exec`, `web`, `vision`, `subagents`, `skills`, `mcp` |
-| **`chat`** | Pure LLM chat with any system prompt | **Disabled (0 overhead)** | None |
-| **`custom`** | Full manual control over packs, commands, identity & prompt | Enabled | User-selected |
-| **`<persona>`** | Installed Persona addon (e.g. `crypto-trader`, `news-reporter`) | Enabled | Defined by the persona |
+| **`agent-coding`** *(default)* | Software engineering agent | Enabled | **Preset (locked):** `core`, `fs`, `exec`, `web`, `vision`, `subagents`, `skills`, `mcp` |
+| **`chat`** | Pure LLM chat with any system prompt | **Disabled (0 overhead)** | None; edit verbatim `system_prompt` only |
+| **`custom`** | Full manual control over packs, commands, identity & prompt | Enabled | **Unlocked:** toggle any pack, any individual `&command`, identity, and prompt |
+| **`<persona>`** | Installed Persona addon (e.g. `crypto-trader`, `news-reporter`) | Enabled | **Managed by persona file** (edit the `.lua`/`.ini` addon or switch to `custom`) |
+
+> Built-in presets (`agent-coding` and installed personas) cannot have their built-in packs, commands, or prompt mutated in place — switching to **`custom`** unlocks every pack toggle, every `&command` chip, agent identity, and system prompt (and persists changes to `<config>/config.ini`).
+
+> **Built-in modes are read-only.** `agent-coding`, `chat` and personas have a fixed set of packs, commands, identity and prompt (only `chat` lets you edit its system prompt). To change packs, individual commands (`&status`, `&ask`, …), identity or the prompt, switch to **`custom`** first. The Web UI hides the editor and locks the toggles in built-in modes, and the API answers `403` for such edits.
 
 ### Switching Modes
 
@@ -173,6 +177,7 @@ How multi-week autonomy works under the hood:
 
 ## Next Guides
 
-- **[Addons, Packs, Skills & Vision Tools Guide](addons.md)** — Build LuaJIT/INI addons, Personas, bundled skills, scriptless `event` commands, and custom image-returning commands (like `&look`).
-- **[Custom Themes Guide](themes.md)** — Create and share custom 19-token palettes synced across TUI and Web UI.
-- **[Examples Directory](../examples/)** — Ready-to-install Personas, vision addons, and themes.
+- **[Addons, Packs & Personas Reference](addons.md)** — Exact file paths, installation commands, INI/Lua schemas, `exec`/`webhook`/`lua`/`event` handlers, stateful `watch(ctx)`, and custom vision commands (like `&look`).
+- **[Skills Guide](skills.md)** — Where `.md` and addon-bundled skills live and how the model loads them on demand via `&skill`.
+- **[Custom Themes Guide](themes.md)** — Exact directories, 19 color tokens, JSON/INI formats, and Vesper default setup across TUI and Web UI.
+- **[Examples Directory](../examples/)** — Ready-to-install Personas (`crypto-trader.lua`, `news-reporter.lua`), custom vision command (`chart-vision.lua`), and custom theme (`midnight-amber.json`).

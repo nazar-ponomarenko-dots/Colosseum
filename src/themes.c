@@ -814,7 +814,8 @@ int theme_load_or(int fallback) {
 }
 
 int theme_load(void) {
-    return theme_load_or(0);
+    int def = theme_find("vesper");
+    return theme_load_or(def >= 0 ? def : 0);
 }
 
 bool theme_save(int index, GError **error) {

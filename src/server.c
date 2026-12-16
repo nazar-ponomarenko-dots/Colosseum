@@ -1980,6 +1980,21 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
                 }
             }
         }
+        bool edits_prompt = json_object_has_member(obj, "agent_name") || json_object_has_member(obj, "role_description") ||
+                            json_object_has_member(obj, "role") || json_object_has_member(obj, "system_prompt") ||
+                            json_object_has_member(obj, "replace_system_prompt") || json_object_has_member(obj, "replace_prompt") ||
+                            json_object_has_member(obj, "enable_status") || json_object_has_member(obj, "enable_say") ||
+                            json_object_has_member(obj, "require_final_say") || json_object_has_member(obj, "enable_plan") ||
+                            json_object_has_member(obj, "enable_todo") || json_object_has_member(obj, "enable_ask") ||
+                            json_object_has_member(obj, "enable_scratch");
+        bool editable = srv->prof->plain_chat || g_str_equal(srv->prof->active_mode, "custom");
+        if (edits_prompt && !editable) {
+            g_mutex_unlock(&srv->lock);
+            g_object_unref(parser);
+            send_json_error(srv, fd, 403,
+                            "Built-in mode is read-only. Switch to Custom (or Chat for the system prompt) to edit identity and prompt.");
+            return;
+        }
         const char *aname = jstr(obj, "agent_name");
         const char *arole = jstr(obj, "role_description");
         if (!arole) {
@@ -2695,12 +2710,45 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
                 send_json_error(srv, fd, 404, "Pack not found");
                 return;
             }
+            // Built-in modes (Agent Coding, Chat, personas) own their pack/command selection.
+            // Only Custom mode may toggle built-in packs and commands.
+            if (pk->builtin && srv->prof->active_mode && !g_str_equal(srv->prof->active_mode, "custom")) {
+                g_mutex_unlock(&srv->lock);
+                g_object_unref(parser);
+                send_json_error(srv, fd, 403,
+                                "Built-in mode is read-only. Switch to Custom mode to change packs and commands.");
+                return;
+            }
             if (cmd_name && *cmd_name) {
                 if (g_str_equal(cmd_name, "report")) {
                     // &report is automatically enabled for subagents (depth >= 1) and intentionally
                     // kept off for the depth-0 main agent (which replies with &say).
                 } else {
                     profile_set_command_enabled(srv->prof, cmd_name, want_en);
+                    if (pk->builtin) {
+                        // Persist built-in command overrides in Custom mode across restarts.
+                        g_autoptr(GString) dis = g_string_new(NULL);
+                        g_autoptr(GString) ena = g_string_new(NULL);
+                        for (guint ci = 0; srv->prof->commands && ci < srv->prof->commands->len;
+                             ci++) {
+                            const CommandSpec *cs = srv->prof->commands->pdata[ci];
+                            if (cs->custom || g_str_equal(cs->name, "end") ||
+                                g_str_equal(cs->name, "report")) {
+                                continue;
+                            }
+                            PackInfo *cpk = profile_find_pack(srv->prof, cs->pack_name);
+                            bool pack_on = cpk ? cpk->enabled : true;
+                            if (pack_on && !cs->enabled && !g_str_equal(cs->name, "patch")) {
+                                g_string_append_printf(dis, "%s%s", dis->len ? "," : "", cs->name);
+                            } else if ((!pack_on || g_str_equal(cs->name, "patch")) &&
+                                       cs->enabled) {
+                                g_string_append_printf(ena, "%s%s", ena->len ? "," : "", cs->name);
+                            }
+                        }
+                        config_set_disabled_commands(srv->cfg, dis->str);
+                        config_set_enabled_commands(srv->cfg, ena->str);
+                        config_save(srv->cfg, NULL);
+                    }
                 }
             } else {
                 bool next_en = has_en ? want_en : !pk->enabled;
@@ -3547,6 +3595,15 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             return;
         }
         if (g_str_equal(m, "POST") && g_str_equal(sub, "/undo")) {
+            int req_turn = 0;
+            if (req->body && req->body_len > 0) {
+                JsonParser *up = NULL;
+                JsonObject *uo = parse_json_obj(req->body, req->body_len, &up);
+                if (uo) {
+                    req_turn = (int)jint(uo, "turn", 0);
+                }
+                g_clear_object(&up);
+            }
             g_mutex_lock(&srv->lock);
             if (srv->busy) {
                 g_mutex_unlock(&srv->lock);
@@ -3556,7 +3613,8 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             g_autofree char *prompt_restored = NULL;
             g_autoptr(GPtrArray) entries = NULL;
             int turns_removed = 0;
-            bool ok = session_undo_turn(srv->session, &prompt_restored, &entries, &turns_removed);
+            bool ok = session_undo_from_turn(srv->session, req_turn, &prompt_restored, &entries,
+                                             &turns_removed);
             int files_changed = 0;
             if (ok && entries && entries->len > 0) {
                 undo_restore_entries(srv->session->path, entries, NULL, &files_changed);

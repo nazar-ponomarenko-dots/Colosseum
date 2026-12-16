@@ -7,6 +7,8 @@
 #include <time.h>
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 #define RETRY_AFTER_MAX_MS 120000
@@ -39,6 +41,44 @@ void llm_configure_curl_ssl(void *curl_handle) {
     }
     if (ca_path) {
         curl_easy_setopt(curl, CURLOPT_CAINFO, ca_path);
+    }
+#else
+    if (!g_getenv("CURL_CA_BUNDLE") && !g_getenv("SSL_CERT_FILE")) {
+        static gsize ca_once = 0;
+        static char *ca_path = NULL;
+        if (g_once_init_enter(&ca_once)) {
+            static const char *const sys_cas[] = {
+                "/etc/ssl/certs/ca-certificates.crt",
+                "/etc/pki/tls/certs/ca-bundle.crt",
+                "/etc/ssl/ca-bundle.pem",
+                "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+                "/etc/ssl/cert.pem",
+            };
+            for (size_t i = 0; i < G_N_ELEMENTS(sys_cas); i++) {
+                if (g_file_test(sys_cas[i], G_FILE_TEST_IS_REGULAR)) {
+                    ca_path = g_strdup(sys_cas[i]);
+                    break;
+                }
+            }
+#ifdef __linux__
+            if (!ca_path) {
+                char buf[4096];
+                ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
+                if (n > 0) {
+                    buf[n] = '\0';
+                    g_autofree char *dir = g_path_get_dirname(buf);
+                    g_autofree char *cand = g_build_filename(dir, "ca-bundle.crt", NULL);
+                    if (g_file_test(cand, G_FILE_TEST_IS_REGULAR)) {
+                        ca_path = g_steal_pointer(&cand);
+                    }
+                }
+            }
+#endif
+            g_once_init_leave(&ca_once, 1);
+        }
+        if (ca_path) {
+            curl_easy_setopt(curl, CURLOPT_CAINFO, ca_path);
+        }
     }
 #endif
 }

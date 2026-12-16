@@ -1,243 +1,304 @@
-# Addons, Packs, Skills & Custom Vision Commands
+# Addons (Packs & Personas) — Complete Reference
 
-Colosseum Harness is extensible through **Packs & Personas** (`.lua`, `.ini`, or folder addons) and **Skills** (`.md` or addon-bundled knowledge modules).
+An **addon** is one file (or folder) that adds commands (`&name ...`) the model can call, and optionally turns Colosseum into a different agent (a *persona*). Addons come in three formats:
 
-Pack search locations (loaded in order):
-1. Global: `$XDG_CONFIG_HOME/colosseum/packs/` (Windows: `%LOCALAPPDATA%\colosseum\packs\` or `%APPDATA%\colosseum\packs\`)
-2. Workspace: `<workspace>/.colosseum/packs/`
+| Format | File | Needs a script? | Best for |
+| --- | --- | --- | --- |
+| **INI** | `name.ini` | No | Shell one-liners, webhooks, fixed replies, small skills |
+| **Lua** | `name.lua` | Yes (LuaJIT, built in, nothing to install) | HTTP APIs, JSON, state, images, watchers |
+| **Folder** | `name/pack.lua` or `name/pack.ini` (+ helper `.lua` files) | Optional | Bigger addons split across files |
 
-Install any addon with one command or drag-and-drop in **Web UI → Packs Studio → Install Lua / INI Addon**:
-```bash
-colo pack install ./my-addon.lua
-colo pack install ./my-addon-folder/          # folder containing pack.lua or pack.ini
+---
+
+## 1. Where files go
+
+`<config>` and `<state>` depend on your OS (the `XDG_CONFIG_HOME` / `XDG_STATE_HOME` environment variables override them on every OS):
+
+| | Windows | Linux | macOS |
+| --- | --- | --- | --- |
+| `<config>` | `%LOCALAPPDATA%\colosseum` (e.g. `C:\Users\You\AppData\Local\colosseum`) | `~/.config/colosseum` | `~/.config/colosseum` |
+| `<state>` | `%LOCALAPPDATA%\colosseum` | `~/.local/state/colosseum` | `~/.local/state/colosseum` |
+
+| What | Global (all projects) | Per project (only this workspace) |
+| --- | --- | --- |
+| Addons (`.ini` / `.lua` / folder) | `<config>/packs/` | `<workspace>/.colosseum/packs/` |
+| Themes (`.json` / `.ini`) | `<config>/themes/` | `<workspace>/.colosseum/themes/` |
+| Skills (`.md`) | — (ship them inside an addon, see §6) | `<workspace>/.colosseum/skills/` |
+| Settings (providers, mode, prompt) | `<config>/config.ini` | — |
+| Addon state (`colo.state_get/set`) | `<state>/pack-state/<addon>.json` | — |
+| Session history (SQLite) | `<state>/<hash>.sqlite3` | — |
+| Undo snapshots | `<state>/undo/` | — |
+| Temporary output / background jobs | OS temp dir (`colosseum-run`, `colosseum-out`) | — |
+
+Nothing is ever written to your Desktop or to a project folder unless **you** create a project-level `.colosseum/` yourself (or the agent's scratch/sketchpad feature does in the workspace).
+
+Loading order: global first, then workspace. Keep addon names unique across both folders.
+
+### Install, list, remove (CLI)
+
+```sh
+colo pack install ./weather.lua              # copy to <config>/packs/
+colo pack install ./weather.ini
+colo pack install ./my-addon-folder/         # folder that contains pack.lua or pack.ini
 colo pack install https://example.com/bot.lua
-colo pack install ./my-addon.lua --workspace  # scope to current project only
-colo pack list
-colo pack remove my-addon
+colo pack install ./weather.lua --workspace  # copy to <workspace>/.colosseum/packs/ instead
+colo pack list                               # built-in + custom packs and whether they are on
+colo pack remove weather
 ```
+
+You can also just **drop the file into the folder from the table above by hand** — it is picked up on the next start (WebUI: Packs Studio ? *Reload Disk*). Or use **Web UI → Packs Studio → Install Lua / INI Addon** (file upload) / **+ New Custom Pack** (form).
+
+To try an addon without installing it: `colo --pack-file ./weather.lua --print-prompt` (prints the prompt the model would get) or `colo --pack-dir ./my-packs`.
 
 ---
 
-## 1. Anatomy of a LuaJIT Addon (`.lua`)
+## 2. How the model uses a command
 
-A `.lua` addon returns a manifest table. Colosseum runs it inside an embedded **LuaJIT** sandbox with a per-command timeout watchdog and the built-in `colo` host library.
+1. The system prompt lists every enabled command with its `signature` and `description`.
+2. The model writes a block, for example:
+   ```
+   &weather Berlin
+   &end
+   ```
+   Line 1 is `&<name> <header argument>`. Lines after it, up to `&end`, are the **body** (only if the command has `body = true`).
+3. Colosseum finds the command, runs its handler, and returns the result in the next message:
+   - success → `§out` block with the text,
+   - failure → `§err` block with the error text.
+4. The model reads the result and continues.
 
-```lua
-return {
-  name = "mytools",
-  description = "Short description shown in Packs Studio",
-  enabled = true,
-  instructions = "Optional guidance appended to the system prompt while enabled.",
-
-  commands = {
-    hello = {
-      signature = "&hello <name>",
-      description = "Greet someone by name.",
-      header = true,
-      body = false,
-      timeout = 15,
-      run = function(ctx)
-        if ctx.arg == "" then
-          return colo.err("missing <name>")
-        end
-        return colo.ok("Hello, " .. ctx.arg .. "!")
-      end
-    }
-  }
-}
-```
-
-### The `ctx` Table
-Every `run(ctx)` handler receives:
-- `ctx.command` — command name without `&`
-- `ctx.pack` — parent pack name
-- `ctx.arg` — header arguments after `&<cmd>`
-- `ctx.body` — multiline body (empty string if none)
-- `ctx.root` — active workspace directory
-
-### The `colo.*` Host Library
-
-| Function | Description |
-| --- | --- |
-| `colo.ok(msg)` | Return `{ ok = true, output = msg }` (`§out`) |
-| `colo.err(msg)` | Return `{ ok = false, output = msg }` (`§err`) |
-| `colo.http(method, url, body, headers)` | Perform HTTP(S) request (`libcurl`). Returns `{ ok, status, body, error }`. |
-| `colo.json_encode(tbl)` / `colo.json_decode(str)` | Fast native JSON encode/decode. |
-| `colo.state_get(key)` / `colo.state_set(key, val)` | Persistent per-addon JSON key/value store in user state dir (never pollutes workspace/Desktop). |
-| `colo.attach_image(path_or_url, detail)` | Attach a PNG/JPEG/GIF/WebP file, `https://` URL, or `data:image/...` URI to the LLM's next visual turn! |
-| `colo.attach_image_bytes(bytes, mime, detail)` | Attach raw binary image bytes (e.g. from `colo.http().body`) directly to the LLM's vision context with zero disk I/O! |
-| `colo.read(path)` / `colo.write(path, data)` | Read/write files (relative to `ctx.root`, `~/`, or absolute). |
-| `colo.exists(path)` / `colo.list_dir(path)` | Check existence or list directory entries. |
-| `colo.exec(cmd)` | Run a local command; returns `{ ok, exit_code, output, stdout, stderr }`. |
-| `colo.env(name)` | Read an environment variable (e.g. API keys like `BINANCE_API_KEY`). |
-
-Folder addons (`<dir>/pack.lua`) automatically have `<dir>/?.lua` added to `package.path`, so you can `require("helpers")` cleanly.
+Rules:
+- **Command name**: lowercase letters, digits, `_` and `-` (a "slug"). Must not collide with a built-in command (`read`, `bash`, `say`, …).
+- `header = true` means the first line may carry an argument (`ctx.arg` / `$COLO_ARG`). `body = true` means a multi-line body is allowed (`ctx.body` / stdin).
+- If one command in a batch fails, later commands that could do damage on stale assumptions are skipped (e.g. after a failed `&edit` the following `&bash`/`&edit` are not run; read-only commands still run).
+- Long output is shortened (about 200 lines / 32 000 characters) and the full text is saved to a temp file whose path the model gets.
+- Result text is escaped so a command cannot forge `§out`/`§err` markers.
 
 ---
 
-## 2. Tutorial: Creating a Custom Vision Command (Like `&look`)
+## 3. INI addon reference
 
-Want to build your own visual inspection command — for example `&chart BTCUSDT 15m` (fetches a live candlestick chart PNG), `&cam front-door` (grabs an IP camera JPEG), or `&ui_shot` (renders a screenshot and hands it to the multimodal model)?
+File: `weather.ini`
 
-Colosseum feeds any image attached during tool execution straight into the LLM's next multimodal message — **identical to built-in `&look`**. There are **four ways** to attach images from custom commands:
-
-### Method A: Attach raw HTTP image bytes (zero temporary files!)
-```lua
-commands = {
-  chart = {
-    signature = "&chart <symbol> [interval]",
-    description = "Fetch a live chart PNG and show it directly to the model for visual analysis.",
-    header = true,
-    body = false,
-    run = function(ctx)
-      local url = "https://example.com/charts/" .. ctx.arg .. ".png"
-      local res = colo.http("GET", url)
-      if not res.ok then
-        return colo.err("chart fetch failed: HTTP " .. tostring(res.status))
-      end
-      local ok, err = colo.attach_image_bytes(res.body, "image/png", "high")
-      if not ok then
-        return colo.err(err or "failed to attach chart image")
-      end
-      return colo.ok("Attached chart image for " .. ctx.arg .. " (inspect visually).")
-    end
-  }
-}
-```
-
-### Method B: Attach a local file path, `https://` URL, or `data:` URI
-```lua
-local ok, err = colo.attach_image("captures/frame.jpg", "high") -- or "low"
-```
-
-### Method C: Declarative `images` array in return table
-```lua
-return {
-  ok = true,
-  output = "Captured 2 frames for comparison.",
-  images = {
-    { path = "captures/before.png", detail = "high" },
-    { url = "https://example.com/after.png", detail = "high" },
-  }
-}
-```
-
-### Method D: From an HTTP Webhook handler (Python / Node / Go / Rust)
-A `webhook` command can return JSON with an `"images"` array:
-```json
-{
-  "ok": true,
-  "output": "Fetched live security camera frame.",
-  "images": [
-    { "url": "data:image/jpeg;base64,/9j/4AAQ...", "detail": "high" }
-  ]
-}
-```
-
-See the complete runnable example in [`examples/chart-vision.lua`](../examples/chart-vision.lua).
-
----
-
-## 3. Scriptless / Declarative Commands (No Scripts Needed!)
-
-Not every command needs Lua, shell, or a server. Sometimes you simply want structured actions logged into the session transcript and streamed over SSE (e.g. a trade journal entry, a news draft publication, or a structured signal):
-
-**In Lua (just omit `run` or set `handler = "event"`):**
-```lua
-trade_journal = {
-  signature = "&trade_journal <symbol> <bias>",
-  description = "Body: concise thesis and invalidation level. Records structured entry.",
-  handler = "event",
-  reply = "Journal entry recorded.",
-  header = true,
-  body = true,
-}
-```
-
-**In INI (`~/.config/colosseum/packs/journal.ini`):**
 ```ini
 [pack]
-name = journal
-description = Structured note-taking without scripts
-enabled = true
+name = weather                       ; required, slug, must match the file's purpose
+description = Weather lookup         ; shown in Packs Studio and `colo pack list`
+enabled = true                       ; false = installed but off
+instructions = Use &weather before answering weather questions.   ; appended to the system prompt while enabled
+
+[command.weather]
+signature = &weather <city>          ; what the model sees
+description = Current weather for a city.
+header = true                        ; first line carries an argument
+body = false                         ; no multi-line body
+timeout = 20                         ; seconds, 1..600, default 30
+exec = curl -s "wttr.in/$COLO_ARG?format=3"
+
+[command.ping]
+signature = &ping
+description = Check the service.
+webhook = https://example.com/hook   ; POST JSON, see §4
 
 [command.note]
 signature = &note <topic>
-description = Body: structured note to record in the session log.
+description = Body: text to record.
 header = true
 body = true
-handler = event
+handler = event                      ; no script, see §5
 reply = Note recorded.
 ```
 
-You can also create scriptless `event` commands directly in **Web UI → Packs Studio → + New Custom Pack → Handler Type: `event (no script)`**.
+### `[pack]` keys
 
----
-
-## 4. All 5 Custom Command Handler Types
-
-| Handler | When to use |
+| Key | Meaning |
 | --- | --- |
-| **`lua`** | Fast, cross-platform embedded LuaJIT scripts (HTTP, JSON, state, vision images, zero external deps). |
-| **`event`** | Scriptless declarative commands — records payload & returns immediate `ok` confirmation. |
-| **`webhook`** | Delegate tool execution to any HTTP service (`POST` JSON `{command, pack, argument, body, root}`; accepts `{ok, output, images}`). |
-| **`exec`** | Run any local shell command (`COLO_CMD`, `COLO_PACK`, `COLO_ARG`, `COLO_ROOT` env vars + body on stdin). |
-| **`external`** | Pause tool execution and emit SSE `external_tool_call`; your host app resolves it via `POST /api/tool-calls/:id`. |
+| `name`, `description`, `instructions`, `enabled` | As above. |
+| `persona` | `true` makes this a persona (see §7). |
+| `agent_name`, `role` | Identity written into the prompt (persona). |
+| `system_prompt`, `replace_prompt` | Custom prompt text; `replace_prompt = true` replaces the coding intro instead of appending (persona). |
+| `packs` | Comma list of built-in packs to keep on, e.g. `web,skills` (persona). |
+| `enable`, `disable` | Comma lists of individual commands to force on/off, e.g. `disable = status,ask,plan,todo` (persona). |
+| `scratch` | `true/false`: scratch/sketchpad feature (persona). |
+| `wake_interval`, `wake_prompt` | Seconds between automatic wake-ups, and the message sent (persona; used by `colo daemon` and `colo serve`). |
+
+### `[command.<name>]` keys
+
+| Key | Meaning |
+| --- | --- |
+| `signature`, `description` | Shown to the model. Required. |
+| `header`, `body` | Booleans, see §2. |
+| `timeout` | Seconds, 1–600, default 30. |
+| `exec` | Shell command. See below. |
+| `webhook` | `http(s)://` URL. See §4. |
+| `lua` | Inline Lua code. Globals: `ctx`, `colo`. Return `colo.ok(...)`/`colo.err(...)` or a string. |
+| `lua_file` | **Absolute** path to a `.lua` script that returns `function(ctx) ... end` (or runs with the global `ctx`). |
+| `handler` | Optional explicit kind: `exec`, `webhook`, `lua`, `event`. Inferred from the keys above when omitted. |
+| `reply` | Fixed answer text for `handler = event`. |
+| `enabled` | `false` hides just this command. |
+
+### `exec` handlers — exactly what happens
+
+- Runs through `bash -c "<your text>"` (on Windows: Git-for-Windows/MSYS bash if found, else `cmd.exe /C`). Working directory = the workspace.
+- Body (if any) is sent on **stdin**.
+- Environment: your normal environment **minus the LLM provider keys** (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `COLOSSEUM_API_KEY`). Your own variables (e.g. `BINANCE_API_KEY`) **are** passed through, plus `COLO_CMD` (command name), `COLO_PACK` (addon name), `COLO_ARG` (header argument), `COLO_ROOT` (workspace path), `CI=1`, `TERM=dumb`, `PAGER=cat`, `GIT_TERMINAL_PROMPT=0`.
+- **Always quote `$COLO_ARG`** (`"$COLO_ARG"`): the model controls its value.
+- stdout + stderr are captured together. Exit code `0` → `§out` (`<name>\n<output>`, or `<name> ok` when empty). Non-zero → `§err` (`<name> exit=N\n<output>`). Time limit exceeded → `§err <name> timeout: exceeded Ns`.
 
 ---
 
-## 5. Building Personas (Reshaping the Entire Harness)
+## 4. Webhook handlers
 
-Any `.lua` or `.ini` addon can declare `persona = true` to become a first-class selectable Mode alongside `Agent Coding`, `Chat`, and `Custom`.
+`webhook = https://host/path` makes Colosseum `POST` this JSON (`Content-Type: application/json`):
 
-A Persona automatically manages:
-- `agent_name` and `role`
-- `system_prompt` and `replace_prompt = true` (replaces coding harness framing completely!)
-- `packs` — exact list of built-in packs to keep ON (`{ "web", "skills" }` turns `fs`, `exec`, `subagents`, `vision`, `mcp` OFF automatically!)
-- `enable` / `disable` — fine-grained command overrides (e.g. keep `&timer` + `&wait` ON while `exec` is OFF, and turn `&status`, `&ask`, `&plan`, `&todo` OFF!)
-- `scratch = false` — removes `.colosseum/` scratch notes from the prompt
-- `skills` — bundles domain skills directly inside the addon
-- `wake_interval` / `wake_prompt` — default periodic schedule for `colo daemon` / `colo serve`
-- `watch_interval` + `watch = function(ctx) ... end` — zero-token background event trigger!
-
-> Note: Installing a `persona = true` addon does **not** hijack your default coding session — it registers as an available mode that you activate with `colo mode <name>`, `colo daemon --mode <name>`, `/mode <name>`, or clicking its card in **Packs Studio**.
-
-See complete real-world personas in:
-- [`examples/crypto-trader.lua`](../examples/crypto-trader.lua) — Autonomous crypto trading bot with price `watch()`, live chart vision (`&chart`), risk-management skill, and scriptless `&trade_journal`.
-- [`examples/news-reporter.lua`](../examples/news-reporter.lua) — Autonomous news desk reporter with web research, editorial style skill, and scriptless `&publish_brief`.
-
----
-
-## 6. Skills (Workspace & Addon-Bundled)
-
-Skills are concise Markdown playbooks listed in `§env` and loaded on demand via `&skill <name>` (zero prompt bloat until needed).
-
-### Workspace Skills
-Drop any `.md` file into `<workspace>/.colosseum/skills/<name>.md`:
-```markdown
-# Deployment checklist
-Always run `ctest` before building release artifacts...
+```json
+{"command":"ping","pack":"weather","argument":"Berlin","body":"","root":"/path/to/workspace"}
 ```
-The first line becomes the short summary shown in `§env`.
 
-### Addon-Bundled Skills (Lua)
+Your server answers with either plain text (HTTP 2xx = success, other = error), or JSON:
+
+```json
+{"ok": true, "output": "text for the model", "images": ["https://…/chart.png", "data:image/png;base64,…", {"url": "https://…", "detail": "high"}]}
+```
+
+- `ok` (optional, overrides the HTTP status), `output` or `error` (text for the model).
+- `images` (optional, max 4): attached to the model's **next** turn exactly like `&look` (see §8).
+
+---
+
+## 5. Scriptless `event` commands
+
+`handler = event` runs **nothing**. Colosseum records the call (argument + body) in the session log and answers with `reply`. Use it for "notebook"-style commands: `&trade_journal`, `&publish_brief`, `&note`. Your external tools can read the session via the HTTP API. In Lua addons write `handler = 'event'` and `reply = '…'` inside the command table.
+
+---
+
+## 6. Lua addon reference
+
+File: `weather.lua` — returns one table.
+
 ```lua
-skills = {
-  ["risk-management"] = {
-    summary = "Position sizing, stop-loss placement, and max drawdown rules",
-    body = "# Risk Management\n- Never risk more than 1.5% equity per trade.\n..."
+return {
+  name = "weather",
+  description = "Weather lookup",
+  enabled = true,
+  instructions = "Use &weather before answering weather questions.",
+
+  commands = {
+    weather = {
+      signature = "&weather <city>",
+      description = "Current weather for a city.",
+      header = true, body = false, timeout = 20,
+      run = function(ctx)
+        if ctx.arg == "" then return colo.err("missing <city>") end
+        local r = colo.http("GET", "https://wttr.in/" .. ctx.arg .. "?format=3")
+        if not r.ok then return colo.err(r.error or ("HTTP " .. r.status)) end
+        return colo.ok(r.body)
+      end,
+    },
   },
-  -- Or load from a sibling file inside a folder addon:
-  ["playbook"] = {
-    summary = "Execution playbook",
-    file = "skills/playbook.md"
-  }
 }
 ```
 
-### Addon-Bundled Skills (INI)
-```ini
-[skill.editorial-style]
-summary = Concise wire-service reporting guidelines
-body = Lead with verified facts, cite primary sources, avoid speculation.
+### `ctx` (argument of every `run`)
+
+| Field | Meaning |
+| --- | --- |
+| `ctx.command` | Command name (no `&`). |
+| `ctx.pack` | Addon name. |
+| `ctx.arg` | Header argument (string, `""` if none). |
+| `ctx.body` | Body text (`""` if none). |
+| `ctx.root` | Workspace path. |
+
+### What `run` may return
+
+| Return | Result |
+| --- | --- |
+| `colo.ok("text")` | Success, `§out`. |
+| `colo.err("text")` | Failure, `§err`. |
+| a plain string | Success. |
+| `{ ok = true, output = "…", images = { "path-or-url", … } }` | Success with images (see §8). |
+| `nil` | Success with empty output. |
+| A runtime error / timeout | `§err lua error: …` / `timeout`. Default timeout 30 s, set per command with `timeout` (1–600). |
+
+### The `colo` library
+
+| Function | Description |
+| --- | --- |
+| `colo.ok(s)`, `colo.err(s)` | Build a result. |
+| `colo.http(method, url, body, headers)` | HTTP(S) request. Returns `{ ok=bool, status=int, body=string, error=string }`. `headers` is a table `{["Authorization"]="Bearer …"}`. 25 s limit. |
+| `colo.json_encode(v)` / `colo.json_decode(s)` | Any Lua value ⇄ JSON (scalars, arrays, objects). |
+| `colo.read(path)` | File contents, or `nil, err`. |
+| `colo.write(path, data)` | Write file (creates parent folders), `true` or `nil, err`. |
+| `colo.exists(path)`, `colo.list_dir(path)` | Check / list. |
+| `colo.exec(cmd)` | Run a shell command; `{ ok, exit_code, output, stdout, stderr }`. |
+| `colo.env(name)` | Environment variable or `nil`. Put API keys here, **not** in the addon file. |
+| `colo.state_get(key)` / `colo.state_set(key, value)` | Persistent per-addon storage (any JSON value, `nil` deletes). Survives restarts. |
+| `colo.attach_image(path_or_url, detail)` | Show an image to the model next turn (§8). |
+| `colo.attach_image_bytes(bytes, mime, detail)` | Same with raw bytes (e.g. `colo.http(...).body`). |
+
+Paths: relative → workspace; `~/` → home; absolute as is. Folder addons can `require("helper")` for `helper.lua` next to `pack.lua`.
+
+### Bundled skills
+
+```lua
+skills = { ["risk-rules"] = "Never risk more than 1% per trade." }
 ```
+The model sees the skill name in its environment and loads it with `&skill risk-rules`. (Workspace `.md` skills are covered in [skills.md](skills.md).)
+
+---
+
+## 7. Personas
+
+A persona is an addon with `persona = true`. Selecting it (`colo --mode <name>`, `/mode <name>`, WebUI → Packs Studio → mode cards) **re-configures the whole harness**: identity, prompt, which built-in packs and commands are on.
+
+```lua
+return {
+  name = "trader", persona = true,
+  agent_name = "Trader", role = "autonomous trading assistant",
+  system_prompt = "You are Trader. …",
+  replace_prompt = true,                 -- replace the coding intro instead of appending
+  packs = { "web", "skills" },           -- built-in packs to keep (everything else off)
+  enable = { "timer", "wait", "say", "final" },
+  disable = { "status", "ask", "plan", "todo" },
+  scratch = false,
+  wake_interval = 900,                   -- seconds; daemon/server wakes the agent
+  wake_prompt = "Periodic check: …",
+  watch_interval = 30,                   -- seconds between watch() runs (default 30)
+  watch = function(ctx) … end,           -- zero-token check, see below
+  skills = { … },
+  commands = { … },
+}
+```
+
+**`watch(ctx)`** runs on a timer **without calling the model** (zero tokens). Return a string to wake the agent with that text ("BTC moved 2%"); return `nil` to stay silent. `ctx` has `pack`, `root`, `now`. Use `colo.state_get/set` to remember values between runs. Only runs under `colo daemon` / `colo serve`.
+
+Complete runnable personas: [`examples/crypto-trader.lua`](../examples/crypto-trader.lua), [`examples/news-reporter.lua`](../examples/news-reporter.lua).
+
+---
+
+## 8. Images: building your own `&look`
+
+Any Lua command or webhook can hand images to the model:
+
+```lua
+-- examples/chart-vision.lua
+return { name = "chart-vision", commands = { snapshot = {
+  signature = "&snapshot <url-or-path>", description = "Show an image to the model.",
+  header = true, run = function(ctx)
+    colo.attach_image(ctx.arg, "auto")      -- file path, https:// URL or data:image/...;base64,…
+    return colo.ok("image attached")
+  end } } }
+```
+
+- Accepted: PNG, JPEG, GIF, WebP. Max 4 images per command. `detail`: `low`, `high`, `auto`.
+- The image is added to the **next** model turn (so the model sees it right after the tool result).
+- The model must support vision, and the vision pack should be on (it is in Agent Coding).
+
+---
+
+## 9. Enable / disable / troubleshoot
+
+- `enabled = false` in the file, or toggle in **Packs Studio**, or `colo --disable-pack weather`.
+- `colo --pack-file weather.lua --print-prompt` shows whether the command is in the prompt. If it is missing: bad `name`, `enabled=false`, a slug error in the command name, or a Lua syntax error (the error is printed on startup).
+- Lua errors appear as `§err lua error: <file>:<line>: <message>` in the chat.
+- Webhook failures: `§err <name> webhook network: …` (DNS/TLS/timeouts) or the HTTP status.
+- Test an `exec` command directly in a terminal first with `COLO_ARG=test bash -c '<your command>'`.

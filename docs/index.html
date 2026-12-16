@@ -1,0 +1,1052 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Colosseum Harness — AI Agent Platform, TUI, Web UI &amp; Daemon</title>
+  <meta name="description" content="Colosseum Harness: open, scriptable platform for LLM agents with a native terminal TUI, local Web UI, pure Chat mode, LuaJIT/INI addons, custom themes, and autonomous daemons.">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%23101010'/%3E%3Cpath d='M81 19.46A48 40 0 1 0 81 80.54L81 68.09A38.5 30.5 0 1 1 81 31.91ZM17.5 50a32.5 25 0 1 0 65.0 0a32.5 25 0 1 0 -65.0 0ZM27.5 50a22.5 15 0 1 1 45.0 0a22.5 15 0 1 1 -45.0 0Z' fill='%23ffc799' fill-rule='evenodd'/%3E%3C/svg%3E">
+  <style>
+    :root {
+      --ink: #101010;
+      --panel: #161616;
+      --raised: #1f1f1f;
+      --border: #2c2c2c;
+      --hairline: #232323;
+      --muted: #7e7e7e;
+      --text-soft: #c6c6c6;
+      --text: #ffffff;
+      --accent: #ffc799;
+      --accent-soft: rgba(255, 199, 153, 0.12);
+      --added: #99ffe4;
+      --removed: #ff8080;
+      --tok-com: #7e7e7e;
+      --tok-kw: #a0a0a0;
+      --tok-fn: #ffc799;
+      --tok-str: #99ffe4;
+      --tok-num: #ffc799;
+      --tok-typ: #ffc799;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
+      --font-mono: ui-monospace, "Cascadia Code", "JetBrains Mono", "Fira Code", Menlo, Consolas, monospace;
+      --radius-lg: 14px;
+      --radius-md: 10px;
+      --radius-sm: 7px;
+      --radius-xs: 5px;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html { scroll-behavior: smooth; color-scheme: dark; }
+    body {
+      margin: 0;
+      background: var(--ink);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 15px;
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code {
+      font-family: var(--font-mono);
+      font-size: 0.88em;
+      background: var(--raised);
+      color: var(--added);
+      padding: 2px 6px;
+      border-radius: 4px;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; font-size: 13px; }
+
+    /* Top Nav */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: rgba(16, 16, 16, 0.88);
+      backdrop-filter: blur(12px);
+    }
+    .topbar-inner {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 0 24px;
+      height: 58px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      color: var(--text);
+      font-weight: 600;
+      font-size: 15px;
+      letter-spacing: -0.01em;
+    }
+    .brand:hover { text-decoration: none; }
+    .brand-mark { color: var(--accent); display: flex; }
+    .ver-pill {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--accent);
+      background: var(--accent-soft);
+      padding: 2px 7px;
+      border-radius: 999px;
+    }
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .nav-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: var(--radius-sm);
+      color: var(--text-soft);
+      font-size: 13.5px;
+      font-weight: 500;
+      background: transparent;
+      border: none;
+      cursor: pointer;
+      transition: background 0.14s ease, color 0.14s ease;
+    }
+    .nav-btn:hover { background: var(--raised); color: var(--text); text-decoration: none; }
+    .nav-btn.active { background: var(--raised); color: var(--accent); }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 10px 18px;
+      border-radius: var(--radius-sm);
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      border: none;
+      transition: transform 0.1s ease, background 0.14s ease, color 0.14s ease;
+      text-decoration: none !important;
+      white-space: nowrap;
+    }
+    .btn:active { transform: translateY(1px); }
+    .btn-primary {
+      background: var(--accent);
+      color: #101010;
+    }
+    .btn-primary:hover { background: #ffd3ad; }
+    .btn-ghost {
+      background: var(--panel);
+      color: var(--text);
+    }
+    .btn-ghost:hover { background: var(--raised); }
+
+    /* Container */
+    .wrap {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    /* Hero */
+    .hero {
+      padding: 68px 0 46px;
+      text-align: center;
+      position: relative;
+    }
+    .hero::before {
+      content: "";
+      position: absolute;
+      inset: 0 12% auto;
+      height: 260px;
+      background: radial-gradient(ellipse at 50% 0%, rgba(255, 199, 153, 0.10), transparent 70%);
+      pointer-events: none;
+    }
+    .hero-logo {
+      display: flex;
+      justify-content: center;
+      margin-bottom: 22px;
+      position: relative;
+    }
+    .hero-logo img {
+      max-width: 340px;
+      width: 78%;
+      height: auto;
+    }
+    .hero-subtitle {
+      max-width: 660px;
+      margin: 0 auto 28px;
+      color: var(--text-soft);
+      font-size: 16.5px;
+      line-height: 1.6;
+    }
+    .hero-ctas {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 10px;
+      margin-bottom: 34px;
+    }
+
+    /* Install Box */
+    .install-card {
+      max-width: 840px;
+      margin: 0 auto;
+      background: var(--panel);
+      border: none;
+      border-radius: var(--radius-lg);
+      padding: 18px 20px;
+      text-align: left;
+    }
+    .install-tabs {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+      flex-wrap: wrap;
+    }
+    .tab-group {
+      display: inline-flex;
+      background: var(--ink);
+      border: none;
+      border-radius: var(--radius-sm);
+      padding: 3px;
+      gap: 2px;
+    }
+    .tab-btn {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-size: 12.5px;
+      font-weight: 500;
+      padding: 5px 11px;
+      border-radius: var(--radius-xs);
+      cursor: pointer;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+    .tab-btn:hover { color: var(--text); }
+    .tab-btn.active { background: var(--raised); color: var(--accent); }
+    .install-meta {
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .cmd-box {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      background: var(--ink);
+      border: none;
+      border-radius: var(--radius-sm);
+      padding: 12px 14px;
+    }
+    .cmd-prompt {
+      color: var(--accent);
+      font-family: var(--font-mono);
+      font-size: 13px;
+      user-select: none;
+      flex-shrink: 0;
+    }
+    .cmd-text {
+      flex: 1;
+      min-width: 0;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      color: var(--added);
+      overflow-x: auto;
+      white-space: nowrap;
+      scrollbar-width: thin;
+    }
+    .copy-btn {
+      flex-shrink: 0;
+      background: var(--raised);
+      border: none;
+      color: var(--text-soft);
+      font-size: 12px;
+      font-weight: 500;
+      padding: 5px 10px;
+      border-radius: var(--radius-xs);
+      cursor: pointer;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+    .copy-btn:hover { background: #2a2a2a; color: var(--text); }
+    .copy-btn.copied { color: var(--added); }
+    .win-box {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      background: var(--ink);
+      border: none;
+      border-radius: var(--radius-sm);
+      padding: 14px 16px;
+    }
+    .win-info strong { display: block; font-size: 14px; color: var(--text); }
+    .win-info span { font-size: 12.5px; color: var(--muted); }
+    .install-foot {
+      margin-top: 10px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    /* Feature Grid */
+    .section {
+      padding: 36px 0;
+    }
+    .section-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 18px;
+      flex-wrap: wrap;
+    }
+    .section-title {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+    }
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .card {
+      background: var(--panel);
+      border: none;
+      border-radius: var(--radius-md);
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .card-kicker {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--accent);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+    .card h3 {
+      margin: 0;
+      font-size: 15.5px;
+      font-weight: 600;
+    }
+    .card p {
+      margin: 0;
+      font-size: 13.5px;
+      color: var(--text-soft);
+    }
+    .card-link {
+      margin-top: auto;
+      padding-top: 6px;
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--accent);
+      cursor: pointer;
+    }
+
+    /* Quick Commands Row */
+    .quick-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .quick-code {
+      background: var(--panel);
+      border: none;
+      border-radius: var(--radius-md);
+      padding: 16px 18px;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      line-height: 1.75;
+      overflow-x: auto;
+      margin: 0;
+    }
+
+    /* Docs Reader */
+    .docs-shell {
+      display: grid;
+      grid-template-columns: 230px minmax(0, 1fr);
+      gap: 24px;
+      align-items: start;
+      padding: 20px 0 64px;
+    }
+    .docs-nav {
+      position: sticky;
+      top: 76px;
+      background: var(--panel);
+      border: none;
+      border-radius: var(--radius-md);
+      padding: 12px;
+    }
+    .docs-nav-group {
+      font-size: 10.5px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      padding: 8px 10px 4px;
+    }
+    .docs-nav-group:first-child { padding-top: 2px; }
+    .doc-link {
+      display: block;
+      width: 100%;
+      text-align: left;
+      background: transparent;
+      border: none;
+      color: var(--text-soft);
+      font-size: 13.5px;
+      padding: 7px 10px;
+      border-radius: var(--radius-xs);
+      cursor: pointer;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+    .doc-link:hover { background: var(--raised); color: var(--text); }
+    .doc-link.active {
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .docs-article {
+      background: var(--panel);
+      border: none;
+      border-radius: var(--radius-lg);
+      padding: 28px 34px;
+      min-width: 0;
+    }
+    .docs-article-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding-bottom: 14px;
+      margin-bottom: 18px;
+      font-size: 12px;
+      color: var(--muted);
+      font-family: var(--font-mono);
+    }
+
+    /* Markdown Typography */
+    .md h1 { font-size: 26px; margin: 0 0 14px; letter-spacing: -0.02em; color: var(--text); }
+    .md h2 { font-size: 19px; margin: 28px 0 10px; padding-top: 12px; color: var(--accent); }
+    .md h3 { font-size: 15.5px; margin: 20px 0 8px; color: var(--text); }
+    .md p { margin: 0 0 12px; color: var(--text-soft); }
+    .md ul, .md ol { margin: 0 0 14px; padding-left: 22px; color: var(--text-soft); }
+    .md li { margin-bottom: 5px; }
+    .md hr { border: none; border-top: 1px solid var(--hairline); margin: 22px 0; }
+    .md blockquote {
+      margin: 14px 0;
+      padding: 10px 14px;
+      border-left: 3px solid var(--accent);
+      background: rgba(255, 199, 153, 0.06);
+      border-radius: 0 var(--radius-xs) var(--radius-xs) 0;
+      color: var(--text-soft);
+    }
+    .md blockquote p:last-child { margin-bottom: 0; }
+    .md table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 14px 0 18px;
+      font-size: 13.5px;
+      display: block;
+      overflow-x: auto;
+    }
+    .md th, .md td {
+      padding: 8px 12px;
+      border: 1px solid var(--hairline);
+      text-align: left;
+      vertical-align: top;
+    }
+    .md th {
+      background: var(--raised);
+      color: var(--text);
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .md td { color: var(--text-soft); }
+    .md img { max-width: 100%; height: auto; border-radius: var(--radius-sm); }
+    .md .code-wrap {
+      margin: 12px 0 16px;
+      border: none;
+      border-radius: var(--radius-sm);
+      background: var(--ink);
+      overflow: hidden;
+    }
+    .md .code-hdr {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 12px;
+      background: var(--raised);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .md pre {
+      margin: 0;
+      padding: 13px 15px;
+      overflow-x: auto;
+      font-family: var(--font-mono);
+      font-size: 12.8px;
+      line-height: 1.55;
+      color: var(--text);
+    }
+    .tok-com { color: var(--tok-com); }
+    .tok-kw { color: var(--tok-kw); font-weight: 600; }
+    .tok-fn { color: var(--tok-fn); }
+    .tok-str { color: var(--tok-str); }
+    .tok-num { color: var(--tok-num); }
+    .tok-typ { color: var(--tok-typ); }
+
+    /* Footer */
+    footer {
+      padding: 26px 0 38px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .footer-inner {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    .footer-links { display: flex; gap: 16px; flex-wrap: wrap; }
+    .footer-links a { color: var(--text-soft); }
+    .footer-links a:hover { color: var(--accent); }
+
+    @media (max-width: 860px) {
+      .grid-3 { grid-template-columns: 1fr; }
+      .quick-grid { grid-template-columns: 1fr; }
+      .docs-shell { grid-template-columns: 1fr; }
+      .docs-nav { position: static; }
+      .docs-article { padding: 20px; }
+      .hero { padding: 44px 0 32px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="#top" id="brand-home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 100 100" width="24" height="24">
+            <path d="M81 19.46A48 40 0 1 0 81 80.54L81 68.09A38.5 30.5 0 1 1 81 31.91ZM17.5 50a32.5 25 0 1 0 65.0 0a32.5 25 0 1 0 -65.0 0ZM27.5 50a22.5 15 0 1 1 45.0 0a22.5 15 0 1 1 -45.0 0Z" fill="currentColor" fill-rule="evenodd"/>
+          </svg>
+        </span>
+        <span>Colosseum Harness</span>
+        <span class="ver-pill" id="latest-ver">v1.6.1</span>
+      </a>
+      <nav class="nav-links">
+        <a class="nav-btn active" href="#top" id="nav-home">Overview</a>
+        <a class="nav-btn" href="#docs/customization" id="nav-docs">Docs</a>
+        <a class="nav-btn" href="https://github.com/pka-human/Colosseum/releases" target="_blank" rel="noopener">Releases</a>
+        <a class="nav-btn" href="https://github.com/pka-human/Colosseum" target="_blank" rel="noopener">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true"><path d="M12 .5A11.5 11.5 0 0 0 .5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.7-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.18-3.08-.12-.29-.51-1.46.11-3.04 0 0 .97-.31 3.16 1.18a10.9 10.9 0 0 1 5.76 0c2.19-1.49 3.16-1.18 3.16-1.18.62 1.58.23 2.75.11 3.04.74.8 1.18 1.83 1.18 3.08 0 4.41-2.69 5.39-5.26 5.67.41.36.78 1.06.78 2.14 0 1.55-.01 2.8-.01 3.18 0 .31.21.68.8.56A11.5 11.5 0 0 0 23.5 12 11.5 11.5 0 0 0 12 .5Z"/></svg>
+          GitHub
+        </a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- LANDING VIEW -->
+    <div id="view-home">
+      <section class="hero">
+        <div class="wrap">
+          <div class="hero-logo">
+            <img src="logo-dark.svg" alt="Colosseum Harness">
+          </div>
+          <p class="hero-subtitle">
+            An open, scriptable AI agent platform with a native terminal TUI, local Web UI, pure Chat mode, LuaJIT &amp; INI addons, custom themes, and autonomous daemons.
+          </p>
+          <div class="hero-ctas">
+            <a class="btn btn-primary" href="https://github.com/pka-human/Colosseum/releases/latest/download/colosseum-windows-x64-setup.exe">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M3 5.5 10.5 4.5v7H3v-6zm8.5-1.1L21 3v8.5h-9.5V4.4zM3 12.5h7.5v7L3 18.5v-6zm8.5 0H21V21l-9.5-1.4v-7.1z"/></svg>
+              Download for Windows (.exe)
+            </a>
+            <a class="btn btn-ghost" href="https://github.com/pka-human/Colosseum" target="_blank" rel="noopener">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M12 .5A11.5 11.5 0 0 0 .5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.7-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.18-3.08-.12-.29-.51-1.46.11-3.04 0 0 .97-.31 3.16 1.18a10.9 10.9 0 0 1 5.76 0c2.19-1.49 3.16-1.18 3.16-1.18.62 1.58.23 2.75.11 3.04.74.8 1.18 1.83 1.18 3.08 0 4.41-2.69 5.39-5.26 5.67.41.36.78 1.06.78 2.14 0 1.55-.01 2.8-.01 3.18 0 .31.21.68.8.56A11.5 11.5 0 0 0 23.5 12 11.5 11.5 0 0 0 12 .5Z"/></svg>
+              GitHub Repository
+            </a>
+            <a class="btn btn-ghost" href="#docs/customization">Read Documentation &rarr;</a>
+          </div>
+
+          <div class="install-card">
+            <div class="install-tabs">
+              <div class="tab-group" role="tablist">
+                <button type="button" class="tab-btn active" data-os-tab="unix">Linux &amp; macOS</button>
+                <button type="button" class="tab-btn" data-os-tab="windows">Windows</button>
+                <button type="button" class="tab-btn" data-os-tab="uninstall">Uninstall (Unix)</button>
+              </div>
+              <span class="install-meta" id="install-meta">Self-contained · Per-user (no sudo) · Auto-updates</span>
+            </div>
+
+            <div id="panel-unix">
+              <div class="cmd-box">
+                <span class="cmd-prompt">$</span>
+                <span class="cmd-text" id="cmd-unix">curl -fsSL https://raw.githubusercontent.com/pka-human/Colosseum/main/scripts/install.sh | sh</span>
+                <button type="button" class="copy-btn" data-copy-target="cmd-unix">Copy</button>
+              </div>
+            </div>
+
+            <div id="panel-windows" hidden>
+              <div class="win-box">
+                <div class="win-info">
+                  <strong>colosseum-windows-x64-setup.exe</strong>
+                  <span>~350 KB online installer — always fetches &amp; verifies the latest GitHub release (no admin needed).</span>
+                </div>
+                <a class="btn btn-primary" href="https://github.com/pka-human/Colosseum/releases/latest/download/colosseum-windows-x64-setup.exe">Download Setup</a>
+              </div>
+            </div>
+
+            <div id="panel-uninstall" hidden>
+              <div class="cmd-box">
+                <span class="cmd-prompt">$</span>
+                <span class="cmd-text" id="cmd-uninstall">curl -fsSL https://raw.githubusercontent.com/pka-human/Colosseum/main/scripts/uninstall.sh | sh</span>
+                <button type="button" class="copy-btn" data-copy-target="cmd-uninstall">Copy</button>
+              </div>
+            </div>
+
+            <div class="install-foot">
+              <span>Zero external runtime dependencies · Works with OpenAI, Anthropic, Google Gemini &amp; local models</span>
+              <a href="https://github.com/pka-human/Colosseum/releases" target="_blank" rel="noopener">All builds &amp; SHA-256 checksums &rarr;</a>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="wrap">
+          <div class="section-head">
+            <h2 class="section-title">What You Can Build</h2>
+            <a href="#docs/customization">Explore all guides &rarr;</a>
+          </div>
+          <div class="grid-3">
+            <article class="card">
+              <span class="card-kicker">Modes</span>
+              <h3>Agent Coding, Pure Chat &amp; Personas</h3>
+              <p>Start with the built-in <code>Agent Coding</code> preset, switch to zero-protocol <code>Chat</code> with any custom prompt, or unlock <code>Custom</code> &amp; autonomous Persona addons.</p>
+              <a class="card-link" href="#docs/customization">Modes &amp; Customization &rarr;</a>
+            </article>
+            <article class="card">
+              <span class="card-kicker">Extensibility</span>
+              <h3>LuaJIT &amp; INI Addons + Custom Vision</h3>
+              <p>Write new <code>&amp;</code> commands directly in the built-in Web UI editor — shell hooks, webhooks, scriptless <code>event</code> commands, stateful <code>watch(ctx)</code> loops, or custom image-returning tools like <code>&amp;look</code>.</p>
+              <a class="card-link" href="#docs/addons">Addons &amp; Vision Reference &rarr;</a>
+            </article>
+            <article class="card">
+              <span class="card-kicker">Autonomy &amp; API</span>
+              <h3>TUI, Web UI &amp; Headless Daemon</h3>
+              <p>Run interactively in the 60fps TUI or local Web UI, or deploy long-lived bots via <code>colo daemon</code> and authenticated REST/SSE (<code>colo serve --api-only --token</code>).</p>
+              <a class="card-link" href="#docs/server">Web UI &amp; Backend API &rarr;</a>
+            </article>
+            <article class="card">
+              <span class="card-kicker">Efficiency</span>
+              <h3>Plain-Text <code>&amp;</code> Protocol</h3>
+              <p>Line-oriented command blocks keep KV caches warm across long sessions: 5/5 hidden benchmark pass rate with 2.54&times; fewer prompt tokens than OpenCode.</p>
+              <a class="card-link" href="#docs/benchmark">Benchmark Report &rarr;</a>
+            </article>
+            <article class="card">
+              <span class="card-kicker">Skills</span>
+              <h3>On-Demand Knowledge Modules</h3>
+              <p>Drop <code>.md</code> skills in <code>.colosseum/skills/</code> or bundle them inside addons so agents load guidelines with <code>&amp;skill</code> only when relevant.</p>
+              <a class="card-link" href="#docs/skills">Skills Guide &rarr;</a>
+            </article>
+            <article class="card">
+              <span class="card-kicker">Themes</span>
+              <h3>Vesper Default + Custom Palettes</h3>
+              <p>30 built-in dark &amp; light themes plus JSON/INI custom themes synced 1:1 between the Terminal TUI and Web UI.</p>
+              <a class="card-link" href="#docs/themes">Custom Themes Guide &rarr;</a>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="wrap">
+          <div class="section-head">
+            <h2 class="section-title">Quickstart Commands</h2>
+            <a href="#docs/profiles">Full CLI Reference &rarr;</a>
+          </div>
+          <div class="quick-grid">
+            <pre class="quick-code"><span class="tok-com"># Interactive Terminal TUI (Vesper theme by default)</span>
+colo
+
+<span class="tok-com"># Local Web UI (opens http://127.0.0.1:4096)</span>
+colo web
+
+<span class="tok-com"># Pure LLM Chat (zero packs, zero &amp;-protocol)</span>
+colo chat --system-prompt "Be concise and direct."</pre>
+            <pre class="quick-code"><span class="tok-com"># Headless authenticated REST + SSE API server</span>
+colo serve --api-only --host 0.0.0.0 --port 8080 --token "$SECRET"
+
+<span class="tok-com"># Long-lived autonomous persona daemon</span>
+colo pack install examples/crypto-trader.lua
+colo daemon --mode crypto-trader --wake-every 15m</pre>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- DOCS READER VIEW -->
+    <div id="view-docs" hidden>
+      <div class="wrap">
+        <div class="docs-shell">
+          <aside class="docs-nav" aria-label="Documentation navigation">
+            <div class="docs-nav-group">Platform</div>
+            <button type="button" class="doc-link" data-doc="customization">Customization &amp; Modes</button>
+            <button type="button" class="doc-link" data-doc="addons">Addons, Packs &amp; Vision</button>
+            <button type="button" class="doc-link" data-doc="skills">Skills</button>
+            <button type="button" class="doc-link" data-doc="themes">Custom Themes</button>
+            <div class="docs-nav-group">Reference</div>
+            <button type="button" class="doc-link" data-doc="profiles">CLI &amp; Profiles</button>
+            <button type="button" class="doc-link" data-doc="server">Web UI &amp; Backend API</button>
+            <button type="button" class="doc-link" data-doc="tui">Terminal TUI &amp; Keys</button>
+            <button type="button" class="doc-link" data-doc="protocol">&amp; Protocol Spec</button>
+            <div class="docs-nav-group">Engineering</div>
+            <button type="button" class="doc-link" data-doc="benchmark">Benchmark vs OpenCode</button>
+            <button type="button" class="doc-link" data-doc="architecture">Architecture</button>
+          </aside>
+
+          <article class="docs-article">
+            <div class="docs-article-bar">
+              <span id="doc-path-label">docs/customization.md</span>
+              <a id="doc-gh-link" href="https://github.com/pka-human/Colosseum/blob/main/docs/customization.md" target="_blank" rel="noopener">View on GitHub &rarr;</a>
+            </div>
+            <div class="md" id="doc-content">Loading documentation…</div>
+          </article>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <footer>
+    <div class="wrap footer-inner">
+      <span>Colosseum Harness · MIT License</span>
+      <div class="footer-links">
+        <a href="https://github.com/pka-human/Colosseum" target="_blank" rel="noopener">Repository</a>
+        <a href="https://github.com/pka-human/Colosseum/releases" target="_blank" rel="noopener">Releases</a>
+        <a href="https://github.com/pka-human/Colosseum/tree/main/examples" target="_blank" rel="noopener">Examples</a>
+        <a href="#docs/addons">Addons Reference</a>
+        <a href="#docs/themes">Themes</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    (() => {
+      "use strict";
+
+      const REPO = "pka-human/Colosseum";
+      const RAW_DOCS = `https://raw.githubusercontent.com/${REPO}/main/docs/`;
+      const VALID_DOCS = new Set([
+        "customization", "addons", "skills", "themes", "profiles",
+        "server", "tui", "protocol", "benchmark", "architecture"
+      ]);
+      const docCache = new Map();
+
+      const esc = (s) => String(s ?? "")
+        .replace(/&/g, "&amp;").replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+      // Lightweight Vesper syntax highlighter for docs code blocks
+      function highlight(code, lang) {
+        const l = (lang || "").toLowerCase();
+        if (l === "ini" || l === "cfg" || l === "conf") {
+          return code.split("\n").map((ln) => {
+            if (/^\s*[#;]/.test(ln)) return `<span class="tok-com">${esc(ln)}</span>`;
+            if (/^\s*\[[^\]]+\]\s*$/.test(ln)) return `<span class="tok-typ">${esc(ln)}</span>`;
+            const m = ln.match(/^(\s*[\w.-]+)(\s*=\s*)(.*)$/);
+            if (m) {
+              const v = m[3];
+              const cls = /^(true|false)$/i.test(v.trim()) ? "tok-kw" : /^-?\d+(\.\d+)?$/.test(v.trim()) ? "tok-num" : "tok-str";
+              return `<span class="tok-fn">${esc(m[1])}</span>${esc(m[2])}<span class="${cls}">${esc(v)}</span>`;
+            }
+            return esc(ln);
+          }).join("\n");
+        }
+        if (l === "json") {
+          return code.replace(/("(?:\\.|[^"\\])*")(\s*:)?|\b(true|false|null)\b|(-?\d+(?:\.\d+)?)/g, (m, s, c, k, n) => {
+            if (s) return c ? `<span class="tok-fn">${esc(s)}</span>${esc(c)}` : `<span class="tok-str">${esc(s)}</span>`;
+            if (k) return `<span class="tok-kw">${esc(k)}</span>`;
+            return `<span class="tok-num">${esc(n)}</span>`;
+          });
+        }
+        const com = l === "lua" ? "--\\[\\[[\\s\\S]*?\\]\\]|--[^\\n]*" : l === "sh" || l === "bash" || l === "powershell" || l === "ps1" ? "#[^\\n]*" : "//[^\\n]*|#[^\\n]*|/\\*[\\s\\S]*?\\*/";
+        const re = new RegExp(
+          `(${com})|("(?:\\\\.|[^"\\\\\\n])*"|'(?:\\\\.|[^'\\\\\\n])*')|(\\b(?:local|function|return|if|then|else|elseif|end|for|in|do|while|repeat|until|and|or|not|true|false|nil|null|const|let|var|async|await|curl|colo)\\b)|(\\b\\d+(?:\\.\\d+)?\\b)|(\\b[A-Za-z_]\\w*(?=\\s*\\())`,
+          "gm"
+        );
+        let out = "", last = 0, m;
+        while ((m = re.exec(code)) !== null) {
+          if (m.index > last) out += esc(code.slice(last, m.index));
+          if (m[1]) out += `<span class="tok-com">${esc(m[1])}</span>`;
+          else if (m[2]) out += `<span class="tok-str">${esc(m[2])}</span>`;
+          else if (m[3]) out += `<span class="tok-kw">${esc(m[3])}</span>`;
+          else if (m[4]) out += `<span class="tok-num">${esc(m[4])}</span>`;
+          else if (m[5]) out += `<span class="tok-fn">${esc(m[5])}</span>`;
+          last = re.lastIndex;
+          if (!m[0].length) re.lastIndex++;
+        }
+        if (last < code.length) out += esc(code.slice(last));
+        return out;
+      }
+
+      function renderInline(text) {
+        const codes = [];
+        let s = String(text || "").replace(/`([^`]+)`/g, (_, c) => {
+          codes.push(`<code>${esc(c)}</code>`);
+          return `\u0000C${codes.length - 1}\u0000`;
+        });
+        s = esc(s);
+        s = s.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_, alt, url) => `<img src="${esc(url)}" alt="${alt}">`);
+        s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, lbl, href) => {
+          const clean = href.trim();
+          const m = clean.match(/^(?:\.\/)?(?:docs\/)?([a-z0-9-]+)\.md(?:#.*)?$/i);
+          if (m && VALID_DOCS.has(m[1].toLowerCase())) {
+            return `<a href="#docs/${m[1].toLowerCase()}">${lbl}</a>`;
+          }
+          if (clean.startsWith("../")) {
+            return `<a href="https://github.com/${REPO}/blob/main/${clean.slice(3)}" target="_blank" rel="noopener">${lbl}</a>`;
+          }
+          const ext = /^https?:\/\//i.test(clean) ? ' target="_blank" rel="noopener"' : "";
+          return `<a href="${clean}"${ext}>${lbl}</a>`;
+        });
+        s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+        s = s.replace(/\*([^*]+)\*/g, "<em>$1</em>");
+        return s.replace(/\u0000C(\d+)\u0000/g, (_, i) => codes[Number(i)]);
+      }
+
+      function renderMarkdown(md) {
+        const lines = String(md || "").replace(/\r\n/g, "\n").split("\n");
+        const out = [];
+        let i = 0;
+        while (i < lines.length) {
+          const ln = lines[i];
+          if (!ln.trim()) { i++; continue; }
+
+          // Fenced code block (including indented fences inside lists)
+          const fm = ln.match(/^(\s*)```([\w+-]*)\s*$/);
+          if (fm) {
+            const pad = fm[1].length;
+            const lang = fm[2] || "text";
+            const buf = [];
+            i++;
+            while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) {
+              const rawLn = lines[i++];
+              buf.push(pad > 0 && rawLn.startsWith(" ".repeat(pad)) ? rawLn.slice(pad) : rawLn);
+            }
+            if (i < lines.length) i++;
+            const raw = buf.join("\n");
+            out.push(
+              `<div class="code-wrap"><div class="code-hdr"><span>${esc(lang)}</span><button type="button" class="copy-btn" data-copy-raw="${esc(raw)}">Copy</button></div><pre><code>${highlight(raw, lang)}</code></pre></div>`
+            );
+            continue;
+          }
+
+          // Horizontal rule
+          if (/^---+\s*$/.test(ln)) { out.push("<hr>"); i++; continue; }
+
+          // Headings
+          const hm = ln.match(/^(#{1,3})\s+(.+)$/);
+          if (hm) {
+            const lvl = hm[1].length;
+            out.push(`<h${lvl}>${renderInline(hm[2])}</h${lvl}>`);
+            i++;
+            continue;
+          }
+
+          // Blockquote
+          if (/^>\s?/.test(ln)) {
+            const q = [];
+            while (i < lines.length && /^>\s?/.test(lines[i])) {
+              q.push(lines[i++].replace(/^>\s?/, ""));
+            }
+            out.push(`<blockquote><p>${renderInline(q.join(" "))}</p></blockquote>`);
+            continue;
+          }
+
+          // GFM Table
+          if (ln.includes("|") && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
+            const splitRow = (r) => r.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
+            const hdr = splitRow(ln);
+            i += 2;
+            const rows = [];
+            while (i < lines.length && lines[i].includes("|") && lines[i].trim()) {
+              rows.push(splitRow(lines[i++]));
+            }
+            out.push(
+              `<table><thead><tr>${hdr.map((c) => `<th>${renderInline(c)}</th>`).join("")}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${renderInline(c)}</td>`).join("")}</tr>`).join("")}</tbody></table>`
+            );
+            continue;
+          }
+
+          // Unordered / ordered list
+          if (/^\s*[-*]\s+/.test(ln) || /^\s*\d+\.\s+/.test(ln)) {
+            const ordered = /^\s*\d+\.\s+/.test(ln);
+            const tag = ordered ? "ol" : "ul";
+            const items = [];
+            while (i < lines.length && (ordered ? /^\s*\d+\.\s+/.test(lines[i]) : /^\s*[-*]\s+/.test(lines[i]))) {
+              items.push(lines[i++].replace(ordered ? /^\s*\d+\.\s+/ : /^\s*[-*]\s+/, ""));
+            }
+            out.push(`<${tag}>${items.map((it) => `<li>${renderInline(it)}</li>`).join("")}</${tag}>`);
+            continue;
+          }
+
+          // Paragraph
+          const p = [];
+          while (
+            i < lines.length && lines[i].trim() &&
+            !/^\s*```|^#{1,3}\s|^>\s?|^---+\s*$|^\s*[-*]\s+|^\s*\d+\.\s+/.test(lines[i])
+          ) {
+            p.push(lines[i++]);
+          }
+          out.push(`<p>${renderInline(p.join(" "))}</p>`);
+        }
+        return out.join("\n");
+      }
+
+      async function loadDoc(slug) {
+        const key = VALID_DOCS.has(slug) ? slug : "customization";
+        document.getElementById("view-home").hidden = true;
+        document.getElementById("view-docs").hidden = false;
+        document.getElementById("nav-home").classList.remove("active");
+        document.getElementById("nav-docs").classList.add("active");
+        document.querySelectorAll(".doc-link").forEach((b) => {
+          b.classList.toggle("active", b.dataset.doc === key);
+        });
+        document.getElementById("doc-path-label").textContent = `docs/${key}.md`;
+        document.getElementById("doc-gh-link").href = `https://github.com/${REPO}/blob/main/docs/${key}.md`;
+
+        const box = document.getElementById("doc-content");
+        if (docCache.has(key)) {
+          box.innerHTML = docCache.get(key);
+          window.scrollTo({ top: 0, behavior: "instant" });
+          return;
+        }
+        box.textContent = "Loading…";
+        let md = "";
+        try {
+          let res = await fetch(`./${key}.md`);
+          if (!res.ok) res = await fetch(`${RAW_DOCS}${key}.md`);
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          md = await res.text();
+        } catch (_) {
+          try {
+            const res = await fetch(`${RAW_DOCS}${key}.md`);
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            md = await res.text();
+          } catch (err) {
+            box.innerHTML = `<p>Could not load <code>docs/${esc(key)}.md</code>. <a href="https://github.com/${REPO}/blob/main/docs/${esc(key)}.md" target="_blank" rel="noopener">Open directly on GitHub &rarr;</a></p>`;
+            return;
+          }
+        }
+        const html = renderMarkdown(md);
+        docCache.set(key, html);
+        box.innerHTML = html;
+        window.scrollTo({ top: 0, behavior: "instant" });
+      }
+
+      function showHome() {
+        document.getElementById("view-home").hidden = false;
+        document.getElementById("view-docs").hidden = true;
+        document.getElementById("nav-home").classList.add("active");
+        document.getElementById("nav-docs").classList.remove("active");
+      }
+
+      function syncRoute() {
+        const h = (location.hash || "").replace(/^#/, "");
+        if (h.startsWith("docs/")) {
+          loadDoc(h.slice(5).split("#")[0]);
+        } else if (h === "docs") {
+          loadDoc("customization");
+        } else {
+          showHome();
+        }
+      }
+
+      // Install tabs
+      const metaLabels = {
+        unix: "Self-contained · Per-user (no sudo) · Auto-updates",
+        windows: "Online Setup · Per-user · Adds colo to PATH cleanly",
+        uninstall: "Add --purge to also remove config & sessions"
+      };
+      document.querySelectorAll("[data-os-tab]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const tab = btn.dataset.osTab;
+          document.querySelectorAll("[data-os-tab]").forEach((b) => b.classList.toggle("active", b === btn));
+          ["unix", "windows", "uninstall"].forEach((id) => {
+            document.getElementById(`panel-${id}`).hidden = id !== tab;
+          });
+          document.getElementById("install-meta").textContent = metaLabels[tab] || "";
+        });
+      });
+
+      // Sidebar docs clicks
+      document.querySelectorAll(".doc-link").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          location.hash = `#docs/${btn.dataset.doc}`;
+        });
+      });
+
+      // Copy buttons (hero + rendered markdown code blocks)
+      async function copyTextSafe(txt) {
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(txt);
+            return;
+          }
+        } catch (_) {}
+        const ta = document.createElement("textarea");
+        ta.value = txt;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand("copy"); } catch (_) {}
+        document.body.removeChild(ta);
+      }
+
+      document.addEventListener("click", (ev) => {
+        const btn = ev.target.closest("[data-copy-target], [data-copy-raw]");
+        if (!btn) return;
+        const txt = btn.dataset.copyTarget
+          ? document.getElementById(btn.dataset.copyTarget).textContent
+          : btn.dataset.copyRaw || "";
+        copyTextSafe(txt);
+        btn.textContent = "Copied";
+        btn.classList.add("copied");
+        setTimeout(() => {
+          btn.textContent = "Copy";
+          btn.classList.remove("copied");
+        }, 1400);
+      });
+
+      window.addEventListener("hashchange", syncRoute);
+      syncRoute();
+
+      // Fetch live latest release tag from GitHub (non-blocking)
+      fetch(`https://api.github.com/repos/${REPO}/releases/latest`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (d && d.tag_name) {
+            document.getElementById("latest-ver").textContent = d.tag_name;
+          }
+        })
+        .catch(() => {});
+    })();
+  </script>
+</body>
+</html>

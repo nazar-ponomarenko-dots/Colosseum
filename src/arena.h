@@ -62,6 +62,8 @@ bool session_record_undo_file(Session *s, int user_turn, const char *abs_path, b
                               const char *backup_path);
 bool session_undo_turn(Session *s, char **prompt_out, GPtrArray **undo_entries_out,
                        int *turns_removed_out);
+bool session_undo_from_turn(Session *s, int from_turn, char **prompt_out,
+                            GPtrArray **undo_entries_out, int *turns_removed_out);
 char *session_export_markdown(Session *s);
 bool session_apply(Session *s, const char *raw, size_t size, Finish finish, bool *accepted);
 // Commit the batch returned by protocol_parse for these raw bytes (caller retains ownership).

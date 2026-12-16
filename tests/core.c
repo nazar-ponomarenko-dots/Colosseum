@@ -2659,6 +2659,9 @@ static void themes_registry(void) {
     g_autofree char *saved_xdg = old_xdg ? g_strdup(old_xdg) : NULL;
     g_setenv("XDG_CONFIG_HOME", tmp, TRUE);
 
+    // Default theme everywhere (TUI + WebUI) is Vesper when no saved theme exists.
+    g_assert_cmpint(theme_load(), ==, theme_find("vesper"));
+
     int idx = theme_find("tokyo-night");
     g_assert_cmpint(idx, >=, 0);
     g_autoptr(GError) err = NULL;
@@ -2784,6 +2787,15 @@ static void server_http_api_and_web(void) {
 
     g_autofree char *u_web_pack = g_strdup_printf("http://127.0.0.1:%d/api/packs/web", port);
     g_autofree char *r_toggle = NULL;
+    // Built-in Agent Coding mode is read-only: toggling a built-in pack is refused.
+    g_assert_cmpint(test_http_call("PATCH", u_web_pack, "{\"enabled\":false}", NULL, &r_toggle), ==, 403);
+    g_clear_pointer(&r_toggle, g_free);
+    g_autofree char *u_profile = g_strdup_printf("http://127.0.0.1:%d/api/profile", port);
+    g_autofree char *r_prof_edit = NULL;
+    g_assert_cmpint(test_http_call("PATCH", u_profile, "{\"system_prompt\":\"x\"}", NULL, &r_prof_edit), ==, 403);
+    g_clear_pointer(&r_prof_edit, g_free);
+    g_assert_cmpint(test_http_call("PATCH", u_profile, "{\"mode\":\"custom\"}", NULL, &r_prof_edit), ==, 200);
+    g_clear_pointer(&r_prof_edit, g_free);
     g_assert_cmpint(test_http_call("PATCH", u_web_pack, "{\"enabled\":false}", NULL, &r_toggle), ==,
                     200);
 
@@ -3146,13 +3158,20 @@ static void bash_no_workspace_pollution_test(void) {
     g_autofree char *col_dir = g_build_filename(tmp, ".colosseum", NULL);
     g_assert_false(g_file_test(col_dir, G_FILE_TEST_EXISTS));
 
-    // Also verify actionable &grep empty pattern body error.
+    // Also verify actionable &grep empty pattern body error AND &bash empty body error.
     Block gb = {.name = "grep", .argument = ". mode=files", .body = g_string_new("")};
     g_autofree char *gout = tool_execute(tc, &gb, &kind);
     g_assert_cmpstr(kind, ==, "err");
     g_assert_nonnull(strstr(gout, "grep parse: empty pattern body"));
     g_assert_nonnull(strstr(gout, "next line"));
     g_string_free(gb.body, true);
+
+    Block bb_empty = {.name = "bash", .argument = "30 python3 --version", .body = g_string_new("   \n")};
+    g_autofree char *bout = tool_execute(tc, &bb_empty, &kind);
+    g_assert_cmpstr(kind, ==, "err");
+    g_assert_nonnull(strstr(bout, "bash parse: empty command body"));
+    g_assert_nonnull(strstr(bout, "next line"));
+    g_string_free(bb_empty.body, true);
 
     tool_context_free(tc);
     workspace_close_root(rfd);
@@ -3302,6 +3321,372 @@ static void updater_semver_and_mock_release_test(void) {
     test_sock_close(lfd);
 }
 
+// ---------- v1.6 tests: say/final, modes, personas, vision, headless server ----------
+typedef struct {
+    test_sock_t listen_fd;
+    int port;
+    volatile gint stop;
+    volatile gint reqs;
+    const char *content; // assistant text (JSON-escaped) returned for every request
+    char last_body[65536];
+    GThread *thread;
+} MockLlm;
+
+static gpointer mock_llm_thread(gpointer data) {
+    MockLlm *m = data;
+    while (!g_atomic_int_get(&m->stop)) {
+        struct pollfd pfd = {.fd = m->listen_fd, .events = TEST_POLLIN};
+        if (test_sock_poll(&pfd, 1, 50) <= 0) {
+            continue;
+        }
+        test_sock_t cfd = accept(m->listen_fd, NULL, NULL);
+        if (cfd == TEST_INVALID_SOCK) {
+            continue;
+        }
+        size_t used = 0;
+        char buf[65536];
+        for (;;) {
+            struct pollfd cp = {.fd = cfd, .events = TEST_POLLIN};
+            if (test_sock_poll(&cp, 1, 150) <= 0 || used >= sizeof buf - 1) {
+                break;
+            }
+            ssize_t n = test_sock_read(cfd, buf + used, sizeof buf - 1 - used);
+            if (n <= 0) {
+                break;
+            }
+            used += (size_t)n;
+        }
+        buf[used] = '\0';
+        const char *body = strstr(buf, "\r\n\r\n");
+        snprintf(m->last_body, sizeof m->last_body, "%s", body ? body + 4 : buf);
+        g_atomic_int_inc(&m->reqs);
+        g_autofree char *sse = g_strdup_printf(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"%s\"},\"finish_reason\":\"stop\"}]}\n\n"
+            "data: [DONE]\n\n",
+            m->content);
+        g_autofree char *resp = g_strdup_printf(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: %zu\r\n"
+            "Connection: close\r\n\r\n%s",
+            strlen(sse), sse);
+        ssize_t wr = test_sock_write(cfd, resp, strlen(resp));
+        (void)wr;
+        test_sock_close(cfd);
+    }
+    return NULL;
+}
+
+static void mock_llm_start(MockLlm *m, const char *content) {
+    memset(m, 0, sizeof *m);
+    m->content = content;
+    m->listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    g_assert_true(m->listen_fd != TEST_INVALID_SOCK);
+    int opt = 1;
+    setsockopt(m->listen_fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof opt);
+    struct sockaddr_in addr = {.sin_family = AF_INET,
+                               .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+                               .sin_port = 0};
+    g_assert_cmpint(bind(m->listen_fd, (struct sockaddr *)&addr, sizeof addr), ==, 0);
+    socklen_t alen = sizeof addr;
+    g_assert_cmpint(getsockname(m->listen_fd, (struct sockaddr *)&addr, &alen), ==, 0);
+    g_assert_cmpint(listen(m->listen_fd, 8), ==, 0);
+    m->port = ntohs(addr.sin_port);
+    m->thread = g_thread_new("mock-llm", mock_llm_thread, m);
+}
+
+static void mock_llm_stop(MockLlm *m) {
+    g_atomic_int_set(&m->stop, 1);
+    g_thread_join(m->thread);
+    test_sock_close(m->listen_fd);
+}
+
+static ColoConfig *mock_llm_config(const MockLlm *m) {
+    ColoConfig *cfg = config_load();
+    g_free(cfg->base_url);
+    g_free(cfg->api_key);
+    g_free(cfg->model);
+    cfg->base_url = g_strdup_printf("http://127.0.0.1:%d/v1", m->port);
+    cfg->api_key = g_strdup("test-key");
+    cfg->model = g_strdup("mock-model");
+    cfg->max_tokens = 4096;
+    return cfg;
+}
+
+static void say_vs_final_test(void) {
+    g_autofree char *tmp = g_dir_make_tmp("colo-sayfinal-XXXXXX", NULL);
+    const char *old_xdg = g_getenv("XDG_CONFIG_HOME");
+    g_autofree char *saved_xdg = old_xdg ? g_strdup(old_xdg) : NULL;
+    g_setenv("XDG_CONFIG_HOME", tmp, TRUE);
+
+    // 1. A model that only ever sends &say (no &final, no action) is nudged instead of ending.
+    MockLlm only_say;
+    mock_llm_start(&only_say, "&say still working\\n&end\\n");
+    ColoConfig *cfg = mock_llm_config(&only_say);
+    Session s;
+    g_assert_true(session_open(&s, tmp, ":memory:"));
+    ProtocolProfile *prof = agent_default_profile(cfg);
+    Agent *a = agent_new(&s, cfg, prof);
+    agent_run_user(a, "do something", NULL);
+    g_assert_cmpint(g_atomic_int_get(&only_say.reqs), >, 1);
+    agent_free(a);
+    session_close(&s);
+    config_free(cfg);
+    mock_llm_stop(&only_say);
+
+    // 2. &final ends the turn after exactly one model call.
+    MockLlm with_final;
+    mock_llm_start(&with_final, "&final all done\\n&end\\n");
+    cfg = mock_llm_config(&with_final);
+    g_assert_true(session_open(&s, tmp, ":memory:"));
+    prof = agent_default_profile(cfg);
+    a = agent_new(&s, cfg, prof);
+    AgentOutcome out = agent_run_user(a, "do something", NULL);
+    g_assert_cmpint(out, ==, AGENT_DONE);
+    g_assert_cmpint(g_atomic_int_get(&with_final.reqs), ==, 1);
+    agent_free(a);
+    session_close(&s);
+    config_free(cfg);
+    mock_llm_stop(&with_final);
+
+    if (saved_xdg) {
+        g_setenv("XDG_CONFIG_HOME", saved_xdg, TRUE);
+    } else {
+        g_unsetenv("XDG_CONFIG_HOME");
+    }
+}
+
+static void modes_chat_personas_vision_test(void) {
+    g_autofree char *tmp = g_dir_make_tmp("colo-modes-XXXXXX", NULL);
+    const char *old_xdg = g_getenv("XDG_CONFIG_HOME");
+    g_autofree char *saved_xdg = old_xdg ? g_strdup(old_xdg) : NULL;
+    g_setenv("XDG_CONFIG_HOME", tmp, TRUE);
+
+    g_setenv("XDG_STATE_HOME", tmp, TRUE);
+    // 1. Pure chat: verbatim system prompt, zero '&' protocol.
+    ProtocolProfile *prof = profile_new_default();
+    g_autofree char *coding = prompt_build(prof);
+    g_assert_nonnull(strstr(coding, "&end"));
+    g_assert_true(profile_set_mode(prof, "chat"));
+    g_assert_true(prof->plain_chat);
+    profile_set_system_prompt(prof, "You are a pirate.", true);
+    g_autofree char *chat = prompt_build(prof);
+    g_assert_cmpstr(chat, ==, "You are a pirate.");
+    g_assert_null(strstr(chat, "&end"));
+    profile_set_system_prompt(prof, "", true);
+    g_autofree char *chat_empty = prompt_build(prof);
+    g_assert_cmpstr(chat_empty, ==, "");
+    g_assert_false(profile_set_mode(prof, "no-such-persona"));
+    g_assert_true(profile_set_mode(prof, "custom"));
+    g_assert_false(prof->plain_chat);
+    g_assert_true(profile_has_pack_enabled(prof, PACK_CORE));
+    g_assert_true(profile_has_pack_enabled(prof, PACK_FS));
+    g_assert_true(profile_set_mode(prof, "agent-coding"));
+    g_assert_false(prof->plain_chat);
+    profile_free(prof);
+
+    // 2. Real chat turn through a mock OpenAI server: system prompt reaches the model verbatim.
+    MockLlm llm;
+    mock_llm_start(&llm, "Arr, hello matey!");
+    ColoConfig *cfg = mock_llm_config(&llm);
+    Session s;
+    g_assert_true(session_open(&s, tmp, ":memory:"));
+    prof = agent_default_profile(cfg);
+    g_assert_true(profile_set_mode(prof, "chat"));
+    profile_set_system_prompt(prof, "You are a pirate.", true);
+    Agent *a = agent_new(&s, cfg, prof);
+    AgentOutcome out = agent_run_user(a, "hi there", NULL);
+    g_assert_cmpint(out, ==, AGENT_DONE);
+    g_assert_cmpint(g_atomic_int_get(&llm.reqs), ==, 1);
+    g_assert_nonnull(strstr(llm.last_body, "You are a pirate."));
+    g_assert_null(strstr(llm.last_body, "&end"));
+    agent_free(a);
+    session_close(&s);
+    config_free(cfg);
+    mock_llm_stop(&llm);
+
+    // 3. Persona addon with skills, scriptless event command, state, watcher and vision.
+    const char *persona_lua =
+        "return {\n"
+        "  name = 'tester', persona = true, agent_name = 'TestBot', role = 'test role',\n"
+        "  replace_prompt = true, system_prompt = 'You are TestBot the tester.',\n"
+        "  packs = { 'skills' }, enable = { 'say', 'final' }, disable = { 'ask', 'plan' },\n"
+        "  skills = { ['rules'] = 'Rule one: be careful.' },\n"
+        "  watch = function(ctx)\n"
+        "    local n = tonumber(colo.state_get('n') or '0') + 1\n"
+        "    colo.state_set('n', tostring(n))\n"
+        "    if n >= 2 then return 'tick ' .. n end\n"
+        "  end,\n"
+        "  commands = {\n"
+        "    note = { handler = 'event', signature = '&note <t>', description = 'Log a note',\n"
+        "             header = true, reply = 'noted' },\n"
+        "    shot = { signature = '&shot', description = 'Attach an image',\n"
+        "      run = function(ctx)\n"
+        "        colo.attach_image_bytes('\\137PNG\\r\\n\\26\\n0000IHDR', 'image/png', 'low')\n"
+        "        return colo.ok('attached')\n"
+        "      end }\n"
+        "  }\n"
+        "}\n";
+    prof = profile_new_default();
+    char err[256] = {0};
+    g_autofree char *installed = NULL;
+    g_assert_true(profile_install_pack_content(prof, "tester.lua", persona_lua, NULL, &installed,
+                                               err, sizeof err));
+    g_assert_cmpstr(installed, ==, "tester");
+    g_assert_true(profile_set_mode(prof, "tester"));
+    g_autofree char *pp = prompt_build(prof);
+    g_assert_nonnull(strstr(pp, "You are TestBot the tester."));
+    g_assert_nonnull(strstr(pp, "&note <t>"));
+
+    int root_fd = workspace_open_root(tmp);
+    ToolContext *tc = tool_context_new(root_fd, tmp);
+    const char *kind = NULL;
+    Block note = {.name = "note", .argument = "hello", .body = g_string_new("")};
+    g_autofree char *note_out = tool_execute_with_profile(tc, prof, &note, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(note_out, "noted"));
+    g_string_free(note.body, TRUE);
+
+    Block shot = {.name = "shot", .argument = "", .body = g_string_new("")};
+    g_autofree char *shot_out = tool_execute_with_profile(tc, prof, &shot, &kind);
+    g_assert_nonnull(shot_out);
+    g_assert_nonnull(strstr(shot_out, "attached"));
+    g_string_free(shot.body, TRUE);
+    GPtrArray *imgs = tool_context_take_images(tc);
+    g_assert_nonnull(imgs);
+    g_assert_cmpuint(imgs->len, ==, 1);
+    g_ptr_array_unref(imgs);
+
+    // Watcher: first tick keeps state and stays silent, second tick fires (state persists).
+    g_autofree char *pack_path = g_build_filename(tmp, "colosseum", "packs", "tester.lua", NULL);
+    g_autofree char *w1 = lua_pack_run_watcher(pack_path, "tester", tmp, NULL);
+    g_assert_null(w1);
+    g_autofree char *w2 = lua_pack_run_watcher(pack_path, "tester", tmp, NULL);
+    g_assert_nonnull(w2);
+    g_assert_nonnull(strstr(w2, "tick 2"));
+
+    g_unsetenv("XDG_STATE_HOME");
+    g_assert_true(profile_delete_custom_pack(prof, "tester", true, err, sizeof err));
+    tool_context_free(tc);
+    workspace_close_root(root_fd);
+    profile_free(prof);
+
+    if (saved_xdg) {
+        g_setenv("XDG_CONFIG_HOME", saved_xdg, TRUE);
+    } else {
+        g_unsetenv("XDG_CONFIG_HOME");
+    }
+}
+
+static long test_http_call_key(const char *method, const char *url, const char *body,
+                               const char *header, char **resp_out) {
+    CURL *c = curl_easy_init();
+    g_assert_nonnull(c);
+    GString *buf = g_string_new(NULL);
+    struct curl_slist *hdrs = NULL;
+    if (body) {
+        hdrs = curl_slist_append(hdrs, "Content-Type: application/json");
+    }
+    if (header) {
+        hdrs = curl_slist_append(hdrs, header);
+    }
+    curl_easy_setopt(c, CURLOPT_URL, url);
+    curl_easy_setopt(c, CURLOPT_CUSTOMREQUEST, method);
+    if (body) {
+        curl_easy_setopt(c, CURLOPT_POSTFIELDS, body);
+    }
+    if (hdrs) {
+        curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdrs);
+    }
+    curl_easy_setopt(c, CURLOPT_TIMEOUT, 5L);
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, test_curl_write);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, buf);
+    CURLcode rc = curl_easy_perform(c);
+    long code = 0;
+    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+    curl_slist_free_all(hdrs);
+    curl_easy_cleanup(c);
+    g_assert_cmpint(rc, ==, CURLE_OK);
+    *resp_out = g_string_free(buf, false);
+    return code;
+}
+
+static void headless_auth_profile_events_test(void) {
+    g_autofree char *tmp = g_dir_make_tmp("colo-headless-XXXXXX", NULL);
+    const char *old_xdg = g_getenv("XDG_CONFIG_HOME");
+    g_autofree char *saved_xdg = old_xdg ? g_strdup(old_xdg) : NULL;
+    g_setenv("XDG_CONFIG_HOME", tmp, TRUE);
+
+    MockLlm llm;
+    mock_llm_start(&llm, "&final event handled\\n&end\\n");
+    ColoConfig *cfg = mock_llm_config(&llm);
+    Session s;
+    g_assert_true(session_open(&s, tmp, ":memory:"));
+    ProtocolProfile *prof = agent_default_profile(cfg);
+    ColoServerConfig opts = {.host = "127.0.0.1", .port = 0, .api_only = true,
+                             .auth_token = "secret123"};
+    char err[256] = {0};
+    ColoServer *srv = colo_server_new(&s, cfg, prof, &opts, err, sizeof err);
+    g_assert_nonnull(srv);
+    g_assert_true(colo_server_start_async(srv));
+    int port = colo_server_port(srv);
+
+    g_autofree char *u_prof = g_strdup_printf("http://127.0.0.1:%d/api/profile", port);
+    g_autofree char *r = NULL;
+    // No token / wrong token / token that merely shares a prefix are rejected.
+    g_assert_cmpint(test_http_call("GET", u_prof, NULL, NULL, &r), ==, 401);
+    g_clear_pointer(&r, g_free);
+    g_assert_cmpint(test_http_call("GET", u_prof, NULL, "secret", &r), ==, 401);
+    g_clear_pointer(&r, g_free);
+    g_autofree char *u_prefix = g_strdup_printf("%s?token=secret1234", u_prof);
+    g_assert_cmpint(test_http_call("GET", u_prefix, NULL, NULL, &r), ==, 401);
+    g_clear_pointer(&r, g_free);
+    // Bearer, X-API-Key and ?token= all work with the exact token.
+    g_assert_cmpint(test_http_call("GET", u_prof, NULL, "secret123", &r), ==, 200);
+    g_assert_nonnull(strstr(r, "agent-coding"));
+    g_clear_pointer(&r, g_free);
+    g_assert_cmpint(test_http_call_key("GET", u_prof, NULL, "X-API-Key: secret123", &r), ==, 200);
+    g_clear_pointer(&r, g_free);
+    g_autofree char *u_query = g_strdup_printf("%s?token=secret123", u_prof);
+    g_assert_cmpint(test_http_call("GET", u_query, NULL, NULL, &r), ==, 200);
+    g_clear_pointer(&r, g_free);
+
+    // Switch to pure chat and back.
+    g_assert_cmpint(test_http_call("PATCH", u_prof, "{\"agent_name\":\"Blocked\"}", "secret123", &r),
+                    ==, 403);
+    g_clear_pointer(&r, g_free);
+    g_assert_cmpint(test_http_call("PATCH", u_prof, "{\"mode\":\"chat\",\"system_prompt\":\"Be brief.\"}",
+                                   "secret123", &r), ==, 200);
+    g_assert_nonnull(strstr(r, "\"chat\""));
+    g_assert_nonnull(strstr(r, "\"plain_chat\":true"));
+    g_clear_pointer(&r, g_free);
+    g_assert_cmpint(test_http_call("PATCH", u_prof, "{\"mode\":\"bogus\"}", "secret123", &r), ==, 404);
+    g_clear_pointer(&r, g_free);
+    g_assert_cmpint(test_http_call("PATCH", u_prof, "{\"mode\":\"agent-coding\"}", "secret123", &r),
+                    ==, 200);
+    g_assert_nonnull(strstr(r, "\"plain_chat\":false"));
+    g_clear_pointer(&r, g_free);
+
+    // Events: missing message is a 400; a valid event reaches the model.
+    g_autofree char *u_ev = g_strdup_printf("http://127.0.0.1:%d/api/event", port);
+    g_assert_cmpint(test_http_call("POST", u_ev, "{}", "secret123", &r), ==, 400);
+    g_clear_pointer(&r, g_free);
+    g_assert_cmpint(test_http_call("POST", u_ev, "{\"message\":\"price alert\",\"source\":\"test\",\"wait\":true}",
+                                   "secret123", &r), ==, 200);
+    g_assert_nonnull(strstr(r, "\"ok\":true"));
+    g_assert_cmpint(g_atomic_int_get(&llm.reqs), >=, 1);
+    g_assert_nonnull(strstr(llm.last_body, "price alert"));
+    g_clear_pointer(&r, g_free);
+
+    colo_server_free(srv);
+    profile_free(prof);
+    config_free(cfg);
+    session_close(&s);
+    mock_llm_stop(&llm);
+    if (saved_xdg) {
+        g_setenv("XDG_CONFIG_HOME", saved_xdg, TRUE);
+    } else {
+        g_unsetenv("XDG_CONFIG_HOME");
+    }
+}
 int main(int argc, char **argv) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -3344,5 +3729,8 @@ int main(int argc, char **argv) {
     g_test_add_func("/tools/bash-no-workspace-pollution", bash_no_workspace_pollution_test);
     g_test_add_func("/tools/timer-and-grep-fixes", timer_enhancements_test);
     g_test_add_func("/updater/semver-and-mock-release", updater_semver_and_mock_release_test);
+    g_test_add_func("/agent/say-vs-final", say_vs_final_test);
+    g_test_add_func("/profile/modes-chat-personas-vision", modes_chat_personas_vision_test);
+    g_test_add_func("/server/headless-auth-profile-events", headless_auth_profile_events_test);
     return g_test_run();
 }

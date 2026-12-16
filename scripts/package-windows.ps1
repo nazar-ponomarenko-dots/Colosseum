@@ -1,5 +1,5 @@
 param(
-  [string]$Version = "1.6.0",
+  [string]$Version = "1.6.1",
   [string]$Tag = "",
   [string]$BuildDir = "build-release",
   [switch]$SkipTests,
@@ -108,8 +108,8 @@ Remove-Item -Force -ErrorAction SilentlyContinue $ZipPath
 Compress-Archive -Path $StageDir -DestinationPath $ZipPath -CompressionLevel Optimal
 Write-Host "Created portable archive: $ZipPath"
 
-# Build Native Lightweight Online Windows Setup Installer (.exe, ~250 KB, downloads latest GitHub release)
-$SetupPath = Join-Path $DistRoot "$StageName-setup.exe"
+# Build Native Lightweight Online Windows Setup Installer (version-agnostic: always fetches latest GitHub release)
+$SetupPath = Join-Path $DistRoot "colosseum-windows-x64-setup.exe"
 if (-not $NoInstaller) {
   Write-Host "Building native lightweight online Windows Setup Installer..."
   $InstBuildDir = Join-Path $BuildPath "installer"
@@ -123,7 +123,7 @@ if (-not $NoInstaller) {
 
   Remove-Item -Force -ErrorAction SilentlyContinue $SetupPath
   $CcBin = if (Test-Path "$MsysPrefix\bin\cc.exe") { "$MsysPrefix\bin\cc.exe" } else { "$MsysPrefix\bin\gcc.exe" }
-  & $CcBin -O2 -Wall -Wextra -municode -mwindows "-DAPP_VERSION_RAW=$Version" `
+  & $CcBin -O2 -Wall -Wextra -municode -mwindows `
     $InstSrc $InstRes -o $SetupPath `
     "-Wl,-Bstatic" -lz "-Wl,-Bdynamic" `
     -lwinhttp -lbcrypt -lgdiplus -ldwmapi -lcomctl32 -lole32 -lshell32 -luuid -ladvapi32 -lgdi32 -luser32

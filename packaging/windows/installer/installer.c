@@ -34,7 +34,7 @@
 #define APP_VERSION COLO_STR(APP_VERSION_RAW)
 #endif
 #ifndef APP_VERSION
-#define APP_VERSION "1.6.0"
+#define APP_VERSION ""
 #endif
 
 #define APP_WNAME L"Colosseum"
@@ -1222,14 +1222,21 @@ static void register_uninstall_entry(const wchar_t *dest_dir) {
         return;
     }
     wchar_t disp_name[128], disp_icon[MAX_PATH], uninst_cmd[MAX_PATH + 32];
-    _snwprintf(disp_name, 128, L"Colosseum %ls", g_app.app_ver);
+    if (g_app.app_ver[0]) {
+        _snwprintf(disp_name, 128, L"Colosseum %ls", g_app.app_ver);
+    } else {
+        wcsncpy(disp_name, L"Colosseum", 127);
+        disp_name[127] = L'\0';
+    }
     _snwprintf(disp_icon, MAX_PATH, L"%ls\\bin\\colo.exe,0", dest_dir);
     _snwprintf(uninst_cmd, MAX_PATH + 32, L"\"%ls\\Uninstall.exe\" --uninstall", dest_dir);
 
     RegSetValueExW(hk, L"DisplayName", 0, REG_SZ, (const BYTE *)disp_name,
                    (DWORD)((wcslen(disp_name) + 1) * sizeof(wchar_t)));
-    RegSetValueExW(hk, L"DisplayVersion", 0, REG_SZ, (const BYTE *)g_app.app_ver,
-                   (DWORD)((wcslen(g_app.app_ver) + 1) * sizeof(wchar_t)));
+    if (g_app.app_ver[0]) {
+        RegSetValueExW(hk, L"DisplayVersion", 0, REG_SZ, (const BYTE *)g_app.app_ver,
+                       (DWORD)((wcslen(g_app.app_ver) + 1) * sizeof(wchar_t)));
+    }
     const wchar_t *pub = L"Colosseum";
     RegSetValueExW(hk, L"Publisher", 0, REG_SZ, (const BYTE *)pub,
                    (DWORD)((wcslen(pub) + 1) * sizeof(wchar_t)));
@@ -1656,7 +1663,15 @@ static void paint_ui(HDC hdc, int w, int h) {
 
     if (g_app.screen == SCREEN_INSTALL) {
         wchar_t ver_badge[48];
-        _snwprintf(ver_badge, 48, L"v%ls", g_app.app_ver);
+        if (g_app.app_ver[0]) {
+            _snwprintf(ver_badge, 48, L"v%ls", g_app.app_ver);
+        } else if (!g_app.has_payload && !g_app.override_zip[0] && !g_app.remote_checked) {
+            wcsncpy(ver_badge, L"Checking...", 47);
+            ver_badge[47] = L'\0';
+        } else {
+            wcsncpy(ver_badge, L"Latest", 47);
+            ver_badge[47] = L'\0';
+        }
         draw_header(hdc, g, pad, cw, L"Colosseum", ver_badge, V_ACCENT,
                     L"Colosseum Harness  ·  Terminal TUI, Local Web UI & Autonomous Agents");
 
@@ -1706,12 +1721,19 @@ static void paint_ui(HDC hdc, int w, int h) {
         draw_button(hdc, g, HIT_BTN_CANCEL, b_can, BTN_GHOST, L"Cancel");
         draw_button(hdc, g, HIT_BTN_PRIMARY, b_pri, BTN_PRIMARY, L"Install Colosseum");
     } else if (g_app.screen == SCREEN_MANAGE) {
-        bool same_ver = (_wcsicmp(g_app.installed_ver, g_app.app_ver) == 0);
+        bool has_target = g_app.app_ver[0] != L'\0';
+        bool same_ver = has_target && g_app.installed_ver[0] &&
+                        (_wcsicmp(g_app.installed_ver, g_app.app_ver) == 0);
         wchar_t badge[96];
         if (same_ver) {
             _snwprintf(badge, 96, L"v%ls installed", g_app.app_ver);
-        } else {
+        } else if (has_target && g_app.installed_ver[0]) {
             _snwprintf(badge, 96, L"v%ls -> v%ls", g_app.installed_ver, g_app.app_ver);
+        } else if (g_app.installed_ver[0]) {
+            _snwprintf(badge, 96, L"v%ls installed", g_app.installed_ver);
+        } else {
+            wcsncpy(badge, L"Installed", 95);
+            badge[95] = L'\0';
         }
         draw_header(hdc, g, pad, cw, L"Colosseum", badge, same_ver ? V_ADDED : V_ACCENT,
                     g_app.install_dir);
@@ -1757,8 +1779,11 @@ static void paint_ui(HDC hdc, int w, int h) {
         wchar_t pri_lbl[64];
         if (same_ver) {
             _snwprintf(pri_lbl, 64, L"Reinstall v%ls", g_app.app_ver);
-        } else {
+        } else if (has_target) {
             _snwprintf(pri_lbl, 64, L"Update to v%ls", g_app.app_ver);
+        } else {
+            wcsncpy(pri_lbl, L"Update to latest", 63);
+            pri_lbl[63] = L'\0';
         }
         RECT b_pri = {pad + cw - S(156), btn_y, pad + cw, btn_y + btn_h};
         RECT b_can = {b_pri.left - S(94), btn_y, b_pri.left - S(10), btn_y + btn_h};
@@ -1767,8 +1792,14 @@ static void paint_ui(HDC hdc, int w, int h) {
         draw_button(hdc, g, HIT_BTN_PRIMARY, b_pri, BTN_PRIMARY, pri_lbl);
     } else if (g_app.screen == SCREEN_UNINSTALL) {
         wchar_t badge[64];
-        _snwprintf(badge, 64, L"v%ls",
-                   g_app.installed_ver[0] ? g_app.installed_ver : g_app.app_ver);
+        if (g_app.installed_ver[0]) {
+            _snwprintf(badge, 64, L"v%ls", g_app.installed_ver);
+        } else if (g_app.app_ver[0]) {
+            _snwprintf(badge, 64, L"v%ls", g_app.app_ver);
+        } else {
+            wcsncpy(badge, L"Installed", 63);
+            badge[63] = L'\0';
+        }
         draw_header(hdc, g, pad, cw, L"Uninstall Colosseum", badge, V_REMOVED, g_app.install_dir);
 
         RECT c1 = {pad, S(94), pad + cw, S(286)};
@@ -1866,7 +1897,12 @@ static void paint_ui(HDC hdc, int w, int h) {
 
         if (ok && g_app.active_op != OP_UNINSTALL) {
             wchar_t s1[128];
-            _snwprintf(s1, 128, L"Colosseum v%ls is ready to use.", g_app.app_ver);
+            if (g_app.app_ver[0]) {
+                _snwprintf(s1, 128, L"Colosseum v%ls is ready to use.", g_app.app_ver);
+            } else {
+                wcsncpy(s1, L"Colosseum is ready to use.", 127);
+                s1[127] = L'\0';
+            }
             RECT r1 = {pad + S(18), S(124), pad + cw - S(18), S(148)};
             draw_text_rc(hdc, g_app.f_h2, V_ADDED, r1, s1, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             RECT r2 = {pad + S(18), S(156), pad + cw - S(18), S(178)};
@@ -2110,7 +2146,12 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_APP_META: {
         wchar_t wtitle[128];
-        _snwprintf(wtitle, 128, L"Colosseum %ls Setup", g_app.app_ver);
+        if (g_app.app_ver[0]) {
+            _snwprintf(wtitle, 128, L"Colosseum v%ls Setup", g_app.app_ver);
+        } else {
+            wcsncpy(wtitle, L"Colosseum Setup", 127);
+            wtitle[127] = L'\0';
+        }
         SetWindowTextW(hwnd, wtitle);
         InvalidateRect(hwnd, NULL, FALSE);
         return 0;
@@ -2339,7 +2380,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nCmd
     int wy = work.top + ((work.bottom - work.top) - wh) / 2;
 
     wchar_t wtitle[128];
-    _snwprintf(wtitle, 128, L"Colosseum %ls Setup", g_app.app_ver);
+    if (g_app.app_ver[0]) {
+        _snwprintf(wtitle, 128, L"Colosseum v%ls Setup", g_app.app_ver);
+    } else {
+        wcsncpy(wtitle, L"Colosseum Setup", 127);
+        wtitle[127] = L'\0';
+    }
     g_app.hwnd = CreateWindowExW(0, wc.lpszClassName, wtitle, style, wx, wy, ww, wh, NULL, NULL,
                                  hInst, NULL);
     if (!g_app.hwnd) {

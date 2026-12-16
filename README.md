@@ -15,10 +15,10 @@
 <p align="center">
   <a href="#install">Install</a>&nbsp;&nbsp;·&nbsp;
   <a href="#quickstart">Quickstart</a>&nbsp;&nbsp;·&nbsp;
-  <a href="docs/customization.md">Customize</a>&nbsp;&nbsp;�&nbsp;
-  <a href="docs/addons.md">Addons</a>&nbsp;&nbsp;�&nbsp;
-  <a href="docs/themes.md">Themes</a>&nbsp;&nbsp;�&nbsp;
-  <a href="examples/">Examples</a>&nbsp;&nbsp;�&nbsp;
+  <a href="docs/customization.md">Customize</a>&nbsp;&nbsp;·&nbsp;
+  <a href="docs/addons.md">Addons</a>&nbsp;&nbsp;·&nbsp;<a href="docs/skills.md">Skills</a>&nbsp;&nbsp;·&nbsp;
+  <a href="docs/themes.md">Themes</a>&nbsp;&nbsp;·&nbsp;
+  <a href="examples/">Examples</a>&nbsp;&nbsp;·&nbsp;
   <a href="docs/server.md">Web UI &amp; Backend</a>&nbsp;&nbsp;·&nbsp;
   <a href="docs/benchmark.md">Benchmark vs OpenCode</a>&nbsp;&nbsp;·&nbsp;
   <a href="docs/tui.md">TUI &amp; Keys</a>&nbsp;&nbsp;·&nbsp;
@@ -46,7 +46,7 @@ curl -fsSL https://raw.githubusercontent.com/pka-human/Colosseum/main/scripts/un
 
 ### Windows (x64)
 
-Download and run **`colosseum-v1.5.0-windows-x64-setup.exe`** from [GitHub Releases](https://github.com/pka-human/Colosseum/releases) (Vesper-themed per-user installer with Install, Update & Uninstall), or extract the portable **`colosseum-v1.5.0-windows-x64.zip`**.
+Download and run [**`colosseum-windows-x64-setup.exe`**](https://github.com/pka-human/Colosseum/releases/latest/download/colosseum-windows-x64-setup.exe) (lightweight ~350 KB online installer — always fetches & verifies the latest release per-user, with Install, Update & Uninstall), or grab a portable ZIP from [GitHub Releases](https://github.com/pka-human/Colosseum/releases).
 
 > **Auto-Update:** Colosseum checks GitHub Releases automatically and shows an in-app **New Version Available** dialog in both TUI (`/update`) and Web UI (with **Not now**). Accepting downloads, verifies SHA-256, updates in place, and restarts seamlessly (reloading Web UI tabs automatically). You can also run `colo update` from the terminal.
 
@@ -93,7 +93,7 @@ Measured on 5 multi-file C engineering tasks (`deepseek-v4.1-flash`, identical p
 Grab the latest release from [GitHub Releases](https://github.com/pka-human/Colosseum/releases):
 
 - **macOS (arm64 / x64) & Linux (x64 / arm64):** Run the one-line installer at the top of this README (installs to `~/.local/lib/colosseum` and links `~/.local/bin/colo`), or extract the `.tar.gz` archive manually and run `./colo` or `./colo web`.
-- **Windows (x64):** Run **`colosseum-v1.5.0-windows-x64-setup.exe`** (native Vesper-themed per-user installer with Install, Update & Uninstall + optional "Also remove settings", adds `colo` to User `PATH` by default and cleans it up on uninstall), or extract the portable **`colosseum-v1.5.0-windows-x64.zip`** (`colo-web.cmd`, `colo.cmd`, or `.\install.ps1`).
+- **Windows (x64):** Run [**`colosseum-windows-x64-setup.exe`**](https://github.com/pka-human/Colosseum/releases/latest/download/colosseum-windows-x64-setup.exe) (lightweight online Vesper-themed per-user installer that fetches & verifies the latest release, with Install, Update & Uninstall + optional "Also remove settings"), or extract the portable ZIP (`colo-web.cmd`, `colo.cmd`, or `.\install.ps1`).
 
 ### Run Modes
 

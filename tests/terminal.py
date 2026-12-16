@@ -183,7 +183,7 @@ def exercise(exe, root, env):
         os.write(master, b'example.txt:2-2\r')
         until('tool,')
         os.write(master, b'\x1b[<35;4;6M')
-        until('48;2;45;45;45m')
+        until('48;2;44;44;44m')
         click(4, 6)
         until('&read example.txt:2-2')
         until('second')
@@ -227,7 +227,7 @@ def exercise(exe, root, env):
         os.write(master, b'\x1b[200~&say ### Markdown fixture\n\n```python\ndef answer():\n    return 42\n```\x1b[201~\r')
         until('Markdown fixture')
         until('42')
-        assert b'38;2;246;148;255' in received[offset:], 'missing OpenCode Aura keyword color'
+        assert b'38;2;160;160;160' in received[offset:], 'missing Vesper keyword color'
         assert b'```python' not in received[offset:]
         os.write(master, b'unsent draft\x1b[A\x1b[B')
         until('unsent draft')
@@ -248,16 +248,16 @@ def exercise(exe, root, env):
         until('Color theme')
         until('Background')
         until('Accent')
-        until('#0F0F0F')
-        until('#A277FF')
+        until('#101010')
+        until('#FFC799')
         os.write(master, b'\x1b[B\r')
-        until('48;2;30;30;46m')
+        until('48;2;13;17;23m')
         os.write(master, b'/theme\r')
         until('Color theme')
         os.write(master, b'\x1b[B')
-        until('48;2;40;42;54m')
+        until('48;2;253;246;227m')
         escape()
-        assert pathlib.Path(env['XDG_CONFIG_HOME'], 'colosseum/theme').read_text() == 'Catppuccin'
+        assert pathlib.Path(env['XDG_CONFIG_HOME'], 'colosseum/theme').read_text() == 'GitHub Dark'
         os.write(master, b'exit\r')
         until('\x1b[?1049l')
         assert proc.wait(timeout=2) == 0

@@ -246,7 +246,9 @@ if [ "$NO_PATH" != "1" ]; then
   esac
 fi
 
-VER_OUT="$("${INSTALL_DIR}/colo" --version 2>/dev/null || echo "Colosseum ${TAG}")"
+if ! VER_OUT="$("${INSTALL_DIR}/colo" --version 2>&1)"; then
+  err "Installed binary failed to start: ${VER_OUT}"
+fi
 printf '\n'
 say "Installed ${VER_OUT}"
 printf '    Runtime:  %s\n' "$INSTALL_DIR"

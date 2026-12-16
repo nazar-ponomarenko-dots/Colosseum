@@ -1146,6 +1146,12 @@ static char *do_patch(ToolContext *tc, const char *arg, const char *body, const 
         *kind = "err";
         return g_strdup_printf("patch stale: %s: read it with &read before patching", key);
     }
+    g_autofree char *patch_bin = g_find_program_in_path("patch");
+    if (!patch_bin) {
+        *kind = "err";
+        return g_strdup(
+            "patch unavailable: 'patch' utility is not installed on this system — use &edit instead");
+    }
     notify_before_mutate(tc, abs);
     g_autofree char *tmp_path = NULL;
     int tfd = g_file_open_tmp("colo-patch-XXXXXX", &tmp_path, NULL);
@@ -1290,6 +1296,169 @@ static char *do_find(ToolContext *tc, const char *arg, const char **kind) {
     return g_string_free(out, false);
 }
 
+static int grep_cmp_str(gconstpointer a, gconstpointer b) {
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+    return strcmp(sa ? sa : "", sb ? sb : "");
+}
+
+static bool grep_skip_dir(const char *name) {
+    return !name || !*name || !strcmp(name, ".") || !strcmp(name, "..") || !strcmp(name, ".git") ||
+           !strcmp(name, ".colosseum") || !strcmp(name, "node_modules");
+}
+
+static bool grep_skip_file(const char *name) {
+    return !name || !*name || g_str_equal(name, ".env") || g_str_has_prefix(name, ".env.");
+}
+
+static void grep_collect_files(const char *abs_path, const char *rel_prefix, const char *glob,
+                               GPtrArray *files, int depth) {
+    if (depth > 24 || files->len >= 4000) {
+        return;
+    }
+    if (g_file_test(abs_path, G_FILE_TEST_IS_REGULAR)) {
+        g_autofree char *base = g_path_get_basename(abs_path);
+        if (!grep_skip_file(base) && (!glob || !*glob || g_pattern_match_simple(glob, base) ||
+                                      g_pattern_match_simple(glob, rel_prefix))) {
+            g_ptr_array_add(files, g_strdup(rel_prefix));
+        }
+        return;
+    }
+    if (!g_file_test(abs_path, G_FILE_TEST_IS_DIR)) {
+        return;
+    }
+    GDir *d = g_dir_open(abs_path, 0, NULL);
+    if (!d) {
+        return;
+    }
+    const char *ent;
+    while ((ent = g_dir_read_name(d)) != NULL && files->len < 4000) {
+        g_autofree char *child_abs = g_build_filename(abs_path, ent, NULL);
+        g_autofree char *child_rel =
+            (rel_prefix && *rel_prefix && !g_str_equal(rel_prefix, "."))
+                ? g_strdup_printf("%s/%s", rel_prefix, ent)
+                : g_strdup(ent);
+        if (g_file_test(child_abs, G_FILE_TEST_IS_DIR)) {
+            if (!grep_skip_dir(ent) && !g_file_test(child_abs, G_FILE_TEST_IS_SYMLINK)) {
+                grep_collect_files(child_abs, child_rel, glob, files, depth + 1);
+            }
+        } else if (g_file_test(child_abs, G_FILE_TEST_IS_REGULAR)) {
+            if (!grep_skip_file(ent) && (!glob || !*glob || g_pattern_match_simple(glob, ent) ||
+                                         g_pattern_match_simple(glob, child_rel))) {
+                g_ptr_array_add(files, g_steal_pointer(&child_rel));
+            }
+        }
+    }
+    g_dir_close(d);
+}
+
+// Built-in pure-C PCRE2 grep fallback (used on clean Windows when neither rg nor grep is on PATH).
+static char *do_grep_native(ToolContext *tc, const char *abs, const char *key, const char *pattern,
+                            const char *mode, int limit, int ctx, const char *glob, bool ci,
+                            bool lit, const char **kind) {
+    g_autofree char *pat_use = lit ? g_regex_escape_string(pattern, -1) : g_strdup(pattern);
+    g_autoptr(GError) gerr = NULL;
+    GRegexCompileFlags cflags = (ci ? G_REGEX_CASELESS : 0) | G_REGEX_OPTIMIZE;
+    g_autoptr(GRegex) re = g_regex_new(pat_use, cflags, 0, &gerr);
+    if (!re) {
+        *kind = "err";
+        return g_strdup_printf("grep error: %s", gerr ? gerr->message : "invalid pattern");
+    }
+
+    g_autoptr(GPtrArray) files = g_ptr_array_new_with_free_func(g_free);
+    grep_collect_files(abs, key, glob, files, 0);
+    g_ptr_array_sort(files, grep_cmp_str);
+
+    g_autoptr(GPtrArray) hits = g_ptr_array_new_with_free_func(g_free);
+    bool mode_files = g_str_equal(mode, "files");
+    bool mode_count = g_str_equal(mode, "count");
+    bool single_file = g_file_test(abs, G_FILE_TEST_IS_REGULAR);
+
+    for (guint fi = 0; fi < files->len; fi++) {
+        const char *rel = files->pdata[fi];
+        g_autofree char *full = single_file ? g_strdup(abs) : g_build_filename(tc->root_path, rel, NULL);
+        struct stat st;
+        if (stat(full, &st) != 0 || st.st_size > 4 * 1024 * 1024) {
+            continue;
+        }
+        g_autofree char *data = NULL;
+        gsize len = 0;
+        if (!g_file_get_contents(full, &data, &len, NULL) || !data) {
+            continue;
+        }
+        size_t probe = MIN(len, (size_t)4096);
+        if (memchr(data, '\0', probe) != NULL) {
+            continue;
+        }
+        g_auto(GStrv) flines = g_strsplit(data, "\n", -1);
+        int nlines = (int)g_strv_length(flines);
+        if (nlines > 0 && !*flines[nlines - 1]) {
+            nlines--;
+        }
+        if (mode_files) {
+            for (int li = 0; li < nlines; li++) {
+                if (g_regex_match(re, flines[li], 0, NULL)) {
+                    g_ptr_array_add(hits, g_strdup(rel));
+                    break;
+                }
+            }
+        } else if (mode_count) {
+            int cnt = 0;
+            for (int li = 0; li < nlines; li++) {
+                if (g_regex_match(re, flines[li], 0, NULL)) {
+                    cnt++;
+                }
+            }
+            if (cnt > 0) {
+                g_ptr_array_add(hits, g_strdup_printf("%s:%d", rel, cnt));
+            }
+        } else {
+            int last_emitted = -1;
+            for (int li = 0; li < nlines; li++) {
+                if (!g_regex_match(re, flines[li], 0, NULL)) {
+                    continue;
+                }
+                int lo = MAX(0, li - ctx);
+                int hi = MIN(nlines - 1, li + ctx);
+                for (int k = lo; k <= hi; k++) {
+                    if (k <= last_emitted) {
+                        continue;
+                    }
+                    g_autofree char *ln = g_strdup(flines[k]);
+                    size_t ll = strlen(ln);
+                    if (ll > 0 && ln[ll - 1] == '\r') {
+                        ln[ll - 1] = '\0';
+                    }
+                    char sep = (k == li) ? ':' : '-';
+                    g_ptr_array_add(hits, single_file
+                                              ? g_strdup_printf("%d%c%s", k + 1, sep, ln)
+                                              : g_strdup_printf("%s:%d%c%s", rel, k + 1, sep, ln));
+                    last_emitted = k;
+                }
+            }
+        }
+    }
+
+    GString *res = g_string_new(NULL);
+    g_string_append_printf(res, "grep %s: %u matches", key, hits->len);
+    guint shown = 0;
+    size_t chars = 0;
+    for (guint i = 0; i < hits->len && (int)shown < limit && chars < 8000; i++) {
+        g_autofree char *line = g_utf8_make_valid(hits->pdata[i], -1);
+        if (strlen(line) > 400) {
+            line[400] = '\0';
+        }
+        g_string_append_printf(res, "\n%s", line);
+        chars += strlen(line) + 1;
+        shown++;
+    }
+    if (shown < hits->len) {
+        g_string_append_printf(res, "\n… (%u of %u matches shown)", shown, hits->len);
+    }
+    *kind = "out";
+    return g_string_free(res, false);
+}
+
 static char *do_grep(ToolContext *tc, const char *arg, const char *body, const char **kind) {
     g_autoptr(GPtrArray) toks = tools_tokenize(arg);
     if (!toks->len) {
@@ -1334,6 +1503,10 @@ static char *do_grep(ToolContext *tc, const char *arg, const char *body, const c
     }
 
     g_autofree char *rg_path = g_find_program_in_path("rg");
+    g_autofree char *grep_path = rg_path ? NULL : g_find_program_in_path("grep");
+    if (!rg_path && !grep_path) {
+        return do_grep_native(tc, abs, key, pattern, mode, limit, ctx, glob, ci, lit, kind);
+    }
     g_autoptr(GPtrArray) argv = g_ptr_array_new_with_free_func(g_free);
     if (rg_path) {
         g_ptr_array_add(argv, g_strdup(rg_path));
@@ -1563,16 +1736,65 @@ static char *find_win_bash(void) {
         }
     }
     const char *cands[] = {
-        "C:/msys64/usr/bin/bash.exe",
         "C:/Program Files/Git/bin/bash.exe",
         "C:/Program Files/Git/usr/bin/bash.exe",
+        "C:/Program Files (x86)/Git/bin/bash.exe",
+        "C:/msys64/usr/bin/bash.exe",
     };
     for (size_t i = 0; i < G_N_ELEMENTS(cands); i++) {
         if (g_file_test(cands[i], G_FILE_TEST_IS_REGULAR)) {
             return g_strdup(cands[i]);
         }
     }
+    const char *la = g_getenv("LOCALAPPDATA");
+    if (la && *la) {
+        g_autofree char *user_git = g_build_filename(la, "Programs", "Git", "bin", "bash.exe", NULL);
+        if (g_file_test(user_git, G_FILE_TEST_IS_REGULAR)) {
+            return g_steal_pointer(&user_git);
+        }
+    }
     return NULL;
+}
+
+static char *find_win_powershell(void) {
+    g_autofree char *pwsh = g_find_program_in_path("pwsh");
+    if (pwsh) {
+        return g_steal_pointer(&pwsh);
+    }
+    g_autofree char *ps = g_find_program_in_path("powershell");
+    if (ps) {
+        return g_steal_pointer(&ps);
+    }
+    const char *sys_ps = "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
+    if (g_file_test(sys_ps, G_FILE_TEST_IS_REGULAR)) {
+        return g_strdup(sys_ps);
+    }
+    return NULL;
+}
+
+static char *encode_ps_utf16le_b64(const char *script) {
+    g_autofree char *full = g_strdup_printf(
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+        "$OutputEncoding=[System.Text.Encoding]::UTF8;\n%s",
+        script ? script : "");
+    glong n16 = 0;
+    g_autofree gunichar2 *u16 = g_utf8_to_utf16(full, -1, NULL, &n16, NULL);
+    if (!u16 || n16 <= 0) {
+        return NULL;
+    }
+    return g_base64_encode((const guchar *)u16, (gsize)n16 * sizeof(gunichar2));
+}
+
+const char *tools_active_shell_desc(void) {
+    g_autofree char *bash = find_win_bash();
+    if (bash) {
+        return "bash (Windows)";
+    }
+    g_autofree char *ps = find_win_powershell();
+    if (ps) {
+        return "powershell (Windows — bash not installed; write PowerShell commands in &bash body)";
+    }
+    return "cmd.exe (Windows — bash not installed; write cmd.exe commands in &bash body)";
 }
 
 static bool win_spawn_shell_to_log(const char *cwd, const char *body, const char *log_path,
@@ -1588,11 +1810,61 @@ static bool win_spawn_shell_to_log(const char *cwd, const char *body, const char
     int errfd = dup(logfd);
     int devnull = open("NUL", O_RDONLY);
     g_autofree char *bash = find_win_bash();
+    g_autofree char *ps = bash ? NULL : find_win_powershell();
+    g_autofree char *ps_b64 = NULL;
+    g_autofree char *ps_file = NULL;
     g_auto(GStrv) envp = build_scrubbed_win_env();
+
     char *bash_argv[] = {bash ? bash : (char *)"bash", "-c", (char *)(body ? body : ""), NULL};
+    char *ps_enc_argv[] = {ps ? ps : (char *)"powershell.exe",
+                           "-NoProfile",
+                           "-NonInteractive",
+                           "-ExecutionPolicy",
+                           "Bypass",
+                           "-EncodedCommand",
+                           NULL,
+                           NULL};
+    char *ps_file_argv[] = {ps ? ps : (char *)"powershell.exe",
+                            "-NoProfile",
+                            "-NonInteractive",
+                            "-ExecutionPolicy",
+                            "Bypass",
+                            "-File",
+                            NULL,
+                            NULL};
     char *cmd_argv[] = {"cmd.exe", "/C", (char *)(body ? body : ""), NULL};
-    char **argv = bash ? bash_argv : cmd_argv;
-    GSpawnFlags flags = G_SPAWN_DO_NOT_REAP_CHILD | (bash ? 0 : G_SPAWN_SEARCH_PATH);
+
+    char **argv = cmd_argv;
+    GSpawnFlags flags = G_SPAWN_DO_NOT_REAP_CHILD | G_SPAWN_SEARCH_PATH;
+    if (bash) {
+        argv = bash_argv;
+        flags = G_SPAWN_DO_NOT_REAP_CHILD;
+    } else if (ps) {
+        size_t blen = body ? strlen(body) : 0;
+        if (blen <= 6000) {
+            ps_b64 = encode_ps_utf16le_b64(body);
+        }
+        if (ps_b64) {
+            ps_enc_argv[6] = ps_b64;
+            argv = ps_enc_argv;
+            flags = G_SPAWN_DO_NOT_REAP_CHILD;
+        } else {
+            g_autofree char *rdir = colosseum_temp_run_dir();
+            static gint ps_seq = 0;
+            ps_file = g_strdup_printf("%s/ps-%d-%d.ps1", rdir, (int)getpid(),
+                                      (int)g_atomic_int_add(&ps_seq, 1));
+            g_autofree char *script = g_strdup_printf(
+                "\xEF\xBB\xBF[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+                "$OutputEncoding=[System.Text.Encoding]::UTF8;\r\n%s\r\n",
+                body ? body : "");
+            if (g_file_set_contents(ps_file, script, -1, NULL)) {
+                ps_file_argv[6] = ps_file;
+                argv = ps_file_argv;
+                flags = G_SPAWN_DO_NOT_REAP_CHILD;
+            }
+        }
+    }
+
     g_autoptr(GError) gerr = NULL;
     bool ok = g_spawn_async_with_fds(cwd, argv, envp, flags, NULL, NULL, pid_out, devnull, logfd,
                                      errfd >= 0 ? errfd : logfd, &gerr);
@@ -1609,6 +1881,10 @@ static bool win_spawn_shell_to_log(const char *cwd, const char *body, const char
     return ok;
 }
 #else
+const char *tools_active_shell_desc(void) {
+    return "bash";
+}
+
 static void scrub_child_env(void) {
     static const char *const secrets[] = {"OPENAI_API_KEY", "COLOSSEUM_API_KEY",
                                           "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
@@ -1736,10 +2012,27 @@ static bool starts_with_sleep(const char *cmd) {
     return g_str_has_prefix(cmd, "sleep ") || g_str_equal(cmd, "sleep");
 }
 
+static bool has_non_ws(const char *s) {
+    if (!s) {
+        return false;
+    }
+    for (const char *p = s; *p; p++) {
+        if (*p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+            return true;
+        }
+    }
+    return false;
+}
+
 static char *do_bash(ToolContext *tc, const char *arg, const char *body, const char **kind) {
     if (tc->read_only) {
         *kind = "err";
         return g_strdup("bash denied: read-only subagent cannot run bash");
+    }
+    if (!has_non_ws(body)) {
+        *kind = "err";
+        return g_strdup("bash parse: empty command body — put the shell command on the next line "
+                        "(body) after '&bash [timeout] [cwd=...] [n=...]', not on the header line");
     }
     g_autoptr(GPtrArray) toks = tools_tokenize(arg);
     int timeout_sec = 60;
@@ -1940,6 +2233,11 @@ static char *do_bg(ToolContext *tc, const char *arg, const char *body, const cha
     if (tc->read_only) {
         *kind = "err";
         return g_strdup("bg denied: read-only subagent cannot run bg");
+    }
+    if (!has_non_ws(body)) {
+        *kind = "err";
+        return g_strdup("bg parse: empty command body — put the command on the next line after "
+                        "'&bg <name> [ready=\"...\"] [wait=N]'");
     }
     g_autoptr(GPtrArray) toks = tools_tokenize(arg);
     if (!toks->len || !valid_job_name(toks->pdata[0])) {
@@ -2940,6 +3238,8 @@ static char *do_custom_exec(ToolContext *tc, const CommandSpec *spec, const char
     }
     int errfd = dup(logfd);
     g_autofree char *bash = find_win_bash();
+    g_autofree char *ps = bash ? NULL : find_win_powershell();
+    g_autofree char *ps_b64 = NULL;
     char **envp = build_scrubbed_win_env();
     envp = g_environ_setenv(envp, "COLO_CMD", spec->name, TRUE);
     envp = g_environ_setenv(envp, "COLO_PACK", spec->pack_name ? spec->pack_name : "custom", TRUE);
@@ -2947,9 +3247,25 @@ static char *do_custom_exec(ToolContext *tc, const CommandSpec *spec, const char
     envp = g_environ_setenv(envp, "COLO_ROOT", tc->root_path ? tc->root_path : ".", TRUE);
 
     char *bash_argv[] = {bash ? bash : (char *)"bash", "-c", spec->handler_target, NULL};
+    char *ps_argv[] = {ps ? ps : (char *)"powershell.exe",
+                       "-NoProfile",
+                       "-NonInteractive",
+                       "-ExecutionPolicy",
+                       "Bypass",
+                       "-EncodedCommand",
+                       NULL,
+                       NULL};
     char *cmd_argv[] = {"cmd.exe", "/C", spec->handler_target, NULL};
-    char **argv = bash ? bash_argv : cmd_argv;
-    GSpawnFlags flags = G_SPAWN_DO_NOT_REAP_CHILD | (bash ? 0 : G_SPAWN_SEARCH_PATH);
+    char **argv = cmd_argv;
+    GSpawnFlags flags = G_SPAWN_DO_NOT_REAP_CHILD | G_SPAWN_SEARCH_PATH;
+    if (bash) {
+        argv = bash_argv;
+        flags = G_SPAWN_DO_NOT_REAP_CHILD;
+    } else if (ps && (ps_b64 = encode_ps_utf16le_b64(spec->handler_target)) != NULL) {
+        ps_argv[6] = ps_b64;
+        argv = ps_argv;
+        flags = G_SPAWN_DO_NOT_REAP_CHILD;
+    }
     GPid child_pid = (GPid)0;
     g_autoptr(GError) gerr = NULL;
     bool ok = g_spawn_async_with_fds(tc->root_path, argv, envp, flags, NULL, NULL, &child_pid,

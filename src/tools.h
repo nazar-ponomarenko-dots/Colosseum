@@ -43,6 +43,7 @@ typedef struct {
 ToolContext *tool_context_new(int root_fd, const char *root_path);
 void tool_context_set_root(ToolContext *tc, int root_fd, const char *root_path);
 void tool_context_free(ToolContext *tc);
+const char *tools_active_shell_desc(void);
 void tool_context_reset_epoch(ToolContext *tc);
 void tool_context_set_cancel(ToolContext *tc, volatile gint *cancel_flag);
 void tool_context_set_mutate_hook(ToolContext *tc,

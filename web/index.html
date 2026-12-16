@@ -19,7 +19,7 @@
           </div>
           <div class="brand-text">
             <span class="brand-name">Colosseum</span>
-            <button type="button" class="brand-ver" id="brand-ver" title="Check for updates">v1.6.0</button>
+            <button type="button" class="brand-ver" id="brand-ver" title="Check for updates">v1.6.1</button>
           </div>
         </div>
         <div class="brand-right">
@@ -220,7 +220,7 @@
               <div class="page-actions">
                 <button class="btn-ghost" id="btn-packs-prompt">Preview Prompt</button>
                 <button class="btn-ghost" id="btn-packs-reload">Reload Disk</button>
-                <button class="btn-ghost" id="btn-pack-install">Install Lua / INI Addon</button>
+                <button class="btn-ghost" id="btn-pack-install">Lua / INI Editor</button>
                 <button class="btn-primary" id="btn-pack-create">+ New Custom Pack</button>
               </div>
             </div>
@@ -264,25 +264,28 @@
                   <textarea class="field-input mono-textarea" id="prof-system-prompt" rows="4" placeholder="Leave blank for default instructions, or write your custom system prompt..."></textarea>
                 </label>
                 <div class="prof-options-row" id="prof-protocol-opts">
-                  <label class="check-row"><input type="checkbox" id="prof-replace-prompt"><span>Replace default harness opening &amp; coding style (keep <code>&amp;</code> protocol &amp; active commands)</span></label>
-                  <div class="core-toggles-row" id="prof-core-toggles">
-                    <label class="check-row"><input type="checkbox" id="prof-en-status"><span><code>&amp;status</code></span></label>
-                    <label class="check-row"><input type="checkbox" id="prof-en-ask"><span><code>&amp;ask</code></span></label>
-                    <label class="check-row"><input type="checkbox" id="prof-en-plan"><span><code>&amp;plan</code></span></label>
-                    <label class="check-row"><input type="checkbox" id="prof-en-todo"><span><code>&amp;todo</code></span></label>
-                    <label class="check-row"><input type="checkbox" id="prof-en-say"><span><code>&amp;say</code></span></label>
-                    <label class="check-row"><input type="checkbox" id="prof-en-final"><span><code>&amp;final</code></span></label>
-                  </div>
+                  <label class="check-row check-row-stack">
+                    <input type="checkbox" id="prof-replace-prompt">
+                    <span class="check-copy">
+                      <strong>Replace default instructions</strong>
+                      <span class="muted-text">Use only your prompt above instead of the built-in coding rules. Enabled <code>&amp;</code> commands still work.</span>
+                    </span>
+                  </label>
                 </div>
               </form>
             </div>
+
+            <div class="chat-mode-banner builtin-lock-banner" id="builtin-mode-banner" hidden></div>
 
             <div class="chat-mode-banner" id="chat-mode-banner" hidden>
               Pure <strong>Chat</strong> mode is active — all packs and the <code>&amp;</code> protocol are disabled. Edit your system prompt above, or select <strong>Agent Coding</strong> / <strong>Custom</strong> / a Persona to enable tools.
             </div>
 
             <div id="packs-lists-wrap">
-              <h3 class="section-label">Built-in Packs</h3>
+              <div class="section-row">
+                <h3 class="section-label">Built-in Packs</h3>
+                <span class="muted-text" id="builtin-packs-hint"></span>
+              </div>
               <div class="packs-grid" id="builtin-packs-grid"></div>
 
               <div class="section-row">
@@ -561,41 +564,74 @@
     </div>
   </div>
 
-  <!-- Install LuaJIT / INI Addon Modal -->
+  <!-- LuaJIT / INI Code Editor & Addon Installer Modal -->
   <div class="modal-backdrop" id="pack-install-modal" hidden>
-    <div class="modal">
+    <div class="modal modal-editor">
       <div class="modal-hdr">
-        <h3 id="pack-install-title">Install Pack Addon (LuaJIT / INI)</h3>
+        <div class="editor-modal-title">
+          <h3 id="pack-install-title">LuaJIT / INI Addon Editor</h3>
+          <span class="pack-kind custom" id="pi-lang-badge">LUA</span>
+        </div>
         <button class="icon-btn" id="pack-install-close">&times;</button>
       </div>
       <form id="pack-install-form" class="modal-body form-stack">
-        <div class="drop-zone" id="pack-drop-zone">
-          <input type="file" id="pack-file-input" accept=".lua,.ini" hidden>
-          <div class="drop-zone-title">Drop a <code>.lua</code> or <code>.ini</code> pack addon here, or <button type="button" class="popover-link" id="btn-pack-browse-file">browse file</button></div>
-          <div class="muted-text">Or paste/edit LuaJIT addon code below, or install from a local path / URL.</div>
-        </div>
-        <div class="form-row">
-          <label>Addon Filename<input class="field-input" id="pi-filename" value="mytools.lua" placeholder="mytools.lua"></label>
-          <label>Scope
+        <input type="file" id="pack-file-input" accept=".lua,.ini" hidden>
+        <div class="editor-meta-row">
+          <label class="editor-fn-field">Filename
+            <input class="field-input mono-input" id="pi-filename" value="mytools.lua" placeholder="mytools.lua">
+          </label>
+          <div class="editor-fmt-field">
+            <span class="field-label">Format</span>
+            <div class="seg-toggle" id="pi-fmt-toggle">
+              <button type="button" class="seg-btn active" data-fmt="lua">LuaJIT (.lua)</button>
+              <button type="button" class="seg-btn" data-fmt="ini">INI (.ini)</button>
+            </div>
+          </div>
+          <label class="editor-scope-field">Scope
             <select class="field-input" id="pi-scope">
-              <option value="global">Global (~/.config/colosseum/packs)</option>
-              <option value="workspace">Workspace (.colosseum/packs)</option>
+              <option value="global">Global</option>
+              <option value="workspace">Workspace</option>
             </select>
           </label>
         </div>
-        <label>Install from Local Path / Folder / URL (optional — overrides editor below)
-          <input class="field-input" id="pi-source" placeholder="C:/path/to/addon_folder  or  https://example.com/addon.lua">
-        </label>
-        <div class="field-block">
-          <div class="field-hdr">
-            <span class="field-label">LuaJIT Addon Script / INI Content</span>
-            <button type="button" class="popover-link" id="btn-pi-template">Insert LuaJIT Template</button>
+
+        <div class="editor-toolbar">
+          <div class="editor-templates">
+            <span class="muted-text" style="font-size:11.5px">Templates:</span>
+            <button type="button" class="chip-btn" data-pi-tpl="lua-tool">Lua Tool</button>
+            <button type="button" class="chip-btn" data-pi-tpl="lua-vision">Lua Vision (&amp;look)</button>
+            <button type="button" class="chip-btn" data-pi-tpl="lua-persona">Lua Persona + Watch</button>
+            <button type="button" class="chip-btn" data-pi-tpl="ini-pack">INI Pack</button>
           </div>
-          <textarea class="field-input mono-textarea" id="pi-content" rows="13" spellcheck="false"></textarea>
+          <div class="editor-toolbar-right">
+            <button type="button" class="chip-btn" id="btn-pack-browse-file">Load File…</button>
+            <button type="button" class="chip-btn" id="btn-pi-source-toggle">Path / URL</button>
+          </div>
         </div>
+
+        <div id="pi-source-wrap" hidden>
+          <label>Install from Local Path / Folder / URL (overrides code below when non-empty)
+            <input class="field-input mono-input" id="pi-source" placeholder="C:\path\to\addon_folder  or  https://example.com/addon.lua">
+          </label>
+        </div>
+
+        <div class="code-editor-shell" id="pack-drop-zone" title="Drag & drop a .lua or .ini file here">
+          <div class="code-editor-gutter" id="pi-gutter" aria-hidden="true">1</div>
+          <div class="code-editor-stage">
+            <pre class="code-editor-pre" id="pi-pre" aria-hidden="true"><code id="pi-highlight"></code></pre>
+            <textarea class="code-editor-ta" id="pi-content" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+          </div>
+        </div>
+
+        <div class="code-editor-bar">
+          <span class="code-editor-stat" id="pi-stat">Ln 1, Col 1 · 1 line</span>
+          <span class="code-editor-ref" id="pi-ref">ctx: arg, body, root · colo: ok, err, http, json_encode/decode, state_get/set, attach_image, exec</span>
+        </div>
+
         <div class="modal-footer">
+          <span class="muted-text" style="font-size:11.5px;margin-right:auto">Tab indents · Ctrl+S saves · Drop .lua/.ini onto editor</span>
           <button type="button" class="btn-ghost" id="pack-install-cancel">Cancel</button>
-          <button type="submit" class="btn-primary">Install &amp; Enable Addon</button>
+          <button type="submit" class="btn-primary">Save &amp; Enable Addon</button>
         </div>
       </form>
     </div>
@@ -762,9 +798,9 @@
       </div>
       <div class="modal-body form-stack">
         <div class="update-version-bar" id="update-version-bar">
-          <span class="update-ver-pill current" id="update-ver-cur">v1.6.0</span>
+          <span class="update-ver-pill current" id="update-ver-cur">v1.6.1</span>
           <span class="muted-text">&rarr;</span>
-          <span class="update-ver-pill next" id="update-ver-new">v1.6.0</span>
+          <span class="update-ver-pill next" id="update-ver-new">v1.6.1</span>
           <a class="popover-link" id="update-release-link" href="#" target="_blank" rel="noopener" style="margin-left:auto">GitHub Release &nearr;</a>
         </div>
         <div class="update-progress-wrap" id="update-progress-wrap" hidden>

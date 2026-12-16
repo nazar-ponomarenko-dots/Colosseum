@@ -42,6 +42,7 @@
     openKeys: new Set(),
     activityCache: new Map(),
     activityLoading: new Set(),
+    statusEntries: new Map(),
     liveStepOpen: false,
     liveThinkOpen: false,
     stick: true,
@@ -236,7 +237,7 @@
       `(${commentRe})` +
         `|("(?:\\\\.|[^"\\\\\\n])*"|'(?:\\\\.|[^'\\\\\\n])*'|\`(?:\\\\.|[^\`\\\\])*\`)` +
         `${prepRe}` +
-        `|(\\b(?:async|await|def|class|import|from|if|else|elif|elsif|for|while|loop|repeat|until|return|raise|throw|try|catch|finally|assert|in|not|and|or|with|as|int|long|short|unsigned|signed|double|float|bool|char|const|constexpr|void|static|extern|inline|typedef|struct|enum|union|sizeof|typeof|auto|let|var|function|export|default|new|delete|this|self|super|fn|pub|mod|use|impl|trait|match|where|case|switch|break|continue|do|then|fi|esac|done|end|local|select|from|join|left|right|inner|outer|on|group|order|by|having|limit|insert|into|values|update|set|create|table|drop|alter|distinct|package|chan|go|defer|range|interface|map|True|False|None|true|false|null|nil|nullptr|NULL|undefined)\\b)` +
+        `|(\\b(?:async|await|def|class|import|from|if|else|elseif|elif|elsif|for|while|loop|repeat|until|return|raise|throw|try|catch|finally|assert|in|not|and|or|with|as|int|long|short|unsigned|signed|double|float|bool|char|const|constexpr|void|static|extern|inline|typedef|struct|enum|union|sizeof|typeof|auto|let|var|function|export|default|new|delete|this|self|super|fn|pub|mod|use|impl|trait|match|where|case|switch|break|continue|do|then|fi|esac|done|end|local|select|from|join|left|right|inner|outer|on|group|order|by|having|limit|insert|into|values|update|set|create|table|drop|alter|distinct|package|chan|go|defer|range|interface|map|True|False|None|true|false|null|nil|nullptr|NULL|undefined)\\b)` +
         `|(\\b(?:0x[0-9a-fA-F]+|0b[01]+|[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)\\b)` +
         `|(\\b[A-Za-z_]\\w*(?=\\s*\\())` +
         `|(\\b[A-Z][A-Za-z_0-9]*\\b)`,
@@ -1172,6 +1173,8 @@
             explicitStatus: isStatus,
             events: [],
             thoughts: [],
+            turnThoughts: new Map(),
+            allTurns: [],
             turns: [],
             elapsedMs: 0,
             actionCount: 0,
@@ -1182,6 +1185,10 @@
         }
         if (!attachedThoughts && turnThoughts.length) {
           group.thoughts.push(...turnThoughts);
+          const list = group.turnThoughts.get(e.turn) || [];
+          list.push(...turnThoughts);
+          group.turnThoughts.set(e.turn, list);
+          if (!group.allTurns.includes(e.turn)) group.allTurns.push(e.turn);
           attachedThoughts = true;
         }
         group.events.push(e);
@@ -1191,6 +1198,9 @@
         }
         if (!isStatus && !group.turns.includes(e.turn)) {
           group.turns.push(e.turn);
+        }
+        if (!isStatus && !group.allTurns.includes(e.turn)) {
+          group.allTurns.push(e.turn);
         }
         if (isStatus || timedTurn !== e.turn) {
           group.elapsedMs += e.elapsed_ms || 0;
@@ -1267,47 +1277,62 @@
     return `<div class="act-diff">${out.join("")}</div>`;
   }
 
-  function renderActivityDetails(sid, turns, fallbackEvents) {
-    const missing = turns.filter((t) => !state.activityCache.has(`${sid}:${t}`));
-    if (missing.length) {
-      const loading = missing.some((t) => state.activityLoading.has(`${sid}:${t}`));
-      if (loading) {
-        return `<div class="sb-loading"><span class="spinner" aria-hidden="true"></span><span>Loading command details…</span></div>`;
-      }
-      // Show compact fallback rows until loaded
-      return fallbackEvents
-        .filter((e) => e.kind === "out" || e.kind === "err")
-        .map((e) => {
-          const head = (e.body || "").split("\n")[0];
-          return `<div class="act-cmd"><div class="act-cmd-head"><span class="step-dot ${e.kind === "err" ? "err" : "ok"}"></span><span class="act-cmd-arg">${esc(head)}</span></div></div>`;
-        })
-        .join("");
-    }
-
+  function renderActivityDetails(sid, entry) {
+    const orderedTurns =
+      entry && entry.allTurns && entry.allTurns.length
+        ? entry.allTurns
+        : entry && entry.turns
+        ? entry.turns
+        : [];
+    const fallbackEvents = (entry && entry.events) || [];
     const html = [];
-    for (const turn of turns) {
-      const evs = state.activityCache.get(`${sid}:${turn}`) || [];
-      for (let i = 0; i < evs.length; i++) {
-        const ev = evs[i];
-        if (ev.kind === "command") {
-          const nl = ev.body.indexOf("\n");
-          const head = nl >= 0 ? ev.body.slice(0, nl) : ev.body;
-          const cmdBody = nl >= 0 ? ev.body.slice(nl + 1) : "";
-          const sp = head.indexOf(" ");
-          const cmdName = sp >= 0 ? head.slice(0, sp) : head;
-          const cmdArg = sp >= 0 ? head.slice(sp + 1).trim() : "";
 
-          // Pair following out/err result if present
-          let resEv = null;
-          if (i + 1 < evs.length && (evs[i + 1].kind === "out" || evs[i + 1].kind === "err")) {
-            resEv = evs[++i];
-          }
-          let diffEv = null;
-          if (i + 1 < evs.length && evs[i + 1].kind === "diff") {
-            diffEv = evs[++i];
-          }
+    for (const turn of orderedTurns) {
+      const stepParts = [];
+      const thList = (entry && entry.turnThoughts && entry.turnThoughts.get(turn)) || [];
+      for (const th of thList) {
+        stepParts.push(renderThoughtRow(th));
+      }
 
-          const isErr = resEv && resEv.kind === "err";
+      const hasActionTurn = entry && entry.turns && entry.turns.includes(turn);
+      if (hasActionTurn) {
+        if (!state.activityCache.has(`${sid}:${turn}`)) {
+          if (state.activityLoading.has(`${sid}:${turn}`)) {
+            stepParts.push(
+              `<div class="sb-loading"><span class="spinner" aria-hidden="true"></span><span>Loading command details…</span></div>`
+            );
+          } else {
+            for (const fe of fallbackEvents) {
+              if (fe.turn !== turn || (fe.kind !== "out" && fe.kind !== "err")) continue;
+              const head = (fe.body || "").split("\n")[0];
+              stepParts.push(
+                `<div class="act-cmd"><div class="act-cmd-head"><span class="step-dot ${fe.kind === "err" ? "err" : "ok"}"></span><span class="act-cmd-arg">${esc(head)}</span></div></div>`
+              );
+            }
+          }
+        } else {
+          const evs = state.activityCache.get(`${sid}:${turn}`) || [];
+          for (let i = 0; i < evs.length; i++) {
+            const ev = evs[i];
+            if (ev.kind === "command") {
+              const nl = ev.body.indexOf("\n");
+              const head = nl >= 0 ? ev.body.slice(0, nl) : ev.body;
+              const cmdBody = nl >= 0 ? ev.body.slice(nl + 1) : "";
+              const sp = head.indexOf(" ");
+              const cmdName = sp >= 0 ? head.slice(0, sp) : head;
+              const cmdArg = sp >= 0 ? head.slice(sp + 1).trim() : "";
+
+              // Pair following out/err result if present
+              let resEv = null;
+              if (i + 1 < evs.length && (evs[i + 1].kind === "out" || evs[i + 1].kind === "err")) {
+                resEv = evs[++i];
+              }
+              let diffEv = null;
+              if (i + 1 < evs.length && evs[i + 1].kind === "diff") {
+                diffEv = evs[++i];
+              }
+
+              const isErr = resEv && resEv.kind === "err";
           const resBody = resEv ? resEv.body || "" : "";
           const rnl = resBody.indexOf("\n");
           const resHead = rnl >= 0 ? resBody.slice(0, rnl) : resBody;
@@ -1428,53 +1453,67 @@
             inner += `<div class="act-diff">${renderDiffLines(diffEv.body, filePathArg)}</div>`;
           }
 
-          html.push(`
-            <div class="act-cmd">
-              <div class="act-cmd-head">
-                <span class="step-dot ${isErr ? "err" : "ok"}"></span>
-                <span class="act-cmd-verb">${esc(cmdName)}</span>
-                ${cmdArg ? `<span class="act-cmd-arg" title="${esc(cmdArg)}">${esc(cmdArg)}</span>` : ""}
-                ${badge}
-              </div>
-              ${inner ? `<div class="act-cmd-body">${inner}</div>` : ""}
-            </div>`);
-        } else if (ev.kind === "diff") {
-          html.push(`<div class="act-cmd"><div class="act-diff">${renderDiffLines(ev.body)}</div></div>`);
-        } else if (ev.kind === "aborted") {
-          html.push(`<div class="act-cmd"><div class="act-cmd-head"><span class="step-dot skip"></span><span class="act-cmd-verb">skipped</span><span class="act-cmd-arg">${esc(ev.body)}</span></div></div>`);
-        } else {
-          const isErr = ev.kind === "err";
-          const body = ev.body || "";
-          const nl = body.indexOf("\n");
-          const head = nl >= 0 ? body.slice(0, nl) : body;
-          const rest = nl >= 0 ? body.slice(nl + 1) : "";
-          const fallbackBodyHtml =
-            !isErr && head.startsWith("read ") && rest
-              ? renderReadOutput(rest.slice(0, 12000), extractTokenAfter(head, "read "))
-              : `<pre class="act-code${isErr ? " is-err" : ""}">${esc(rest.slice(0, 12000))}</pre>`;
-          html.push(`
-            <div class="act-cmd">
-              <div class="act-cmd-head">
-                <span class="step-dot ${isErr ? "err" : "ok"}"></span>
-                <span class="act-cmd-arg">${esc(head)}</span>
-              </div>
-              ${rest ? `<div class="act-cmd-body">${fallbackBodyHtml}</div>` : ""}
-            </div>`);
+              stepParts.push(`
+                <div class="act-cmd">
+                  <div class="act-cmd-head">
+                    <span class="step-dot ${isErr ? "err" : "ok"}"></span>
+                    <span class="act-cmd-verb">${esc(cmdName)}</span>
+                    ${cmdArg ? `<span class="act-cmd-arg" title="${esc(cmdArg)}">${esc(cmdArg)}</span>` : ""}
+                    ${badge}
+                  </div>
+                  ${inner ? `<div class="act-cmd-body">${inner}</div>` : ""}
+                </div>`);
+            } else if (ev.kind === "diff") {
+              stepParts.push(`<div class="act-cmd"><div class="act-diff">${renderDiffLines(ev.body)}</div></div>`);
+            } else if (ev.kind === "aborted") {
+              stepParts.push(`<div class="act-cmd"><div class="act-cmd-head"><span class="step-dot skip"></span><span class="act-cmd-verb">skipped</span><span class="act-cmd-arg">${esc(ev.body)}</span></div></div>`);
+            } else {
+              const isErr = ev.kind === "err";
+              const body = ev.body || "";
+              const nl = body.indexOf("\n");
+              const head = nl >= 0 ? body.slice(0, nl) : body;
+              const rest = nl >= 0 ? body.slice(nl + 1) : "";
+              const fallbackBodyHtml =
+                !isErr && head.startsWith("read ") && rest
+                  ? renderReadOutput(rest.slice(0, 12000), extractTokenAfter(head, "read "))
+                  : `<pre class="act-code${isErr ? " is-err" : ""}">${esc(rest.slice(0, 12000))}</pre>`;
+              stepParts.push(`
+                <div class="act-cmd">
+                  <div class="act-cmd-head">
+                    <span class="step-dot ${isErr ? "err" : "ok"}"></span>
+                    <span class="act-cmd-arg">${esc(head)}</span>
+                  </div>
+                  ${rest ? `<div class="act-cmd-body">${fallbackBodyHtml}</div>` : ""}
+                </div>`);
+            }
+          }
         }
+      }
+
+      if (stepParts.length) {
+        html.push(`<div class="sb-turn-step">${stepParts.join("")}</div>`);
       }
     }
     return html.length ? html.join("") : `<div class="act-note">No detailed command log for this block.</div>`;
   }
 
   async function ensureTurnsLoaded(sid, turns, blockEl) {
+    const entry = blockEl && blockEl.dataset.key ? state.statusEntries.get(blockEl.dataset.key) : null;
+    const detailEl =
+      blockEl && (blockEl.querySelector(".sb-details") || blockEl.querySelector(".sb-body"));
     const missing = turns.filter(
       (t) => !state.activityCache.has(`${sid}:${t}`) && !state.activityLoading.has(`${sid}:${t}`)
     );
-    if (!missing.length) return;
+    if (!missing.length) {
+      if (detailEl && entry && state.activeSession && state.activeSession.id === sid) {
+        detailEl.innerHTML = renderActivityDetails(sid, entry);
+      }
+      return;
+    }
     missing.forEach((t) => state.activityLoading.add(`${sid}:${t}`));
-    const detailEl =
-      blockEl && (blockEl.querySelector(".sb-details") || blockEl.querySelector(".sb-body"));
-    if (detailEl) {
+    if (detailEl && entry) {
+      detailEl.innerHTML = renderActivityDetails(sid, entry);
+    } else if (detailEl) {
       detailEl.innerHTML = `<div class="sb-loading"><span class="spinner" aria-hidden="true"></span><span>Loading command details…</span></div>`;
     }
     try {
@@ -1495,7 +1534,11 @@
       missing.forEach((t) => state.activityLoading.delete(`${sid}:${t}`));
     }
     if (detailEl && state.activeSession && state.activeSession.id === sid) {
-      detailEl.innerHTML = renderActivityDetails(sid, turns, []);
+      const fresh = blockEl && blockEl.dataset.key ? state.statusEntries.get(blockEl.dataset.key) : entry;
+      detailEl.innerHTML = renderActivityDetails(
+        sid,
+        fresh || { turns, allTurns: turns, events: [], turnThoughts: new Map() }
+      );
     }
   }
 
@@ -1561,10 +1604,7 @@
           </div>
         </div>`;
     }
-    const thoughtsHtml = hasThoughts
-      ? `<div class="sb-thoughts-group">${entry.thoughts.map(renderThoughtRow).join("")}</div>`
-      : "";
-    const detailsHtml = open && hasTurns ? renderActivityDetails(sid, entry.turns, entry.events) : "";
+    const detailsHtml = open ? renderActivityDetails(sid, entry) : "";
     return `
       <details class="status-block${entry.hasError ? " has-err" : ""}" data-key="${entry.key}" data-turns="${entry.turns.join(",")}"${open ? " open" : ""}>
         <summary class="sb-head">
@@ -1572,7 +1612,7 @@
           <span class="sb-label">${esc(entry.label + dots)}</span>
           ${metaHtml}
         </summary>
-        <div class="sb-body">${thoughtsHtml}<div class="sb-details">${detailsHtml}</div></div>
+        <div class="sb-body"><div class="sb-details">${detailsHtml}</div></div>
       </details>`;
   }
 
@@ -1640,8 +1680,10 @@
     hero.hidden = hasContent;
 
     const entries = projectChat(events);
+    state.statusEntries = new Map();
     const blocks = [];
     let curSeg = null;
+    let lastUserTurn = 0;
     const flushSeg = () => {
       if (curSeg && curSeg.items.length) {
         blocks.push({ type: "rail", seg: curSeg });
@@ -1655,6 +1697,7 @@
 
     for (const entry of entries) {
       if (entry.type === "status") {
+        state.statusEntries.set(entry.key, entry);
         pushRailItem(entry.key, { kind: "status", entry });
         continue;
       }
@@ -1687,13 +1730,15 @@
 
       flushSeg();
       if (e.kind === "user") {
+        lastUserTurn = e.turn;
         blocks.push({
           type: "html",
           html: `
-          <article class="msg-user" data-raw="${esc(e.body)}">
+          <article class="msg-user" data-raw="${esc(e.body)}" data-turn="${e.turn}">
             <div class="msg-body">${renderMarkdown(e.body)}</div>
             <div class="msg-hover-bar">
               <span class="msg-turn-tag">#${e.turn}</span>
+              ${!busy ? `<button type="button" class="tiny-copy-btn" data-undo-turn="${e.turn}" title="Undo from this message (restores files & puts prompt back in editor)">Undo</button>` : ""}
               <button type="button" class="tiny-copy-btn" data-copy-msg title="Copy message">Copy</button>
             </div>
           </article>`,
@@ -1720,16 +1765,20 @@
       } else if (e.kind === "say") {
         if (e.body && e.body.trim()) {
           const cycle = e.cycle_ms ? `Cycle · ${fmtDuration(e.cycle_ms)}` : e.elapsed_ms ? fmtDuration(e.elapsed_ms) : "";
+          const undoTurn = lastUserTurn || e.turn;
           blocks.push({
             type: "html",
             html: `
-            <article class="msg-agent" data-raw="${esc(e.body)}">
+            <article class="msg-agent" data-raw="${esc(e.body)}" data-turn="${e.turn}">
               <span class="agent-dot" aria-hidden="true">●</span>
               <div class="msg-agent-inner">
                 <div class="msg-body">${renderMarkdown(e.body)}</div>
                 <div class="msg-foot-row">
                   ${cycle ? `<span class="msg-foot">${esc(cycle)}</span>` : `<span></span>`}
-                  <button type="button" class="tiny-copy-btn" data-copy-msg title="Copy reply">Copy</button>
+                  <div class="msg-foot-actions">
+                    ${!busy ? `<button type="button" class="tiny-copy-btn" data-undo-turn="${undoTurn}" title="Undo this turn and restore modified files">Undo</button>` : ""}
+                    <button type="button" class="tiny-copy-btn" data-copy-msg title="Copy reply">Copy</button>
+                  </div>
                 </div>
               </div>
             </article>`,
@@ -2024,8 +2073,13 @@
         if (!(d instanceof HTMLDetailsElement) || !d.dataset.key) return;
         if (d.open) {
           state.openKeys.add(d.dataset.key);
-          if (d.classList.contains("status-block") && d.dataset.turns && state.activeSession) {
-            const turns = d.dataset.turns.split(",").map(Number).filter(Boolean);
+          if (d.classList.contains("status-block") && state.activeSession) {
+            const turns = (d.dataset.turns || "").split(",").map(Number).filter(Boolean);
+            const entry = state.statusEntries.get(d.dataset.key);
+            const detailEl = d.querySelector(".sb-details");
+            if (detailEl && entry) {
+              detailEl.innerHTML = renderActivityDetails(state.activeSession.id, entry);
+            }
             if (turns.length) ensureTurnsLoaded(state.activeSession.id, turns, d);
           }
         } else {
@@ -2052,6 +2106,12 @@
         setTimeout(() => (copyMsg.textContent = "Copy"), 1400);
         return;
       }
+      const undoMsg = ev.target.closest("[data-undo-turn]");
+      if (undoMsg) {
+        const turn = Number(undoMsg.dataset.undoTurn || 0);
+        undoSessionTurn(turn);
+        return;
+      }
       const copyThink = ev.target.closest("[data-copy-think]");
       if (copyThink) {
         const body = copyThink.closest(".think-body-wrap").querySelector(".think-body");
@@ -2070,6 +2130,32 @@
         renderLiveRegion();
       }
     });
+  }
+
+  async function undoSessionTurn(turn = 0) {
+    if (!state.activeSession) return;
+    if (state.status && state.status.busy) {
+      toast("Cannot undo while a turn is running", "err");
+      return;
+    }
+    try {
+      const res = await api(`/api/sessions/${state.activeSession.id}/undo`, {
+        method: "POST",
+        body: turn > 0 ? { turn } : {},
+      });
+      await loadSession(state.activeSession.id);
+      refreshDiff();
+      if (res.prompt) {
+        $("composer-input").value = res.prompt;
+        $("composer-input").dispatchEvent(new Event("input"));
+        $("composer-input").focus();
+      }
+      toast(
+        `Undid ${res.turns_removed || 1} turn(s) (${res.files_restored || 0} file(s) restored)`
+      );
+    } catch (e) {
+      toast(e.message, "err");
+    }
   }
 
   function tickBusyTimer() {
@@ -2254,12 +2340,33 @@
     // Populate Identity & System Prompt editor
     const idRow = $("prof-identity-row");
     const protoOpts = $("prof-protocol-opts");
-    const coreToggles = $("prof-core-toggles");
     const chatBanner = $("chat-mode-banner");
     const packsWrap = $("packs-lists-wrap");
+    const isCustom = mode === "custom";
+    state.builtinLocked = !isCustom && !isChat;
+    const editorCard = $("profile-editor-card");
+    if (editorCard) editorCard.hidden = state.builtinLocked;
+    const lockBanner = $("builtin-mode-banner");
+    if (lockBanner) {
+      lockBanner.hidden = !state.builtinLocked;
+      if (state.builtinLocked) {
+        const isPersona = !isCoding && !isChat && !isCustom;
+        const msg = isPersona
+          ? `<strong>${esc(modeDisplayLabel(mode))}</strong> persona controls its packs, commands, identity and prompt. Edit the persona file below or switch to <strong>Custom</strong> for manual control.`
+          : `<strong>Agent Coding</strong> is a built-in preset — its packs, commands, identity and prompt are fixed. Switch to <strong>Custom</strong> to customize them.`;
+        lockBanner.innerHTML = `<div class="banner-text">${msg}</div><button type="button" class="btn-ghost btn-sm" id="btn-switch-custom">Switch to Custom</button>`;
+        const swBtn = lockBanner.querySelector("#btn-switch-custom");
+        if (swBtn) swBtn.addEventListener("click", () => switchAgentMode("custom"));
+      }
+    }
+    const builtinHint = $("builtin-packs-hint");
+    if (builtinHint) {
+      builtinHint.textContent = state.builtinLocked
+        ? `Managed by ${modeDisplayLabel(mode)} (read-only)`
+        : "Toggle any pack or individual &command below";
+    }
     if (idRow) idRow.hidden = isChat;
     if (protoOpts) protoOpts.hidden = isChat;
-    if (coreToggles) coreToggles.hidden = isCoding || isChat;
     if (chatBanner) chatBanner.hidden = !isChat;
     if (packsWrap) packsWrap.hidden = isChat;
 
@@ -2280,12 +2387,6 @@
     if ($("prof-agent-role")) $("prof-agent-role").value = prof.role_description || "";
     if ($("prof-system-prompt")) $("prof-system-prompt").value = prof.system_prompt || "";
     if ($("prof-replace-prompt")) $("prof-replace-prompt").checked = !!prof.replace_system_prompt;
-    if ($("prof-en-status")) $("prof-en-status").checked = !!prof.enable_status;
-    if ($("prof-en-ask")) $("prof-en-ask").checked = !!prof.enable_ask;
-    if ($("prof-en-plan")) $("prof-en-plan").checked = !!prof.enable_plan;
-    if ($("prof-en-todo")) $("prof-en-todo").checked = !!prof.enable_todo;
-    if ($("prof-en-say")) $("prof-en-say").checked = !!prof.enable_say;
-    if ($("prof-en-final")) $("prof-en-final").checked = !!prof.require_final_say;
   }
 
   async function loadProfile() {
@@ -2293,6 +2394,7 @@
       const res = await api("/api/profile");
       state.profile = res.profile || null;
       renderProfileStudio();
+      if (state.packs && state.packs.length) await loadPacks();
     } catch (_) {}
   }
 
@@ -2320,14 +2422,6 @@
       body.agent_name = $("prof-agent-name").value.trim();
       body.role_description = $("prof-agent-role").value.trim();
       body.replace_system_prompt = $("prof-replace-prompt").checked;
-      if (!isCoding) {
-        body.enable_status = $("prof-en-status").checked;
-        body.enable_ask = $("prof-en-ask").checked;
-        body.enable_plan = $("prof-en-plan").checked;
-        body.enable_todo = $("prof-en-todo").checked;
-        body.enable_say = $("prof-en-say").checked;
-        body.require_final_say = $("prof-en-final").checked;
-      }
     }
     try {
       const res = await api("/api/profile", { method: "PATCH", body });
@@ -2358,9 +2452,20 @@
       .join("");
 
     // Packs Studio view
-    $("packs-paths").innerHTML = `
-      <span class="path-tag">Global packs: ${esc(state.packsMeta.packs_dir)}</span>
-      <span class="path-tag">Workspace packs: ${esc(state.packsMeta.workspace_packs_dir)}</span>`;
+    const pathRows = [];
+    if (state.packsMeta.packs_dir) {
+      pathRows.push(`<div class="path-row"><span class="path-key">Global</span><code class="path-val" title="Click to copy" data-copy-path="${esc(state.packsMeta.packs_dir)}">${esc(state.packsMeta.packs_dir)}</code></div>`);
+    }
+    if (state.packsMeta.workspace_packs_dir) {
+      pathRows.push(`<div class="path-row"><span class="path-key">Workspace</span><code class="path-val" title="Click to copy" data-copy-path="${esc(state.packsMeta.workspace_packs_dir)}">${esc(state.packsMeta.workspace_packs_dir)}</code></div>`);
+    }
+    $("packs-paths").innerHTML = pathRows.join("");
+    $("packs-paths").querySelectorAll("[data-copy-path]").forEach((el) => {
+      el.addEventListener("click", () => {
+        copyText(el.dataset.copyPath || "");
+        toast("Path copied");
+      });
+    });
 
     const builtins = state.packs.filter((p) => p.builtin);
     const customs = state.packs.filter((p) => !p.builtin);
@@ -2375,8 +2480,8 @@
             ${pk.has_watcher ? `<span class="pack-kind">watch · ${pk.watch_interval_sec || 30}s</span>` : ""}
             ${(pk.skills && pk.skills.length) ? `<span class="pack-kind">${pk.skills.length} skill${pk.skills.length === 1 ? "" : "s"}</span>` : ""}
           </div>
-          <label class="switch" title="Toggle ${esc(pk.name)} pack">
-            <input type="checkbox" class="pack-toggle" data-pack="${esc(pk.name)}" ${pk.enabled ? "checked" : ""}>
+          <label class="switch ${pk.builtin && state.builtinLocked ? "locked" : ""}" title="${pk.builtin && state.builtinLocked ? "Fixed by the built-in mode — switch to Custom to change" : `Toggle ${esc(pk.name)} pack`}">
+            <input type="checkbox" class="pack-toggle" data-pack="${esc(pk.name)}" ${pk.enabled ? "checked" : ""} ${pk.builtin && state.builtinLocked ? "disabled" : ""}>
             <span class="slider"></span>
           </label>
         </div>
@@ -2385,22 +2490,26 @@
           ${(pk.commands || [])
             .map((c) => {
               const isSubOnly = !!c.subagent_only;
-              const cls = `cmd-chip ${c.enabled ? "" : "off"}${isSubOnly ? " subagent-only" : ""}`;
-              const tip = isSubOnly
+              const isLocked = !!(pk.builtin && state.builtinLocked);
+              const cls = `cmd-chip ${c.enabled ? "" : "off"}${isSubOnly ? " subagent-only" : ""}${isLocked ? " locked" : ""}`;
+              const tip = isLocked
+                ? `${c.signature} — Fixed by ${modeDisplayLabel(state.profile ? state.profile.mode : "agent-coding")}; switch to Custom to toggle`
+                : isSubOnly
                 ? `${c.signature} — Always enabled for subagents (depth ≥ 1); main agent replies with &say.`
                 : `${c.signature} — ${c.description}${c.custom ? ` [${c.handler}]` : ""}`;
               const suffix = isSubOnly ? "·subagents" : c.custom ? `·${c.handler}` : "";
-              return `<button type="button" class="${cls}" data-pack="${esc(pk.name)}" data-cmd="${esc(c.name)}" ${isSubOnly ? 'data-subagent-only="1"' : ""} title="${esc(tip)}">&amp;${esc(c.name)}${esc(suffix)}</button>`;
+              return `<button type="button" class="${cls}" data-pack="${esc(pk.name)}" data-cmd="${esc(c.name)}" ${isSubOnly ? 'data-subagent-only="1"' : ""} ${isLocked ? "disabled" : ""} title="${esc(tip)}">&amp;${esc(c.name)}${esc(suffix)}</button>`;
             })
             .join("")}
         </div>
         ${
           !pk.builtin
             ? `<div class="pack-card-foot">
-                <span class="muted-text" style="font-size:11px;font-family:var(--font-mono);overflow:hidden;text-overflow:ellipsis">${esc(pk.source_path || "in-memory")}</span>
-                <div style="display:flex;gap:6px">
-                  <button type="button" class="chip-btn edit-pack-btn" data-pack="${esc(pk.name)}">Edit</button>
-                  <button type="button" class="chip-btn del-pack-btn" data-pack="${esc(pk.name)}" style="color:var(--removed)">Delete</button>
+                <span class="muted-text" style="font-size:11px;font-family:var(--font-mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0">${esc(pk.source_path || "in-memory")}</span>
+                <div style="display:flex;gap:6px;flex-shrink:0">
+                  ${pk.source_path ? `<button type="button" class="chip-btn edit-code-btn" style="white-space:nowrap" data-pack="${esc(pk.name)}">${pk.source_path.endsWith(".lua") ? "Edit Lua" : "Edit INI"}</button>` : ""}
+                  ${!pk.source_path || !pk.source_path.endsWith(".lua") ? `<button type="button" class="chip-btn edit-pack-btn" style="white-space:nowrap" data-pack="${esc(pk.name)}">${pk.source_path ? "Form" : "Edit"}</button>` : ""}
+                  <button type="button" class="chip-btn del-pack-btn" data-pack="${esc(pk.name)}" style="color:var(--removed);white-space:nowrap">Delete</button>
                 </div>
               </div>`
             : ""
@@ -2431,6 +2540,10 @@
 
     document.querySelectorAll(".cmd-chip").forEach((btn) => {
       btn.addEventListener("click", async () => {
+        if (state.builtinLocked && state.packs.some((p) => p.name === btn.dataset.pack && p.builtin)) {
+          toast("Built-in mode is fixed — switch to Custom to change commands.");
+          return;
+        }
         if (btn.dataset.subagentOnly === "1") {
           toast("&report is always enabled for subagents (depth ≥ 1); the main agent uses &say.");
           return;
@@ -2449,22 +2562,28 @@
       });
     });
 
-    document.querySelectorAll(".edit-pack-btn").forEach((b) => {
+    document.querySelectorAll(".edit-code-btn").forEach((b) => {
       b.addEventListener("click", async () => {
         const pk = state.packs.find((x) => x.name === b.dataset.pack);
         if (!pk) return;
-        if (pk.source_path && pk.source_path.endsWith(".lua")) {
-          try {
-            const src = await api(`/api/packs/${encodeURIComponent(pk.name)}/source`);
-            openPackInstallModal({
-              title: `Edit LuaJIT Addon: ${pk.name}`,
-              filename: `${pk.name}.lua`,
-              content: src.content || "",
-              scope: pk.source_path.includes(".colosseum") ? "workspace" : "global",
-            });
-            return;
-          } catch (_) {}
+        try {
+          const src = await api(`/api/packs/${encodeURIComponent(pk.name)}/source`);
+          const isLua = !!src.is_lua || (pk.source_path && pk.source_path.endsWith(".lua"));
+          openPackInstallModal({
+            title: `Edit ${isLua ? "LuaJIT" : "INI"} Addon: ${pk.name}`,
+            filename: `${pk.name}.${isLua ? "lua" : "ini"}`,
+            content: src.content || "",
+            scope: pk.source_path && pk.source_path.includes(".colosseum") ? "workspace" : "global",
+          });
+        } catch (e) {
+          toast(e.message, "err");
         }
+      });
+    });
+    document.querySelectorAll(".edit-pack-btn").forEach((b) => {
+      b.addEventListener("click", () => {
+        const pk = state.packs.find((x) => x.name === b.dataset.pack);
+        if (!pk) return;
         openPackModal(pk);
       });
     });
@@ -2543,13 +2662,193 @@ return {
 }
 `;
 
+  const ADDON_TEMPLATES = {
+    "lua-tool": {
+      filename: "mytools.lua",
+      content: LUA_ADDON_TEMPLATE,
+    },
+    "lua-vision": {
+      filename: "chart-vision.lua",
+      content: `-- Custom multimodal vision command (analog of &look)
+return {
+  name = "chart-vision",
+  description = "Fetch or load an image and attach it to the model's vision turn",
+  enabled = true,
+  commands = {
+    snapshot = {
+      signature = "&snapshot <url-or-path>",
+      description = "Attach a local image file or HTTPS image URL for visual inspection.",
+      header = true,
+      body = false,
+      timeout = 30,
+      run = function(ctx)
+        if ctx.arg == "" then
+          return colo.err("missing <url-or-path>")
+        end
+        -- Also works with raw bytes: colo.attach_image_bytes(res.body, "image/png", "high")
+        local ok, err = colo.attach_image(ctx.arg, "auto")
+        if not ok then
+          return colo.err(err or "failed to attach image")
+        end
+        return colo.ok("Attached image: " .. ctx.arg)
+      end
+    }
+  }
+}
+`,
+    },
+    "lua-persona": {
+      filename: "monitor-bot.lua",
+      content: `-- Autonomous Persona with zero-token Lua watcher + bundled skill
+return {
+  name = "monitor-bot",
+  description = "Autonomous monitoring persona with stateful watcher",
+  persona = true,
+  agent_name = "Sentinel",
+  role = "autonomous monitoring assistant",
+  replace_prompt = true,
+  system_prompt = "You are Sentinel. Inspect alerts with &check, log notes with &journal, and finish each cycle with &final.",
+  packs = { "web", "skills" },
+  enable = { "timer", "wait", "say", "final" },
+  disable = { "status", "ask", "plan", "todo" },
+  wake_interval = 900,
+  wake_prompt = "Periodic check: inspect health and summarize changes.",
+  watch_interval = 30,
+  skills = {
+    ["runbook"] = "Escalate immediately on HTTP 5xx. Keep reports under 5 bullet points."
+  },
+  -- Runs on a timer with ZERO LLM tokens; return a string to wake the model.
+  watch = function(ctx)
+    local n = tonumber(colo.state_get("ticks") or "0") + 1
+    colo.state_set("ticks", tostring(n))
+    return nil
+  end,
+  commands = {
+    check = {
+      signature = "&check <url>",
+      description = "HTTP GET an endpoint and report status.",
+      header = true,
+      body = false,
+      run = function(ctx)
+        if ctx.arg == "" then return colo.err("missing <url>") end
+        local r = colo.http("GET", ctx.arg)
+        if not r.ok then return colo.err(r.error or ("HTTP " .. tostring(r.status))) end
+        return colo.ok("HTTP " .. r.status .. " (" .. #r.body .. " bytes)")
+      end
+    },
+    journal = {
+      handler = "event",
+      signature = "&journal <topic>",
+      description = "Body: note to store in the session log (no script).",
+      header = true,
+      body = true,
+      reply = "Journal entry recorded."
+    }
+  }
+}
+`,
+    },
+    "ini-pack": {
+      filename: "ops-kit.ini",
+      content: `; Colosseum Harness INI Pack Addon (zero scripts required)
+[pack]
+name = ops-kit
+description = Shell, webhook, and declarative event commands
+enabled = true
+instructions = Use &note to record structured findings.
+
+[command.ping]
+signature = &ping <host>
+description = Check HTTP status of a URL.
+header = true
+body = false
+timeout = 15
+exec = curl -sI "$COLO_ARG" | head -n 1
+
+[command.hook]
+signature = &hook <action>
+description = Forward a JSON payload to a local webhook service.
+header = true
+body = true
+webhook = http://127.0.0.1:9000/hook
+
+[command.note]
+signature = &note <topic>
+description = Body: structured note logged without running a script.
+header = true
+body = true
+handler = event
+reply = Note recorded.
+
+[skill.ops-rules]
+summary = Concise operational rules loaded via &skill ops-rules
+body = Always verify status codes before escalating. Keep updates brief.
+`,
+    },
+  };
+
+  function getPackEditorLang() {
+    const fn = ($("pi-filename").value || "").trim().toLowerCase();
+    return fn.endsWith(".ini") || fn.endsWith(".cfg") || fn.endsWith(".conf") ? "ini" : "lua";
+  }
+
+  function syncPackEditorView() {
+    const ta = $("pi-content");
+    const hi = $("pi-highlight");
+    const pre = $("pi-pre");
+    const gutter = $("pi-gutter");
+    if (!ta || !hi) return;
+    const text = ta.value || "";
+    const lang = getPackEditorLang();
+
+    const badge = $("pi-lang-badge");
+    if (badge) badge.textContent = lang.toUpperCase();
+    document.querySelectorAll("#pi-fmt-toggle .seg-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.fmt === lang);
+    });
+    const ref = $("pi-ref");
+    if (ref) {
+      ref.textContent =
+        lang === "ini"
+          ? "[pack] · [command.<name>] · exec / webhook / handler=event / lua · $COLO_ARG · [skill.<name>]"
+          : "ctx: arg, body, root · colo: ok, err, http, json_encode/decode, state_get/set, attach_image, exec";
+    }
+
+    // Trailing space/newline keeps scroll height identical when the file ends with a newline.
+    const rendered = highlightCode(text, lang);
+    hi.innerHTML = text.endsWith("\n") ? rendered + " " : rendered || " ";
+
+    const lines = text.split("\n");
+    const nums = [];
+    for (let i = 1; i <= Math.max(1, lines.length); i++) nums.push(String(i));
+    if (gutter) gutter.textContent = nums.join("\n");
+
+    if (pre) {
+      pre.scrollTop = ta.scrollTop;
+      pre.scrollLeft = ta.scrollLeft;
+    }
+    if (gutter) gutter.scrollTop = ta.scrollTop;
+
+    const pos = ta.selectionStart || 0;
+    const before = text.slice(0, pos);
+    const ln = before.split("\n").length;
+    const col = pos - before.lastIndexOf("\n");
+    const stat = $("pi-stat");
+    if (stat) {
+      stat.textContent = `Ln ${ln}, Col ${col} · ${lines.length} line${lines.length === 1 ? "" : "s"} · ${lang.toUpperCase()}`;
+    }
+  }
+
   function openPackInstallModal(opts = {}) {
-    $("pack-install-title").textContent = opts.title || "Install Pack Addon (LuaJIT / INI)";
+    $("pack-install-title").textContent = opts.title || "LuaJIT / INI Addon Editor";
     $("pi-filename").value = opts.filename || "mytools.lua";
     $("pi-scope").value = opts.scope || "global";
     $("pi-source").value = "";
+    if ($("pi-source-wrap")) $("pi-source-wrap").hidden = true;
     $("pi-content").value = opts.content !== undefined ? opts.content : LUA_ADDON_TEMPLATE;
     $("pack-install-modal").hidden = false;
+    syncPackEditorView();
+    requestAnimationFrame(() => $("pi-content").focus());
   }
 
   function addCmdEditorRow(cmd = {}) {
@@ -4005,21 +4304,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       }
     });
 
-    $("btn-undo").addEventListener("click", async () => {
-      if (!state.activeSession) return;
-      try {
-        const res = await api(`/api/sessions/${state.activeSession.id}/undo`, { method: "POST" });
-        await loadSession(state.activeSession.id);
-        if (res.prompt) {
-          $("composer-input").value = res.prompt;
-          $("composer-input").dispatchEvent(new Event("input"));
-          $("composer-input").focus();
-        }
-        toast(`Undid turn (${res.files_restored || 0} file(s) restored)`);
-      } catch (e) {
-        toast(e.message, "err");
-      }
-    });
+    $("btn-undo").addEventListener("click", () => undoSessionTurn(0));
 
     $("btn-export").addEventListener("click", () => {
       if (!state.activeSession) return;
@@ -4120,9 +4405,90 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     $("pack-install-modal").addEventListener("click", (e) => {
       if (e.target === $("pack-install-modal")) $("pack-install-modal").hidden = true;
     });
-    $("btn-pi-template").addEventListener("click", () => {
-      $("pi-content").value = LUA_ADDON_TEMPLATE;
-      if (!$("pi-filename").value.trim()) $("pi-filename").value = "mytools.lua";
+    $("pi-filename").addEventListener("input", syncPackEditorView);
+    document.querySelectorAll("#pi-fmt-toggle .seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const fmt = btn.dataset.fmt;
+        const fnEl = $("pi-filename");
+        const cur = (fnEl.value || "mytools").trim();
+        const stem = cur.replace(/\.(lua|ini|cfg|conf)$/i, "") || "mytools";
+        fnEl.value = `${stem}.${fmt}`;
+        syncPackEditorView();
+      });
+    });
+    document.querySelectorAll("[data-pi-tpl]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tpl = ADDON_TEMPLATES[btn.dataset.piTpl];
+        if (!tpl) return;
+        $("pi-filename").value = tpl.filename;
+        $("pi-content").value = tpl.content;
+        $("pi-content").scrollTop = 0;
+        syncPackEditorView();
+        $("pi-content").focus();
+      });
+    });
+    if ($("btn-pi-source-toggle")) {
+      $("btn-pi-source-toggle").addEventListener("click", () => {
+        const w = $("pi-source-wrap");
+        w.hidden = !w.hidden;
+        if (!w.hidden) $("pi-source").focus();
+      });
+    }
+    const piTa = $("pi-content");
+    piTa.addEventListener("input", syncPackEditorView);
+    piTa.addEventListener("click", syncPackEditorView);
+    piTa.addEventListener("keyup", syncPackEditorView);
+    piTa.addEventListener("scroll", () => {
+      const pre = $("pi-pre");
+      const gutter = $("pi-gutter");
+      if (pre) {
+        pre.scrollTop = piTa.scrollTop;
+        pre.scrollLeft = piTa.scrollLeft;
+      }
+      if (gutter) gutter.scrollTop = piTa.scrollTop;
+    });
+    piTa.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        $("pack-install-form").requestSubmit();
+        return;
+      }
+      if (e.key === "Tab") {
+        e.preventDefault();
+        const s = piTa.selectionStart;
+        const end = piTa.selectionEnd;
+        const v = piTa.value;
+        if (e.shiftKey) {
+          const lineStart = v.lastIndexOf("\n", s - 1) + 1;
+          const slice = v.slice(lineStart, end);
+          const unindented = slice.replace(/^  /gm, "");
+          const diff = slice.length - unindented.length;
+          piTa.value = v.slice(0, lineStart) + unindented + v.slice(end);
+          piTa.selectionStart = Math.max(lineStart, s - (v.slice(lineStart).startsWith("  ") ? 2 : 0));
+          piTa.selectionEnd = Math.max(piTa.selectionStart, end - diff);
+        } else {
+          piTa.value = v.slice(0, s) + "  " + v.slice(end);
+          piTa.selectionStart = piTa.selectionEnd = s + 2;
+        }
+        syncPackEditorView();
+        return;
+      }
+      if (e.key === "Enter") {
+        const s = piTa.selectionStart;
+        const end = piTa.selectionEnd;
+        const v = piTa.value;
+        const lineStart = v.lastIndexOf("\n", s - 1) + 1;
+        const curLine = v.slice(lineStart, s);
+        const indent = (curLine.match(/^[ \t]*/) || [""])[0];
+        const extra = /(\{|\bthen|\bdo|\bfunction\([^)]*\))\s*$/.test(curLine) ? "  " : "";
+        if (indent || extra) {
+          e.preventDefault();
+          const ins = "\n" + indent + extra;
+          piTa.value = v.slice(0, s) + ins + v.slice(end);
+          piTa.selectionStart = piTa.selectionEnd = s + ins.length;
+          syncPackEditorView();
+        }
+      }
     });
     const handlePackFile = (file) => {
       if (!file) return;
@@ -4130,6 +4496,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       const reader = new FileReader();
       reader.onload = () => {
         $("pi-content").value = String(reader.result || "");
+        syncPackEditorView();
         toast(`Loaded ${file.name}`);
       };
       reader.readAsText(file);

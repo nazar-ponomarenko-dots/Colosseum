@@ -440,8 +440,8 @@ bool session_record_undo_file(Session *s, int user_turn, const char *abs_path, b
     g_mutex_unlock(&s->lock);
     return ok;
 }
-bool session_undo_turn(Session *s, char **prompt_out, GPtrArray **undo_entries_out,
-                       int *turns_removed_out) {
+bool session_undo_from_turn(Session *s, int from_turn, char **prompt_out,
+                            GPtrArray **undo_entries_out, int *turns_removed_out) {
     if (prompt_out) {
         *prompt_out = NULL;
     }
@@ -452,12 +452,21 @@ bool session_undo_turn(Session *s, char **prompt_out, GPtrArray **undo_entries_o
         *turns_removed_out = 0;
     }
     g_mutex_lock(&s->lock);
-    sqlite3_stmt *q = prepare(
-        s, "SELECT id, raw FROM turns WHERE sid=? AND role='user' ORDER BY id DESC LIMIT 1");
+    sqlite3_stmt *q = NULL;
+    if (from_turn > 0) {
+        q = prepare(s, "SELECT id, raw FROM turns WHERE sid=? AND role='user' AND id<=? "
+                       "ORDER BY id DESC LIMIT 1");
+    } else {
+        q = prepare(s, "SELECT id, raw FROM turns WHERE sid=? AND role='user' "
+                       "ORDER BY id DESC LIMIT 1");
+    }
     int target_turn = 0;
     g_autofree char *prompt = NULL;
     if (q) {
         sqlite3_bind_int(q, 1, s->id);
+        if (from_turn > 0) {
+            sqlite3_bind_int(q, 2, from_turn);
+        }
         if (sqlite3_step(q) == SQLITE_ROW) {
             target_turn = sqlite3_column_int(q, 0);
             const void *blob = sqlite3_column_blob(q, 1);
@@ -467,9 +476,14 @@ bool session_undo_turn(Session *s, char **prompt_out, GPtrArray **undo_entries_o
         sqlite3_finalize(q);
     }
     if (!target_turn) {
-        q = prepare(s, "SELECT id FROM turns WHERE sid=? ORDER BY id DESC LIMIT 1");
+        q = prepare(s, from_turn > 0
+                           ? "SELECT id FROM turns WHERE sid=? AND id<=? ORDER BY id DESC LIMIT 1"
+                           : "SELECT id FROM turns WHERE sid=? ORDER BY id DESC LIMIT 1");
         if (q) {
             sqlite3_bind_int(q, 1, s->id);
+            if (from_turn > 0) {
+                sqlite3_bind_int(q, 2, from_turn);
+            }
             if (sqlite3_step(q) == SQLITE_ROW) {
                 target_turn = sqlite3_column_int(q, 0);
             }
@@ -565,6 +579,10 @@ bool session_undo_turn(Session *s, char **prompt_out, GPtrArray **undo_entries_o
     }
     g_mutex_unlock(&s->lock);
     return ok;
+}
+bool session_undo_turn(Session *s, char **prompt_out, GPtrArray **undo_entries_out,
+                       int *turns_removed_out) {
+    return session_undo_from_turn(s, 0, prompt_out, undo_entries_out, turns_removed_out);
 }
 char *session_export_markdown(Session *s) {
     g_autofree char *title = session_title(s);
