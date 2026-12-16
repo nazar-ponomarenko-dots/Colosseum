@@ -9,6 +9,7 @@
 #include "snapshot.h"
 #include "themes.h"
 #include "tools.h"
+#include "updater.h"
 #include <curl/curl.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -3071,6 +3072,220 @@ static void mcp_http_and_command_test(void) {
     mcp_reload(NULL);
 }
 
+static void smart_batch_abort_test(void) {
+    // 1. User cancellation always aborts everything.
+    g_assert_true(agent_batch_should_abort("bash", "10", "bash cancelled after 0.1s", "read", "a.c", true));
+    g_assert_true(agent_batch_should_abort("wait", "", "wait cancelled", "read", "a.c", false));
+
+    // 2. Failed file mutation aborts subsequent mutations, bash, bg, sub, custom exec; allows pure reads/cleanup.
+    g_assert_true(agent_batch_should_abort("edit", "foo.c", "edit nomatch: foo.c", "bash", "30", false));
+    g_assert_true(agent_batch_should_abort("edit", "foo.c", "edit nomatch: foo.c", "edit", "bar.c", false));
+    g_assert_true(agent_batch_should_abort("write", "foo.c", "write stale: foo.c", "bg", "srv", false));
+    g_assert_true(agent_batch_should_abort("patch", "foo.c", "patch failed", "sub", "worker", false));
+    g_assert_false(agent_batch_should_abort("edit", "foo.c", "edit nomatch: foo.c", "read", "foo.c", false));
+    g_assert_false(agent_batch_should_abort("edit", "foo.c", "edit nomatch: foo.c", "bgkill", "srv", false));
+
+    // 3. Failed read/grep/fetch aborts later mutations (never edit blind!), allows other reads/fetches/bash.
+    g_assert_true(agent_batch_should_abort("read", "missing.c", "read notfound: missing.c", "edit", "missing.c", false));
+    g_assert_true(agent_batch_should_abort("grep", ".", "grep parse: empty pattern body", "write", "a.c", false));
+    g_assert_false(agent_batch_should_abort("read", "missing.c", "read notfound: missing.c", "read", "other.c", false));
+    g_assert_false(agent_batch_should_abort("fetch", "https://a", "fetch http 404: https://a", "fetch", "https://b", false));
+    g_assert_false(agent_batch_should_abort("grep", ".", "grep parse: empty pattern body", "bash", "15", false));
+
+    // 4. Non-zero &bash exit may be intentional: allow subsequent &bash and &read, abort mutations/&bg/&sub.
+    g_assert_false(agent_batch_should_abort("bash", "10", "bash exit 1 (0.1s)\nno match", "bash", "10", false));
+    g_assert_false(agent_batch_should_abort("bash", "10", "bash exit 1 (0.1s)", "read", "src/a.c", false));
+    g_assert_true(agent_batch_should_abort("bash", "10", "bash exit 1 (0.1s)", "edit", "src/a.c", false));
+    g_assert_true(agent_batch_should_abort("bash", "10", "bash exit 1 (0.1s)", "bg", "srv", false));
+    g_assert_true(agent_batch_should_abort("bash", "10", "bash exit 1 (0.1s)", "sub", "w", false));
+    // Infra/timeout bash failure aborts subsequent bash too.
+    g_assert_true(agent_batch_should_abort("bash", "5", "bash timeout after 5s", "bash", "10", false));
+
+    // 5. Failed &bg aborts &bash (e.g. curl against unstarted server), allows &bglog.
+    g_assert_true(agent_batch_should_abort("bg", "srv", "bg srv: notready after 5s", "bash", "10", false));
+    g_assert_false(agent_batch_should_abort("bg", "srv", "bg srv: notready after 5s", "bglog", "srv", false));
+
+    // 6. Cleanup failures (timer off / bgkill notfound) never abort anything.
+    g_assert_false(agent_batch_should_abort("timer", "off x", "timer notfound: x", "edit", "a.c", false));
+    g_assert_false(agent_batch_should_abort("bgkill", "old", "bgkill notfound: old", "bash", "10", false));
+}
+
+static void bash_no_workspace_pollution_test(void) {
+    char tpl[] = "/tmp/colo-cleanws-XXXXXX";
+    g_autofree char *tmp = g_dir_make_tmp("colo-cleanws-XXXXXX", NULL);
+    (void)tpl;
+    g_assert_nonnull(tmp);
+    int rfd = workspace_open_root(tmp);
+    g_assert_cmpint(rfd, >=, 0);
+    ToolContext *tc = tool_context_new(rfd, tmp);
+    const char *kind = NULL;
+
+    Block b = {.name = "bash", .argument = "10", .body = g_string_new("echo clean-check")};
+    g_autofree char *out = tool_execute(tc, &b, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(out, "clean-check"));
+    g_string_free(b.body, true);
+
+    // Crucial invariant: running synchronous &bash MUST NOT create `.colosseum/` in the workspace!
+    g_autofree char *col_dir = g_build_filename(tmp, ".colosseum", NULL);
+    g_assert_false(g_file_test(col_dir, G_FILE_TEST_EXISTS));
+
+    // Also verify actionable &grep empty pattern body error.
+    Block gb = {.name = "grep", .argument = ". mode=files", .body = g_string_new("")};
+    g_autofree char *gout = tool_execute(tc, &gb, &kind);
+    g_assert_cmpstr(kind, ==, "err");
+    g_assert_nonnull(strstr(gout, "grep parse: empty pattern body"));
+    g_assert_nonnull(strstr(gout, "next line"));
+    g_string_free(gb.body, true);
+
+    tool_context_free(tc);
+    workspace_close_root(rfd);
+    rmdir(tmp);
+}
+
+static void timer_enhancements_test(void) {
+    g_autofree char *tmp = g_dir_make_tmp("colo-timer-XXXXXX", NULL);
+    Session s;
+    g_assert_true(session_open(&s, tmp, ":memory:"));
+    ColoConfig *cfg = config_load();
+    ProtocolProfile *prof = agent_default_profile(cfg);
+    Agent *a = agent_new(&s, cfg, prof);
+    const char *kind = NULL;
+
+    // 1. Multi-word label and label= syntax
+    Block t1 = {.name = "timer", .argument = "30 Timer One", .body = g_string_new("")};
+    g_autofree char *o1 = agent_exec_runtime_command(a, &t1, NULL, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(o1, "timer Timer One: armed"));
+    g_string_free(t1.body, true);
+
+    // 2. ISO8601 duration PT45S with label=
+    Block t2 = {.name = "timer", .argument = "PT45S label=\"Build Check\"", .body = g_string_new("")};
+    g_autofree char *o2 = agent_exec_runtime_command(a, &t2, NULL, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(o2, "timer Build Check: armed (45.0s)"));
+    g_string_free(t2.body, true);
+
+    // 3. Duplicate label updates existing timer instead of duplicating
+    Block t3 = {.name = "timer", .argument = "60 Timer One", .body = g_string_new("")};
+    g_autofree char *o3 = agent_exec_runtime_command(a, &t3, NULL, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(o3, "timer Timer One: updated (60.0s)"));
+    g_string_free(t3.body, true);
+
+    // 4. timer list shows 2 active timers
+    Block tl = {.name = "timer", .argument = "list", .body = g_string_new("")};
+    g_autofree char *ol = agent_exec_runtime_command(a, &tl, NULL, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(ol, "2 active"));
+    g_assert_nonnull(strstr(ol, "Timer One"));
+    g_assert_nonnull(strstr(ol, "Build Check"));
+    g_string_free(tl.body, true);
+
+    // 5. timer off <multi-word label> and timer off all
+    Block to1 = {.name = "timer", .argument = "off Timer One", .body = g_string_new("")};
+    g_autofree char *oo1 = agent_exec_runtime_command(a, &to1, NULL, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(oo1, "timer off Timer One: cancelled"));
+    g_string_free(to1.body, true);
+
+    Block to_all = {.name = "timer", .argument = "off all", .body = g_string_new("")};
+    g_autofree char *oo_all = agent_exec_runtime_command(a, &to_all, NULL, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(oo_all, "cancelled 1 timer"));
+    g_string_free(to_all.body, true);
+
+    agent_free(a);
+    config_free(cfg);
+    session_close(&s);
+    rmdir(tmp);
+}
+
+typedef struct {
+    test_sock_t lfd;
+    volatile gint stop;
+} MockReleaseSrv;
+
+static gpointer mock_release_http_thread(gpointer data) {
+    MockReleaseSrv *ms = data;
+    const char *target = updater_platform_target();
+#ifdef _WIN32
+    g_autofree char *asset = g_strdup_printf("colosseum-v9.9.9-%s.zip", target);
+#else
+    g_autofree char *asset = g_strdup_printf("colosseum-v9.9.9-%s.tar.gz", target);
+#endif
+    g_autofree char *body = g_strdup_printf(
+        "{\"tag_name\":\"v9.9.9\",\"body\":\"## Highlights\\n- Awesome release\",\"html_url\":"
+        "\"https://github.com/pka-human/Colosseum/releases/tag/v9.9.9\",\"assets\":[{\"name\":"
+        "\"%s\",\"browser_download_url\":\"http://127.0.0.1:1/%s\"}]}",
+        asset, asset);
+    while (!g_atomic_int_get(&ms->stop)) {
+        struct pollfd pfd = {.fd = ms->lfd, .events = POLLIN};
+        if (test_sock_poll(&pfd, 1, 50) <= 0) {
+            continue;
+        }
+        test_sock_t cfd = accept(ms->lfd, NULL, NULL);
+        if (cfd == TEST_INVALID_SOCK) {
+            continue;
+        }
+        char buf[1024];
+        test_sock_read(cfd, buf, sizeof buf - 1);
+        g_autofree char *resp = g_strdup_printf(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n"
+            "Connection: close\r\n\r\n%s",
+            strlen(body), body);
+        test_sock_write(cfd, resp, strlen(resp));
+        test_sock_close(cfd);
+    }
+    return NULL;
+}
+
+static void updater_semver_and_mock_release_test(void) {
+    g_assert_true(updater_version_is_newer("1.4.0", "1.5.0"));
+    g_assert_true(updater_version_is_newer("1.4.0", "v1.4.1"));
+    g_assert_true(updater_version_is_newer("1.4.0", "2.0.0"));
+    g_assert_true(updater_version_is_newer("1.5.0-rc1", "1.5.0"));
+    g_assert_false(updater_version_is_newer("1.5.0", "1.5.0"));
+    g_assert_false(updater_version_is_newer("1.5.0", "1.4.9"));
+    g_assert_false(updater_version_is_newer("2.0.0", "1.9.9"));
+
+    test_sock_t lfd = socket(AF_INET, SOCK_STREAM, 0);
+    g_assert_true(lfd != TEST_INVALID_SOCK);
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    g_assert_cmpint(bind(lfd, (struct sockaddr *)&addr, sizeof addr), ==, 0);
+    g_assert_cmpint(listen(lfd, 4), ==, 0);
+    socklen_t alen = sizeof addr;
+    getsockname(lfd, (struct sockaddr *)&addr, &alen);
+    int port = ntohs(addr.sin_port);
+
+    MockReleaseSrv ms = {.lfd = lfd, .stop = 0};
+    GThread *th = g_thread_new("mock-rel", mock_release_http_thread, &ms);
+
+    g_autofree char *saved_url = g_strdup(g_getenv("COLOSSEUM_UPDATE_URL"));
+    g_autofree char *mock_url = g_strdup_printf("http://127.0.0.1:%d/releases/latest", port);
+    g_setenv("COLOSSEUM_UPDATE_URL", mock_url, TRUE);
+
+    UpdateStatus st = {0};
+    g_autofree char *err = NULL;
+    g_assert_true(updater_check_sync(&st, &err));
+    g_assert_cmpint(st.state, ==, UPDATE_AVAILABLE);
+    g_assert_cmpstr(st.latest_version, ==, "9.9.9");
+    g_assert_cmpstr(st.tag_name, ==, "v9.9.9");
+    g_assert_nonnull(st.asset_url);
+    g_assert_nonnull(strstr(st.asset_name, updater_platform_target()));
+    g_assert_nonnull(strstr(st.release_notes, "Awesome release"));
+    update_status_clear(&st);
+
+    if (saved_url) {
+        g_setenv("COLOSSEUM_UPDATE_URL", saved_url, TRUE);
+    } else {
+        g_unsetenv("COLOSSEUM_UPDATE_URL");
+    }
+    g_atomic_int_set(&ms.stop, 1);
+    g_thread_join(th);
+    test_sock_close(lfd);
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -3109,5 +3324,9 @@ int main(int argc, char **argv) {
     g_test_add_func("/mcp/http-and-command", mcp_http_and_command_test);
     g_test_add_func("/workspace/switch-directory", workspace_switch_and_api);
     g_test_add_func("/server/http-api-and-web", server_http_api_and_web);
+    g_test_add_func("/agent/smart-batch-abort", smart_batch_abort_test);
+    g_test_add_func("/tools/bash-no-workspace-pollution", bash_no_workspace_pollution_test);
+    g_test_add_func("/tools/timer-and-grep-fixes", timer_enhancements_test);
+    g_test_add_func("/updater/semver-and-mock-release", updater_semver_and_mock_release_test);
     return g_test_run();
 }

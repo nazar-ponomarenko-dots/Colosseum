@@ -51,23 +51,31 @@ static const BuiltinCmd builtins[] = {
      "tasks and update when scope changes.",
      CMD_GROUP_PLAN, PACK_CORE, "core", false, true},
     {"todo", "&todo",
-     "Body: one item per line starting with [ ], [~], or [x] (no - or * bullet). Send full list.",
+     "Body: full replacement task list, one item per line starting with [ ] (pending), [~] "
+     "(in progress, max one), or [x] (done) — no - or * bullets.",
      CMD_GROUP_TODO, PACK_CORE, "core", false, true},
     {"say", "&say",
-     "Message to the user. Always before action commands; required in final turn when enabled.",
+     "Message to the user (full GFM Markdown supported). Optional during tool turns (place before "
+     "action commands if used); required in the final turn when finishing with no action commands.",
      CMD_GROUP_SAY, PACK_CORE, "core", false, true},
     {"read", "&read <path>[:<from>-<to>]", "Read a file with line numbers, or list a directory.",
      CMD_GROUP_ACTION, PACK_FS, "fs", true, false},
-    {"find", "&find <glob> [in=<dir>] [n=100] [ignored]", "Find paths by glob, sorted.",
+    {"find", "&find <glob> [in=<dir>] [n=100] [ignored]",
+     "Find workspace paths by glob (matches basename, or relative path if glob contains /), "
+     "sorted. Respects ignored dirs by default; pass ignored to include them.",
      CMD_GROUP_ACTION, PACK_FS, "fs", true, false},
     {"grep", "&grep <path> [n=100] [ctx=0] [mode=lines|files|count] [glob=<g>] [ci] [lit]",
-     "Body: pattern. Start with mode=files.", CMD_GROUP_ACTION, PACK_FS, "fs", true, true},
+     "Body (next line, required): regex pattern (or literal with lit). Search <path> (use . for "
+     "root). ci=case-insensitive, ctx=context lines, mode=files lists paths (start here), "
+     "mode=count prints path:count.",
+     CMD_GROUP_ACTION, PACK_FS, "fs", true, true},
     {"write", "&write <path>",
      "Body: full file (auto-creates parent dirs). For new files, or existing files already "
      "read/written in this session.",
      CMD_GROUP_ACTION, PACK_FS, "fs", true, true},
     {"edit", "&edit <path> [all]",
-     "Body: one or more &search / &replace pairs (exact match; unique unless all).",
+     "Body: one or more &search / &replace pairs (exact verbatim match; each &search must be "
+     "unique unless all is passed to replace every occurrence).",
      CMD_GROUP_ACTION, PACK_FS, "fs", true, true},
     {"patch", "&patch <path>", "Body: unified diff patch for an existing file.", CMD_GROUP_ACTION,
      PACK_FS, "fs", true, true},
@@ -76,28 +84,47 @@ static const BuiltinCmd builtins[] = {
     {"rm", "&rm <path>", "Move a file to trash (no recursive directory delete).", CMD_GROUP_ACTION,
      PACK_FS, "fs", true, false},
     {"bash", "&bash <timeout-sec> [cwd=<dir>] [n=<lines>]",
-     "Body: shell script. No TTY/stdin; cd does not persist (use cwd=).", CMD_GROUP_ACTION,
-     PACK_EXEC, "exec", true, true},
-    {"bg", "&bg <name> [t=<sec>] [ready=\"<substring>\"] [wait=<sec>]",
-     "Body: script. Start background process; stop with &bgkill.", CMD_GROUP_ACTION, PACK_EXEC,
-     "exec", true, true},
-    {"bglog", "&bglog <name> [n=50] [new]", "Tail of a background process log.", CMD_GROUP_ACTION,
-     PACK_EXEC, "exec", true, false},
+     "Body: shell script. No TTY/stdin; cd does not persist (use cwd=). n= caps returned lines "
+     "(default 200, max 500; overflow spills to .colosseum/out/). Timed-out non-sleep commands move "
+     "to background as job<N>.",
+     CMD_GROUP_ACTION, PACK_EXEC, "exec", true, true},
+    {"bg", "&bg <name> [ready=\"<substring>\"] [wait=<sec>]",
+     "Body: script. Start background process and return immediately (or wait up to wait=30s until "
+     "ready= appears in log). Log saved to .colosseum/run/<name>.log; read with &bglog, stop with "
+     "&bgkill.",
+     CMD_GROUP_ACTION, PACK_EXEC, "exec", true, true},
+    {"bglog", "&bglog <name> [n=50] [new]",
+     "Read last n lines (1-200) of a background job log. Pass new to show only output written "
+     "since the previous &bglog call.",
+     CMD_GROUP_ACTION, PACK_EXEC, "exec", true, false},
     {"bgkill", "&bgkill <name>", "Stop a background process.", CMD_GROUP_ACTION, PACK_EXEC, "exec",
      true, false},
-    {"timer", "&timer <sec|ISO8601> [label]", "Set a timer (&timer off <label> cancels).",
+    {"timer", "&timer <sec|ISO8601> [label=<text>|<label>] | off <label|all> | list",
+     "Arm a timer (seconds, ISO8601 duration like PT30S, or ISO8601 timestamp with TZ like "
+     "2026-12-16T18:00:00Z). Duplicate label updates existing timer. Fires §wake <label> collected "
+     "via &wait. Use off <label|all> to cancel or list to inspect active timers.",
      CMD_GROUP_ACTION, PACK_EXEC, "exec", true, false},
-    {"wait", "&wait [t=<sec>]", "Wait for subagents, background processes, or timers.",
+    {"wait", "&wait [t=<sec>]",
+     "Block until the next async event (§from subagent, §bgexit job, §wake timer), incoming user "
+     "message, or timeout t (default 600s, max 600s). Returns immediately with 0 events if nothing "
+     "is active or on timeout.",
      CMD_GROUP_ACTION, PACK_EXEC, "exec", true, false},
     {"web", "&web [n=5] [site=<domain>] [recent=<days>] <query>",
-     "Web search results (titles and URLs).", CMD_GROUP_ACTION, PACK_WEB, "web", true, false},
-    {"fetch", "&fetch <url>", "Body: what to extract.", CMD_GROUP_ACTION, PACK_WEB, "web", true,
-     true},
+     "Web search results (titles, snippets, and URLs; untrusted data).", CMD_GROUP_ACTION,
+     PACK_WEB, "web", true, false},
+    {"fetch", "&fetch <url> [raw]",
+     "Fetch an HTTP(S) page (untrusted data). Optional body: extraction question answered by an "
+     "auxiliary reader LLM so main context stays compact; pass raw or omit body for raw stripped "
+     "text (up to 8KB).",
+     CMD_GROUP_ACTION, PACK_WEB, "web", true, true},
     {"look", "&look <path|url> [<path|url> ...] [detail=low|high]",
      "Inspect up to 4 images directly (one-line command, no body).", CMD_GROUP_ACTION, PACK_VISION,
      "vision", true, false},
-    {"digest", "&digest <path> [n=<lines>]", "Body: question about a long log.", CMD_GROUP_ACTION,
-     PACK_SKILLS, "skills", true, true},
+    {"digest", "&digest <path> [n=<lines>]",
+     "Body: question about any long log or text file. Reads up to n lines (default 2000, max "
+     "10000) via an auxiliary reader LLM with verified L<num> citations (falls back to head/tail 20 "
+     "lines).",
+     CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, true},
     {"skill", "&skill <name>", "Load a matching skill listed in §env (once per epoch).",
      CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, false},
     {"handover", "&handover", "Compact handover summary when requested by §compact.",
@@ -108,18 +135,27 @@ static const BuiltinCmd builtins[] = {
      "Query and invoke configured MCP servers. For call/prompt, put JSON arguments object in body.",
      CMD_GROUP_ACTION, PACK_MCP, "mcp", true, true},
     {"ask", "&ask <question> [multi]",
-     "Body: 2-5 options as label | explanation (first = recommended). Last command before &end.",
+     "Body: 2-5 options as label | explanation (first = recommended). Pass multi to allow "
+     "selecting multiple options. User may pick option(s) or reply with free text. Must be the "
+     "last command before &end.",
      CMD_GROUP_ASK, PACK_CORE, "core", true, true},
-    {"sub", "&sub <name> [role=explore|work|review] [model=<alias>] [owns=<globs>] [fork]",
-     "Body: self-contained brief.", CMD_GROUP_ACTION, PACK_SUBAGENTS, "subagents", true, true},
-    {"submsg", "&submsg <name>", "Body: message to a live subagent.", CMD_GROUP_ACTION,
-     PACK_SUBAGENTS, "subagents", true, true},
-    {"subfree", "&subfree <name>[,<name>]", "Free or cancel subagents.", CMD_GROUP_ACTION,
+    {"sub", "&sub <name> [role=explore|work|review] [model=<alias|id>] [owns=<globs>] [fork]",
+     "Body: self-contained English brief. Spawns async subagent and returns immediately (collect "
+     "§from report via &wait). fork inherits conversation context; model= accepts a model ID or "
+     "role alias (main/explore/work/review); owns= restricts writable globs for role=work.",
+     CMD_GROUP_ACTION, PACK_SUBAGENTS, "subagents", true, true},
+    {"submsg", "&submsg <name>",
+     "Body: follow-up message to an existing live subagent (wakes it asynchronously; collect reply "
+     "via &wait).",
+     CMD_GROUP_ACTION, PACK_SUBAGENTS, "subagents", true, true},
+    {"subfree", "&subfree <name>[,<name>]",
+     "Stop any active work and release subagent(s) to free resources.", CMD_GROUP_ACTION,
      PACK_SUBAGENTS, "subagents", true, false},
     {"report",
      "&report [status=done|partial|blocked|failed] [verdict=pass|revise] [better=N same=N worse=N]",
-     "Last block of a subagent's final message before &end.", CMD_GROUP_REPORT, PACK_SUBAGENTS,
-     "subagents", true, true},
+     "Last block of a subagent's final message before &end. Body: full findings. For role=review, "
+     "set verdict= and optional comparison counts (better/same/worse vs previous round).",
+     CMD_GROUP_REPORT, PACK_SUBAGENTS, "subagents", true, true},
     {"end", "&end", "Mandatory last line of every message. No body. Stop immediately after it.",
      CMD_GROUP_END, PACK_CORE, "core", false, false},
 };

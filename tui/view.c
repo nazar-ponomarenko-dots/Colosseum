@@ -86,6 +86,99 @@ static void gap(GPtrArray *rows) {
 static bool hovered(const UI *u, int x, int y, int w) {
     return u->hover_y == y && u->hover_x >= x && u->hover_x < x + w && !u->selected.pressed;
 }
+static int text_display_cells(const char *text) {
+    int total = 0;
+    for (const char *p = text; p && *p; p = g_utf8_next_char(p)) {
+        total += cells(g_utf8_get_char(p));
+    }
+    return total;
+}
+static void label_marquee(UI *u, int x, int y, int w, int color, bool bold, const char *text,
+                          bool active_hover, gint64 now) {
+    if (!text || !*text || w <= 0) {
+        return;
+    }
+    int total = text_display_cells(text);
+    if (total <= w) {
+        label(&u->canvas, x, y, w, color, bold, text);
+        return;
+    }
+    if (!active_hover || !u->motion) {
+        if (w <= 1) {
+            label(&u->canvas, x, y, w, color, bold, "…");
+            return;
+        }
+        GString *clipped = g_string_sized_new(strlen(text) + 4);
+        int used = 0;
+        for (const char *p = text; *p; p = g_utf8_next_char(p)) {
+            int cw = cells(g_utf8_get_char(p));
+            if (used + cw > w - 1) {
+                break;
+            }
+            const char *nx = g_utf8_next_char(p);
+            g_string_append_len(clipped, p, (gssize)(nx - p));
+            used += cw;
+        }
+        g_string_append(clipped, "…");
+        label(&u->canvas, x, y, w, color, bold, clipped->str);
+        g_string_free(clipped, true);
+        return;
+    }
+
+    // Track continuous hover on this specific cell slot so small horizontal jiggles never reset scroll.
+    guint64 key = ((guint64)(guint)(y + 1) << 24) ^ ((guint64)(guint)(x + 1) << 8) ^
+                  (guint64)(total & 0xff);
+    if (u->marquee_key != key) {
+        u->marquee_key = key;
+        u->marquee_since = now;
+    }
+    u->marquee_active = true;
+
+    int overflow = total - w;
+    double elapsed = MAX(0.0, (double)(now - u->marquee_since) / 1000000.0);
+    double pause_s = 0.45;
+    double speed = 11.0; // cells per second
+    double travel_s = MAX(0.25, (double)overflow / speed);
+    double cycle = 2.0 * (pause_s + travel_s);
+    double t = fmod(elapsed, cycle);
+    double pos = 0.0;
+    if (t < pause_s) {
+        pos = 0.0;
+    } else if (t < pause_s + travel_s) {
+        pos = ((t - pause_s) / travel_s) * overflow;
+    } else if (t < 2.0 * pause_s + travel_s) {
+        pos = (double)overflow;
+    } else {
+        pos = (1.0 - (t - 2.0 * pause_s - travel_s) / travel_s) * overflow;
+    }
+    int skip = CLAMP((int)lround(pos), 0, overflow);
+
+    const char *p = text;
+    int skipped = 0;
+    while (*p && skipped < skip) {
+        int cw = cells(g_utf8_get_char(p));
+        skipped += cw;
+        p = g_utf8_next_char(p);
+    }
+    GString *slice = g_string_sized_new((size_t)w * 4 + 8);
+    if (skipped > skip) {
+        // Wide glyph straddled the left clip edge: pad one space to keep smooth 1-cell panning.
+        g_string_append_c(slice, ' ');
+    }
+    int used = skipped > skip ? 1 : 0;
+    while (*p) {
+        int cw = cells(g_utf8_get_char(p));
+        if (used + cw > w) {
+            break;
+        }
+        const char *nx = g_utf8_next_char(p);
+        g_string_append_len(slice, p, (gssize)(nx - p));
+        used += cw;
+        p = nx;
+    }
+    label(&u->canvas, x, y, w, color, bold, slice->str);
+    g_string_free(slice, true);
+}
 static void add_hit(UI *u, int x, int y, int w, HitAction action, int arg, const char *cmd,
                     bool hover_bg, bool modal_hit) {
     if (w <= 0 || y < 0 || y >= u->canvas.h) {
@@ -1122,11 +1215,12 @@ static void welcome(UI *u, int x, int y, int w, int h, gint64 now, bool empty) {
             break;
         }
         bool hi = (!connected && i == 1);
-        add_hit(u, left - 1, row_y, MIN(text_col_w + 1, w - (left - x)), HIT_RUN_CMD, 0,
-                hints[i].cmd, true, false);
-        label(c, left, row_y, 11, hi ? ACCENT : TEXT, hi, hints[i].cmd);
-        label(c, left + 12, row_y, MAX(0, text_col_w - 12), hi ? TEXT : MUTED, false,
-              hints[i].desc);
+        int hit_w = MIN(text_col_w + 1, w - (left - x));
+        bool row_hov = hovered(u, left - 1, row_y, hit_w);
+        add_hit(u, left - 1, row_y, hit_w, HIT_RUN_CMD, 0, hints[i].cmd, true, false);
+        label(c, left, row_y, 11, hi ? ACCENT : TEXT, hi || row_hov, hints[i].cmd);
+        label_marquee(u, left + 12, row_y, MAX(0, text_col_w - 12),
+                      (hi || row_hov) ? TEXT : MUTED, false, hints[i].desc, row_hov, now);
     }
 }
 static void clip_images_above(UI *u, int cutoff_y, int box_x, int box_w) {
@@ -1180,9 +1274,10 @@ static void overlays(UI *u, int x, int base, int width, gint64 now) {
               "────────────────────────────────────────────────────────");
         for (int i = 0; i < MIN(shown, height - 1); i++) {
             bool selected = start + i == sel;
+            bool row_hov = u->hover_y == y + i + 1 && u->hover_x >= x && u->hover_x < x + w;
             if (selected) {
                 rect(c, x, y + i + 1, w, 1, BORDER);
-            } else if (u->hover_y == y + i + 1 && u->hover_x >= x && u->hover_x < x + w) {
+            } else if (row_hov) {
                 const int *rgb = theme_get(c->theme)->rgb;
                 rect_rgb(c, x, y + i + 1, w, 1, blend(rgb[RAISED], rgb[ACCENT], .12));
             }
@@ -1190,10 +1285,12 @@ static void overlays(UI *u, int x, int base, int width, gint64 now) {
             if (n) {
                 const Command *cmd = &commands[list[start + i]];
                 label(c, x + 3, y + i + 1, 12, TEXT, selected, cmd->name);
-                label(c, x + 16, y + i + 1, w - 17, MUTED, false, cmd->description);
+                label_marquee(u, x + 16, y + i + 1, w - 17, row_hov ? TEXT : MUTED, false,
+                              cmd->description, row_hov || selected, now);
             } else {
                 const char *fpath = u->mention_matches->pdata[start + i];
-                label(c, x + 3, y + i + 1, w - 5, selected ? ACCENT : TEXT, selected, fpath);
+                label_marquee(u, x + 3, y + i + 1, w - 5, selected ? ACCENT : TEXT, selected,
+                              fpath, row_hov || selected, now);
             }
         }
         if (height == shown + 2) {
@@ -1809,6 +1906,148 @@ static void gladius_dashboard_rows(UI *u, GPtrArray *rows, int width, gint64 now
     }
 }
 
+static void help_section(GPtrArray *rows, const char *title, int width) {
+    if (rows->len > 0) {
+        gap(rows);
+    }
+    wrap(rows, title, width, (Style){.mark = "▸", .color = ACCENT, .ink = ACCENT, .indent = 2, .bold = true});
+}
+
+static void help_item(GPtrArray *rows, const char *key, const char *desc, int width) {
+    int col_w = CLAMP(width / 3, 14, 22);
+    int klen = text_display_cells(key);
+    GString *line = g_string_new("  ");
+    g_string_append(line, key);
+    int pad = MAX(2, col_w - klen);
+    for (int i = 0; i < pad; i++) {
+        g_string_append_c(line, ' ');
+    }
+    g_string_append(line, desc);
+    GByteArray *styles = g_byte_array_new();
+    size_t key_end = 2 + strlen(key);
+    g_byte_array_set_size(styles, (guint)line->len);
+    memset(styles->data, TEXT, line->len);
+    memset(styles->data + 2, CODE, key_end - 2);
+    if (key_end + (size_t)pad < line->len) {
+        memset(styles->data + key_end + (size_t)pad, MUTED, line->len - key_end - (size_t)pad);
+    }
+    wrap_spans(rows, line->str, width, (Style){.selectable = true}, styles->data);
+    g_byte_array_unref(styles);
+    g_string_free(line, true);
+}
+
+static void help_modal_rows(UI *u, GPtrArray *rows, int width) {
+    help_section(rows, "Composer & Keyboard Shortcuts", width);
+    help_item(rows, "/ or Ctrl+P", "Open slash command palette", width);
+    help_item(rows, "@file", "Autocomplete & insert workspace file paths", width);
+    help_item(rows, "Shift+Enter", "Insert newline without sending", width);
+    help_item(rows, "Ctrl+V", "Paste text or clipboard content", width);
+    help_item(rows, "Ctrl+A / E / K", "Jump to line start, end, or kill to end", width);
+    help_item(rows, "Ctrl+Bksp / Del", "Delete previous or next word", width);
+    help_item(rows, "Ctrl+C", "Clear composer input or queued prompt", width);
+    help_item(rows, "Esc twice", "Stop a running agent turn immediately", width);
+    help_item(rows, "Ctrl+Q", "Quit Colosseum cleanly", width);
+
+    help_section(rows, "Chat, Scrolling & Mouse", width);
+    help_item(rows, "Alt+↑/↓ · PgUp/Dn", "Scroll conversation history", width);
+    help_item(rows, "Home / End", "Jump to top or latest message", width);
+    help_item(rows, "Click status row", "Expand or collapse tool calls & outputs", width);
+    help_item(rows, "Drag text", "Select & auto-copy to clipboard", width);
+    help_item(rows, "Hover clipped row", "Smoothly marquee-scroll truncated text", width);
+
+    help_section(rows, "Models & Providers", width);
+    help_item(rows, "/providers", "Switch, edit, or delete LLM providers", width);
+    help_item(rows, "/connect", "Add OpenAI, Anthropic, Google, or custom API", width);
+    help_item(rows, "/model", "Pick models per role (Main/Explore/Work/Review/Title)", width);
+    if (u->gladius_available) {
+        help_item(rows, "/gladius", "Arena.ai native API dashboard & accounts", width);
+        help_item(rows, "/prepare [N]", "Prepare frontier Arena.ai battles", width);
+    } else {
+        help_item(rows, "/effort", "Set reasoning effort (off · low · medium · high)", width);
+    }
+
+    help_section(rows, "Workspace & Agent Tools", width);
+    help_item(rows, "/cd <dir>", "Change active workspace directory", width);
+    help_item(rows, "/plan  ·  /todo", "View agent execution blueprint or task list", width);
+    help_item(rows, "/diff  ·  /activity", "Inspect Git diff or latest tool outputs", width);
+    help_item(rows, "/packs  ·  /mcp", "Toggle packs, install LuaJIT addons, manage MCP", width);
+    help_item(rows, "/subagents", "Inspect live or completed subagents & reports", width);
+    help_item(rows, "/read <path>", "Quick-read a workspace file or directory", width);
+
+    help_section(rows, "Sessions & System", width);
+    help_item(rows, "/sessions  ·  /new", "Switch, delete, or start a new session", width);
+    help_item(rows, "/rename <title>", "Rename the active session", width);
+    help_item(rows, "/undo  ·  /redo", "Roll back or restore workspace file edits", width);
+    help_item(rows, "/compact [new]", "Compact conversation into a warm KV-cache epoch", width);
+    help_item(rows, "/thinking", "Toggle visibility of model reasoning & thoughts", width);
+    help_item(rows, "/theme", "Live-preview & switch built-in or custom themes", width);
+    help_item(rows, "/copy  ·  /export", "Copy last reply or export session to Markdown", width);
+    help_item(rows, "/update", "Check GitHub releases, update & restart", width);
+}
+
+static void update_modal_rows(UI *u, GPtrArray *rows, int width) {
+    const UpdateStatus *st = &u->update_status;
+    if (st->state == UPDATE_CHECKING) {
+        wrap(rows, "Checking GitHub Releases for a newer version of Colosseum…", width,
+             (Style){.color = MUTED});
+        return;
+    }
+    if (st->state == UPDATE_AVAILABLE || st->state == UPDATE_DOWNLOADING ||
+        st->state == UPDATE_VERIFYING || st->state == UPDATE_INSTALLING ||
+        st->state == UPDATE_RESTARTING) {
+        g_autofree char *ver_line =
+            g_strdup_printf("v%s  →  v%s  (%s)",
+                            st->current_version ? st->current_version : COLOSSEUM_VERSION,
+                            st->latest_version ? st->latest_version : "?",
+                            updater_platform_target());
+        wrap(rows, ver_line, width,
+             (Style){.mark = "↑", .color = ACCENT, .ink = ADDED, .indent = 2, .bold = true});
+        if (st->state == UPDATE_DOWNLOADING || st->state == UPDATE_VERIFYING ||
+            st->state == UPDATE_INSTALLING || st->state == UPDATE_RESTARTING) {
+            gap(rows);
+            int bar_w = CLAMP(width - 10, 12, 36);
+            int fill = CLAMP((bar_w * st->progress_pct) / 100, 0, bar_w);
+            GString *bar = g_string_new("[");
+            for (int i = 0; i < bar_w; i++) {
+                g_string_append(bar, i < fill ? "█" : "░");
+            }
+            g_string_append_printf(bar, "] %d%%", st->progress_pct);
+            wrap(rows, bar->str, width, (Style){.color = ACCENT, .indent = 2, .bold = true});
+            g_string_free(bar, true);
+            if (st->message && *st->message) {
+                wrap(rows, st->message, width, (Style){.color = TEXT, .indent = 2});
+            }
+        }
+        if (st->release_notes && *st->release_notes) {
+            gap(rows);
+            wrap(rows, "Release notes", width,
+                 (Style){.mark = "▸", .color = HEADING, .ink = ACCENT, .indent = 2, .bold = true});
+            formatted(rows, st->release_notes, width, (Style){.indent = 2, .selectable = true},
+                      true);
+        }
+        if (st->release_url && *st->release_url) {
+            gap(rows);
+            wrap(rows, st->release_url, width, (Style){.color = LINK, .indent = 2, .selectable = true});
+        }
+        return;
+    }
+    if (st->state == UPDATE_UP_TO_DATE) {
+        g_autofree char *ok_line = g_strdup_printf(
+            "Colosseum v%s is up to date (latest release: %s).",
+            st->current_version ? st->current_version : COLOSSEUM_VERSION,
+            st->tag_name && *st->tag_name ? st->tag_name : COLOSSEUM_VERSION);
+        wrap(rows, ok_line, width,
+             (Style){.mark = "✓", .color = ADDED, .ink = ADDED, .indent = 2, .bold = true});
+        return;
+    }
+    if (st->state == UPDATE_ERROR) {
+        wrap(rows, st->message && *st->message ? st->message : "Could not check for updates.",
+             width, (Style){.mark = "!", .color = REMOVED, .ink = REMOVED, .indent = 2});
+        return;
+    }
+    wrap(rows, "Press R to check GitHub Releases for updates.", width, (Style){.color = MUTED});
+}
+
 static void modal(UI *u, gint64 now) {
     Canvas *c = &u->canvas;
     static const struct {
@@ -1828,9 +2067,9 @@ static void modal(UI *u, gint64 now) {
                 : (is_gladius_models || u->page == CONNECT ? 96
                    : (u->page == GLADIUS
                           ? 94
-                          : (u->page == SUBAGENTS || u->page == PLAN
+                          : (u->page == SUBAGENTS || u->page == PLAN || u->page == HELP
                                  ? 92
-                                 : (u->page == PACKS
+                                 : (u->page == PACKS || u->page == UPDATE
                                         ? 86
                                         : (u->page == MODELS || u->page == PROVIDERS ? 82 : 74)))));
     int w = MIN(u->chat_area.w, max_w);
@@ -1946,6 +2185,12 @@ static void modal(UI *u, gint64 now) {
                          body, (Style){.color = MUTED});
                 }
             }
+            if (u->page == HELP) {
+                help_modal_rows(u, u->rows, body);
+            }
+            if (u->page == UPDATE) {
+                update_modal_rows(u, u->rows, body);
+            }
             if (u->page == SUBAGENTS && sub_detail) {
                 subagent_detail_rows(u, u->subagents->pdata[u->subagent_detail_idx], u->rows, body,
                                      now);
@@ -1957,13 +2202,33 @@ static void modal(UI *u, gint64 now) {
                 wrap(u->rows, "Loading workspace diff…", body, (Style){.color = MUTED});
             }
         }
-        count = (int)u->rows->len;
+        count = (int)u->rows->len + (u->page == UPDATE ? 2 : 0);
         if (u->page == TODO) {
             heading = g_strdup_printf("Todo   %d/%d", u->done_count, u->todo_count);
             hint = "↑↓/PgUp/PgDn scroll   P plan   Esc close";
         } else if (u->page == PLAN) {
             heading = g_strdup("Plan");
             hint = "↑↓/PgUp/PgDn scroll   T todo   Esc close";
+        } else if (u->page == HELP) {
+            heading = g_strdup("Help · Controls, Shortcuts & Commands");
+            hint = "↑↓/PgUp/PgDn scroll   Home/End jump   Esc close";
+        } else if (u->page == UPDATE) {
+            if (u->update_status.state == UPDATE_AVAILABLE) {
+                heading = g_strdup_printf("New Version Available · v%s",
+                                          u->update_status.latest_version
+                                              ? u->update_status.latest_version
+                                              : "");
+                hint = "Enter Update & Restart   Esc Not now   ↑↓ scroll notes";
+            } else if (u->update_status.state == UPDATE_DOWNLOADING ||
+                       u->update_status.state == UPDATE_VERIFYING ||
+                       u->update_status.state == UPDATE_INSTALLING ||
+                       u->update_status.state == UPDATE_RESTARTING) {
+                heading = g_strdup("Updating Colosseum…");
+                hint = "Downloading, verifying SHA-256 & restarting automatically";
+            } else {
+                heading = g_strdup("Colosseum Updates");
+                hint = "R Check again   Esc close";
+            }
         } else if (sub_detail) {
             const SubAgentSnapshot *sub = u->subagents->pdata[u->subagent_detail_idx];
             heading = g_strdup_printf("Subagent · %s [%s]", sub->name,
@@ -2252,6 +2517,7 @@ static void modal(UI *u, gint64 now) {
                 if (selected) {
                     rect(c, x + 1, line, w - 2, 1, RAISED);
                 }
+                bool rhov = hovered(u, x + 1, line, w - 2);
                 add_hit(u, x + 1, line, w - 2, HIT_MODAL_PICK, i, NULL, !selected, true);
                 label(c, x + 2, line, 1, ACCENT, true, selected ? "›" : (active ? "★" : " "));
                 const LlmModelInfo *info = is_inherit ? NULL : find_fetched_model(u, id);
@@ -2262,8 +2528,8 @@ static void modal(UI *u, gint64 now) {
                                    ? "(default) — use `max` on warm browser (auto-delete)"
                                    : "(inherit) — direct main model, or `max` if main is frontier")
                             : "(inherit) — use main provider model";
-                    label(c, x + 4, line, body - 2, active ? ACCENT : ADDED, selected || active,
-                          desc);
+                    label_marquee(u, x + 4, line, body - 2, active ? ACCENT : ADDED,
+                                  selected || active, desc, rhov || selected, now);
                 } else if (is_gladius_models && info) {
                     int cx = x + 4;
                     int right_lim = x + w - 2;
@@ -2344,9 +2610,11 @@ static void modal(UI *u, gint64 now) {
                     }
                 } else {
                     int id_w = (info && info->owned_by && w >= 56) ? body - 16 : body - 2;
-                    label(c, x + 4, line, id_w, active ? ACCENT : TEXT, selected || active, id);
+                    label_marquee(u, x + 4, line, id_w, active ? ACCENT : TEXT, selected || active,
+                                  id, rhov || selected, now);
                     if (info && info->owned_by && w >= 56) {
-                        label(c, x + 4 + id_w + 1, line, 14, MUTED, false, info->owned_by);
+                        label_marquee(u, x + 4 + id_w + 1, line, 14, MUTED, false, info->owned_by,
+                                      rhov, now);
                     }
                 }
             }
@@ -2479,10 +2747,12 @@ static void modal(UI *u, gint64 now) {
                 bool is_act = (p == act);
                 // Main row click selects provider; inline buttons right-aligned!
                 int btn_zone = w >= 62 ? 22 : 0;
+                bool rhov = hovered(u, x + 1, line, w - 2 - btn_zone);
                 add_hit(u, x + 1, line, w - 2 - btn_zone, HIT_MODAL_PICK, i, NULL, !selected, true);
                 label(c, x + 2, line, 1, ACCENT, true, selected ? "›" : (is_act ? "★" : " "));
                 int name_w = MIN(15, MAX(8, body / 4));
-                label(c, x + 4, line, name_w, is_act ? ACCENT : TEXT, selected || is_act, p->name);
+                label_marquee(u, x + 4, line, name_w, is_act ? ACCENT : TEXT, selected || is_act,
+                              p->name, rhov, now);
                 int url_w = MAX(0, body - name_w - btn_zone - 2);
                 if (url_w > 4) {
                     const char *sub_txt =
@@ -2490,7 +2760,8 @@ static void modal(UI *u, gint64 now) {
                          (!p->base_url || !*p->base_url))
                             ? "managed local gladius serve"
                             : p->base_url;
-                    label(c, x + 5 + name_w, line, url_w, MUTED, false, sub_txt);
+                    label_marquee(u, x + 5 + name_w, line, url_w, MUTED, false, sub_txt,
+                                  rhov || selected, now);
                 }
                 if (btn_zone) {
                     int bx = x + w - 2 - btn_zone;
@@ -2546,6 +2817,7 @@ static void modal(UI *u, gint64 now) {
                 if (selected) {
                     rect(c, x + 1, line, w - 2, 1, RAISED);
                 }
+                bool rhov = hovered(u, x + 1, line, w - 2);
                 add_hit(u, x + 1, line, w - 2, HIT_MODAL_PICK, i, NULL, !selected, true);
                 label(c, x + 2, line, 1, ACCENT, true, selected ? "›" : " ");
                 label(c, x + 4, line, 3, cs->enabled ? ADDED : MUTED, cs->enabled,
@@ -2556,8 +2828,10 @@ static void modal(UI *u, gint64 now) {
                       cname);
                 int dw = MAX(0, body - nw - 6);
                 if (dw > 4) {
-                    label(c, x + 9 + nw, line, dw, cs->enabled ? TEXT : MUTED, false,
-                          cs->description && *cs->description ? cs->description : cs->signature);
+                    label_marquee(u, x + 9 + nw, line, dw, cs->enabled ? TEXT : MUTED, false,
+                                  cs->description && *cs->description ? cs->description
+                                                                      : cs->signature,
+                                  rhov || selected, now);
                 }
             }
         } else {
@@ -2585,6 +2859,7 @@ static void modal(UI *u, gint64 now) {
                     }
                 }
                 int btn_w = (w >= 58 && ncmd > 0) ? 7 : 0;
+                bool rhov = hovered(u, x + 1, line, w - 2 - btn_w);
                 add_hit(u, x + 1, line, w - 2 - btn_w, HIT_MODAL_PICK, i, NULL, !selected, true);
                 label(c, x + 2, line, 1, ACCENT, true, selected ? "›" : " ");
                 label(c, x + 4, line, 3, pk->enabled ? ADDED : MUTED, pk->enabled,
@@ -2605,7 +2880,8 @@ static void modal(UI *u, gint64 now) {
                 }
                 int dw = MAX(0, (x + w - 2 - btn_w) - cx - 1);
                 if (dw > 4 && pk->description) {
-                    label(c, cx, line, dw, pk->enabled ? TEXT : MUTED, false, pk->description);
+                    label_marquee(u, cx, line, dw, pk->enabled ? TEXT : MUTED, false,
+                                  pk->description, rhov || selected, now);
                 }
                 if (btn_w) {
                     int bx = x + w - 2 - btn_w;
@@ -2664,6 +2940,7 @@ static void modal(UI *u, gint64 now) {
                             : (u->page == SUBAGENTS && w >= 60)
                                 ? 18
                                 : 0;
+                bool rhov = hovered(u, x + 1, line, w - 2 - del_w);
                 add_hit(u, x + 1, line, w - 2 - del_w, HIT_MODAL_PICK, i, NULL, !selected, true);
                 label(c, x + 2, line, 1, ACCENT, true, selected ? "›" : " ");
                 if (u->page == THEMES) {
@@ -2671,7 +2948,7 @@ static void modal(UI *u, gint64 now) {
                     g_autofree char *tlabel = theme_is_custom(i)
                                                   ? g_strdup_printf("%s [custom]", th->name)
                                                   : g_strdup(th->name);
-                    label(c, x + 4, line, bg_x - x - 5, TEXT, selected, tlabel);
+                    label_marquee(u, x + 4, line, bg_x - x - 5, TEXT, selected, tlabel, rhov, now);
                     swatch(c, bg_x, line, th->rgb[INK], hex);
                     swatch(c, accent_x, line, th->rgb[ACCENT], hex);
                 } else if (u->page == EFFORT) {
@@ -2679,7 +2956,8 @@ static void modal(UI *u, gint64 now) {
                                   g_str_equal(u->config->effort, effort_items[i].id);
                     label(c, x + 4, line, 8, active ? ACCENT : TEXT, selected || active,
                           effort_items[i].id);
-                    label(c, x + 13, line, MAX(0, body - 10), MUTED, false, effort_items[i].desc);
+                    label_marquee(u, x + 13, line, MAX(0, body - 10), MUTED, false,
+                                  effort_items[i].desc, rhov || selected, now);
                 } else if (u->page == SUBAGENTS) {
                     const SubAgentSnapshot *sub = u->subagents->pdata[i];
                     const char *icon = "·", *st_lbl = "idle";
@@ -2698,7 +2976,8 @@ static void modal(UI *u, gint64 now) {
                         st_lbl, sub->turns, sub->total_tokens / 1000.0, *dt ? " · " : "", dt,
                         (sub->live_status && *sub->live_status) ? " — " : "",
                         (sub->live_status && *sub->live_status) ? sub->live_status : "");
-                    label(c, x + 6, line, MAX(8, w - 9 - del_w), TEXT, selected, main_txt);
+                    label_marquee(u, x + 6, line, MAX(8, w - 9 - del_w), TEXT, selected, main_txt,
+                                  rhov || selected, now);
                     if (del_w) {
                         int bx = x + w - 2 - del_w;
                         add_hit(u, bx, line, 9, HIT_SUBAGENT_INSPECT, i, NULL, true, true);
@@ -2713,7 +2992,8 @@ static void modal(UI *u, gint64 now) {
                     g_autofree char *text = g_strdup_printf(
                         "#%03d %s %s", s->id, s->id == u->session->id ? "◆" : "·",
                         s->title ? s->title : (s->turns ? "Recorded session" : "Empty session"));
-                    label(c, x + 4, line, body - 1 - del_w, TEXT, selected, text);
+                    label_marquee(u, x + 4, line, body - 1 - del_w, TEXT, selected, text,
+                                  rhov || selected, now);
                     if (del_w) {
                         int dx = x + w - 2 - del_w;
                         add_hit(u, dx, line, 5, HIT_SESSION_DEL, i, NULL, true, true);
@@ -2721,6 +3001,48 @@ static void modal(UI *u, gint64 now) {
                     }
                 }
             }
+        }
+    } else if (u->page == UPDATE && u->rows && vis_shown > 0) {
+        int ay = y + 2;
+        if (ay < content_bottom) {
+            int bx = x + 3;
+            UpdateState ust = u->update_status.state;
+            if (ust == UPDATE_AVAILABLE && u->update_status.asset_url &&
+                *u->update_status.asset_url) {
+                const char *upd_lbl = " Update & Restart ";
+                int uw = (int)strlen(upd_lbl);
+                bool uhov = hovered(u, bx, ay, uw);
+                rect(c, bx, ay, uw, 1, uhov ? TEXT : ACCENT);
+                add_hit(u, bx, ay, uw, HIT_UPDATE_APPLY, 0, NULL, false, true);
+                label(c, bx, ay, uw, INK, true, upd_lbl);
+                bx += uw + 2;
+                const char *lat_lbl = " Not now ";
+                int lw = (int)strlen(lat_lbl);
+                bool lhov = hovered(u, bx, ay, lw);
+                rect(c, bx, ay, lw, 1, lhov ? BORDER : RAISED);
+                add_hit(u, bx, ay, lw, HIT_UPDATE_DISMISS, 0, NULL, false, true);
+                label(c, bx, ay, lw, lhov ? ACCENT : TEXT, lhov, lat_lbl);
+            } else if (ust != UPDATE_CHECKING && ust != UPDATE_DOWNLOADING &&
+                       ust != UPDATE_VERIFYING && ust != UPDATE_INSTALLING &&
+                       ust != UPDATE_RESTARTING) {
+                const char *chk_lbl = " Check for updates ";
+                int cw = (int)strlen(chk_lbl);
+                bool chov = hovered(u, bx, ay, cw);
+                rect(c, bx, ay, cw, 1, chov ? BORDER : RAISED);
+                add_hit(u, bx, ay, cw, HIT_UPDATE_CHECK, 0, NULL, false, true);
+                label(c, bx, ay, cw, chov ? ACCENT : TEXT, chov, chk_lbl);
+                bx += cw + 2;
+                const char *cl_lbl = " Close ";
+                int kw = (int)strlen(cl_lbl);
+                bool khov = hovered(u, bx, ay, kw);
+                rect(c, bx, ay, kw, 1, khov ? BORDER : RAISED);
+                add_hit(u, bx, ay, kw, HIT_MODAL_CLOSE, 0, NULL, false, true);
+                label(c, bx, ay, kw, khov ? ACCENT : TEXT, khov, cl_lbl);
+            }
+        }
+        int body_h = MAX(0, vis_shown - 2);
+        if (body_h > 0) {
+            timeline(u, u->rows, x + 3, y + 4, body, body_h, false);
         }
     } else if (u->rows && vis_shown > 0) {
         timeline(u, u->rows, x + 3, y + 2, body, MIN(shown, vis_shown), false);
@@ -2735,7 +3057,7 @@ static void decode_title(UI *u, int x, int y, int width, gint64 now) {
     int tick = (int)MAX(0, (now - u->title_start) / 30000);
     int settled = u->motion ? MIN(length, tick) : length;
     if (settled == length) {
-        label(&u->canvas, x, y, width, TEXT, true, p);
+        label_marquee(u, x, y, width, TEXT, true, p, hovered(u, x, y, width), now);
         return;
     }
     const char *end = g_utf8_offset_to_pointer(p, settled);
@@ -2774,7 +3096,8 @@ static void sidebar(UI *u, int x, int y, int w, int h, bool compact, gint64 now)
                                   st->last_prompt_tokens / 1000.0, pct)
                 : g_strdup_printf("%.1fk tok · %d%% cache", st->last_prompt_tokens / 1000.0, pct);
         add_hit(u, x + inset, title_y + 2, inner, HIT_SHOW_STATUS, 0, NULL, true, false);
-        label(c, x + inset, title_y + 2, inner, MUTED, false, meta);
+        label_marquee(u, x + inset, title_y + 2, inner, MUTED, false, meta,
+                      hovered(u, x + inset, title_y + 2, inner), now);
     }
     g_autofree char *progress = g_strdup_printf("Todo  %d/%d", u->done_count, u->todo_count);
     bool show_plan_btn = !compact && u->plan && *u->plan && inner >= 20;
@@ -2899,6 +3222,7 @@ void view(UI *u, gint64 now) {
     int w = c->w, h = c->h;
     u->art_moving = false;
     u->sidebar_moving = false;
+    u->marquee_active = false;
     if (u->animating) {
         g_clear_pointer(&u->chat_rows, g_ptr_array_unref);
     }
@@ -2945,6 +3269,15 @@ void view(UI *u, gint64 now) {
         mod_lbl = g_strdup("Not connected");
     }
     int right_x = dx + width;
+    if (width >= 60 && u->update_status.state == UPDATE_AVAILABLE &&
+        u->update_status.latest_version && *u->update_status.latest_version) {
+        g_autofree char *up_lbl = g_strdup_printf("↑v%s", u->update_status.latest_version);
+        int uw = (int)g_utf8_strlen(up_lbl, -1);
+        right_x -= uw;
+        add_hit(u, right_x, 0, uw, HIT_OPEN_PAGE, UPDATE, NULL, true, false);
+        label(c, right_x, 0, uw, ADDED, true, up_lbl);
+        right_x -= 2;
+    }
     if (width >= 68) {
         int sw = (int)g_utf8_strlen(sess_lbl, -1);
         right_x -= sw;
@@ -3019,11 +3352,14 @@ void view(UI *u, gint64 now) {
     int model_x = right_x - mw;
     add_hit(u, model_x, 0, mw, HIT_OPEN_PAGE, config_is_connected(u->config) ? MODELS : CONNECT,
             NULL, true, false);
-    label(c, model_x, 0, mw, config_is_connected(u->config) ? ACCENT : MUTED, false, mod_lbl);
+    label_marquee(u, model_x, 0, mw, config_is_connected(u->config) ? ACCENT : MUTED, false,
+                  mod_lbl, hovered(u, model_x, 0, mw), now);
 
     if (model_x - dx >= 22) {
+        int proj_w = model_x - dx - 19;
         label(c, dx + 14, 0, 1, BORDER, false, "/");
-        label(c, dx + 17, 0, model_x - dx - 19, MUTED, false, u->project);
+        label_marquee(u, dx + 17, 0, proj_w, MUTED, false, u->project,
+                      hovered(u, dx + 17, 0, proj_w), now);
     }
 
     int top = 2;

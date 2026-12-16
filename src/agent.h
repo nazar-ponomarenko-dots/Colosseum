@@ -189,3 +189,7 @@ char *agent_exec_runtime_command(Agent *a, const Block *blk, const AgentCallback
 
 // Build a clean default runtime profile for colo (all implemented spec tools enabled).
 ProtocolProfile *agent_default_profile(const ColoConfig *cfg);
+
+// Decide whether a prior failed command in the same batch should abort a subsequent command.
+bool agent_batch_should_abort(const char *failed_cmd, const char *failed_arg, const char *err_body,
+                              const char *next_cmd, const char *next_arg, bool cancelled);

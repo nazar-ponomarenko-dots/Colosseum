@@ -2,6 +2,43 @@
 
 All notable changes to Colosseum (`colo`) are documented in this file.
 
+## [1.5.0] - 2026-12-15
+
+### Added
+
+- **macOS & Linux Per-User Shell Installer & Uninstaller (`scripts/install.sh`, `scripts/uninstall.sh`):**
+  - One-line POSIX shell install (`curl -fsSL https://raw.githubusercontent.com/pka-human/Colosseum/main/scripts/install.sh | sh`) supporting Linux (`x64`/`arm64`) and macOS (`arm64`/`x64`) with zero `sudo` required, SHA-256 checksum verification, macOS Gatekeeper quarantine cleanup, isolated runtime install (`~/.local/lib/colosseum` + `~/.local/bin/colo` shim), and automatic shell `PATH` setup.
+  - Matching one-line uninstaller (`scripts/uninstall.sh`, optional `--purge` to also delete saved config and session databases).
+- **Cross-Platform Auto-Update & Seamless Restart (`src/updater.{h,c}`):**
+  - Background GitHub Releases version check with SHA-256 verification and atomic in-place updates on Linux, macOS, and Windows (plus CLI `colo update [--check]`).
+  - Interactive **"New Version Available"** modal with release notes, **Update & Restart**, live download progress, and **Not now** dismissal in both **TUI** (`/update`, plus top-bar `↑vX.Y.Z` indicator) and **Web UI** (`GET /api/update`, `POST /api/update/{check,apply,dismiss}` + clickable sidebar version badge).
+  - Automatically restarts the harness into the updated version after install, and Web UI tabs detect the restarted server (`boot_id`) and reload automatically.
+- **Theme-Synced Syntax Highlighting in Web UI (`web/app.js`, `web/styles.css`):**
+  - Added full theme-synced syntax highlighting (1:1 with TUI's token palette) across `&read` file previews (with aligned line-number gutters), `&write` / `&append` previews, `&edit` / `&patch` & right-hand `Diff` views, `&bash` / `&bg` scripts, Markdown fenced code blocks, and Backend API integration snippets.
+- **Collapsible Icon-Rail Sidebar in Web UI (`web/index.html`, `web/styles.css`, `web/app.js`):**
+  - Left sidebar smoothly collapses to a clean `60px` icon-only rail (persisted in `localStorage`) with centered navigation icons, active indicator bar, compact `#id` session pills with hover tooltips, and workspace/theme icon controls.
+- **Interactive `/help` Modal & Smooth Hover Marquee in TUI (`tui/view.c`, `tui/commands.c`, `tui/terminal.c`):**
+  - Replaced the cramped `/help` notice popup with a clean, scrollable, sectioned Help modal covering composer shortcuts, mouse controls, providers/models, workspace tools, and session commands.
+  - Added smooth ping-pong marquee scrolling on mouse hover for truncated text across the Welcome screen, command palette, `@file` mentions, sidebar titles/metrics, modals, and top header bar (with `…` indicator when clipped and idle).
+- **Full GFM Markdown Across Web UI & TUI (`web/app.js`, `tui/rich.c`):**
+  - Upgraded Web UI Markdown renderer with `h1`–`h6`, `~~~` and `` ``` `` syntax-highlighted code fences, double-backtick inline code, backslash escapes, `__bold__`/`_italic_`/`***bold italic***`/`~~strikethrough~~`, balanced-paren links & autolinks, images, recursive multi-line blockquotes, nested lists + `[~]` task checkboxes, and column-aligned pipe tables with escaped pipes.
+  - Upgraded TUI `tui/rich.c` with aligned Unicode GFM pipe tables, task list markers (`○`/`◐`/`✓`), strikethrough, images, and bordered syntax-highlighted code blocks with language headers.
+
+### Changed
+
+- **Smart Batch Failure Propagation (`src/agent.{h,c}`, `src/prompt.c`):**
+  - Replaced blanket abort-on-first-`§err` with effect-aware dependency rules: failed file mutations (`&write`/`&edit`/`&patch`/`&mv`/`&rm`) still abort subsequent mutations, shell/bg/exec, and subagent spawns; failed read-only tools (`&read`/`&grep`/`&find`/`&fetch`) abort later file mutations (preventing blind edits) while allowing independent reads/checks to continue; non-zero `&bash` exits abort later mutations/`&bg`/`&sub` while allowing independent reads and subsequent `&bash` checks to continue.
+- **Clearer `&fetch` & `&digest` UI and System Prompt Descriptions (`src/profile.c`, `src/agent.c`, `src/tools.c`, `web/app.js`):**
+  - Web UI now explicitly labels `&fetch` and `&digest` bodies as **Extract prompt → auxiliary reader LLM** (with Markdown-rendered summaries and HTTP status badges), clarifying why the agent writes extraction prompts and who processes them.
+  - Rewrote all unclear command descriptions identified in real-world usage (`&timer`, `&wait`, `&bg`, `&bglog`, `&bash`, `&digest`, `&find`, `&grep`, `&ask`, `&sub`, `&submsg`, `&subfree`, `&report`, `&say`, `&todo`, `&edit`, `&fetch`).
+  - Enhanced `&timer` to support multi-word labels, `label=<text>`, ISO8601 durations (`PT30S`), duplicate label updates, `&timer list`, and `&timer off all`; added Web UI `[multi]` checkbox support for `&ask`; improved `&grep` empty-body error message with an inline example.
+
+### Fixed
+
+- **Eliminated `.colosseum/run/` Workspace Pollution on `&bash` (`src/tools.c`):**
+  - Moved ephemeral capture logs for synchronous `&bash` and custom `exec` commands from `<workspace>/.colosseum/run/` into the OS temp directory (`colosseum-run/`), preventing stray `.colosseum/run/bash-*.log` folders from appearing in clean directories like Desktop.
+  - Added full Windows process-tree termination (`taskkill /F /T`) and unlink retry on cancelled `&bash` runs so grandchild processes never hold orphaned log handles.
+
 ## [1.4.0] - 2026-12-15
 
 ### Added

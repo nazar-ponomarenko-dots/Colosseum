@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(Colosseum VERSION 1.4.0 LANGUAGES C)
+project(Colosseum VERSION 1.5.0 LANGUAGES C)
 set(CMAKE_C_STANDARD 23)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
@@ -54,6 +54,7 @@ add_library(arena_core
   src/session.c
   src/agent.c
   src/themes.c
+  src/updater.c
   src/server.c
   "${WEB_ASSETS_HEADER}")
 target_include_directories(arena_core PUBLIC src "${CMAKE_CURRENT_BINARY_DIR}/generated")

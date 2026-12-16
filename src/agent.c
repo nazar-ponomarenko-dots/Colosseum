@@ -1426,6 +1426,124 @@ static void sub_append_trace(SubAgent *sub, const char *fmt, ...) {
     }
 }
 
+typedef enum {
+    CMD_EFF_READ,
+    CMD_EFF_MUTATE,
+    CMD_EFF_BASH,
+    CMD_EFF_BG,
+    CMD_EFF_EXEC_OTHER,
+    CMD_EFF_ASYNC_SPAWN,
+    CMD_EFF_CLEANUP,
+} CmdEffectClass;
+
+static bool arg_starts_with_word(const char *arg, const char *word) {
+    if (!arg || !word) {
+        return false;
+    }
+    while (*arg == ' ' || *arg == '\t') {
+        arg++;
+    }
+    size_t len = strlen(word);
+    return !strncmp(arg, word, len) &&
+           (arg[len] == '\0' || arg[len] == ' ' || arg[len] == '\t');
+}
+
+static CmdEffectClass classify_command_effect(const char *cmd, const char *arg) {
+    if (!cmd || !*cmd) {
+        return CMD_EFF_EXEC_OTHER;
+    }
+    if (g_str_equal(cmd, "read") || g_str_equal(cmd, "find") || g_str_equal(cmd, "grep") ||
+        g_str_equal(cmd, "web") || g_str_equal(cmd, "fetch") || g_str_equal(cmd, "look") ||
+        g_str_equal(cmd, "digest") || g_str_equal(cmd, "skill") || g_str_equal(cmd, "bglog")) {
+        return CMD_EFF_READ;
+    }
+    if (g_str_equal(cmd, "mcp")) {
+        if (arg_starts_with_word(arg, "list") || arg_starts_with_word(arg, "tools") ||
+            arg_starts_with_word(arg, "resources") || arg_starts_with_word(arg, "read") ||
+            arg_starts_with_word(arg, "prompts")) {
+            return CMD_EFF_READ;
+        }
+        return CMD_EFF_EXEC_OTHER;
+    }
+    if (g_str_equal(cmd, "write") || g_str_equal(cmd, "edit") || g_str_equal(cmd, "patch") ||
+        g_str_equal(cmd, "mv") || g_str_equal(cmd, "rm")) {
+        return CMD_EFF_MUTATE;
+    }
+    if (g_str_equal(cmd, "bash")) {
+        return CMD_EFF_BASH;
+    }
+    if (g_str_equal(cmd, "bg")) {
+        return CMD_EFF_BG;
+    }
+    if (g_str_equal(cmd, "sub") || g_str_equal(cmd, "submsg") || g_str_equal(cmd, "wait")) {
+        return CMD_EFF_ASYNC_SPAWN;
+    }
+    if (g_str_equal(cmd, "bgkill") || g_str_equal(cmd, "subfree") || g_str_equal(cmd, "timer")) {
+        return CMD_EFF_CLEANUP;
+    }
+    return CMD_EFF_EXEC_OTHER;
+}
+
+bool agent_batch_should_abort(const char *failed_cmd, const char *failed_arg, const char *err_body,
+                              const char *next_cmd, const char *next_arg, bool cancelled) {
+    if (cancelled || (err_body && strstr(err_body, "cancelled"))) {
+        return true;
+    }
+    CmdEffectClass fcls = classify_command_effect(failed_cmd, failed_arg);
+    CmdEffectClass ncls = classify_command_effect(next_cmd, next_arg);
+    if (fcls == CMD_EFF_CLEANUP) {
+        return false;
+    }
+    if (fcls == CMD_EFF_READ) {
+        // A failed read/grep/find/fetch aborts later file mutations so the agent never edits blind,
+        // while allowing other independent reads, fetches, or checks in the batch to proceed.
+        return ncls == CMD_EFF_MUTATE;
+    }
+    if (fcls == CMD_EFF_BASH) {
+        // A normal non-zero exit code (e.g. failing test or grep returning 1) may be expected:
+        // allow independent reads, cleanups, and subsequent &bash checks, but abort mutations,
+        // background server launches, subagent spawns, and other side-effecting execs.
+        if (err_body && g_str_has_prefix(err_body, "bash exit ")) {
+            return ncls == CMD_EFF_MUTATE || ncls == CMD_EFF_BG || ncls == CMD_EFF_EXEC_OTHER ||
+                   ncls == CMD_EFF_ASYNC_SPAWN;
+        }
+        // Infra/timeout/denied/parse errors abort everything except pure reads and cleanups.
+        return ncls != CMD_EFF_READ && ncls != CMD_EFF_CLEANUP;
+    }
+    if (fcls == CMD_EFF_ASYNC_SPAWN) {
+        return ncls == CMD_EFF_MUTATE;
+    }
+    // Failed file mutation (write/edit/patch/mv/rm), &bg startup failure, or custom/MCP exec error:
+    // abort all dependent mutations, shell/bg/exec commands, and async spawns; allow pure reads/cleanup.
+    return ncls != CMD_EFF_READ && ncls != CMD_EFF_CLEANUP;
+}
+
+typedef struct {
+    const char *name;
+    const char *arg;
+    char *err_body;
+} BatchFailure;
+
+static void batch_failure_clear(gpointer data) {
+    BatchFailure *f = data;
+    g_free(f->err_body);
+}
+
+static bool batch_blocked_by_prior_failure(const GArray *failures, const Block *next_blk,
+                                           bool cancelled) {
+    if (cancelled && failures->len > 0) {
+        return true;
+    }
+    for (guint i = 0; i < failures->len; i++) {
+        const BatchFailure *f = &g_array_index(failures, BatchFailure, i);
+        if (agent_batch_should_abort(f->name, f->arg, f->err_body, next_blk->name,
+                                     next_blk->argument ? next_blk->argument : "", cancelled)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool is_meta_command(const char *name);
 
 static void sub_on_status(const char *status, void *userdata) {
@@ -1598,6 +1716,9 @@ static gpointer subagent_thread_fn(gpointer data) {
                     "after &end.\n",
                     batch->detail);
             }
+            g_autoptr(GArray) failures = g_array_new(FALSE, FALSE, sizeof(BatchFailure));
+            g_array_set_clear_func(failures, batch_failure_clear);
+            g_autoptr(GString) skipped = g_string_new(NULL);
             for (guint i = 0; i < batch->blocks->len; i++) {
                 Block *blk = batch->blocks->pdata[i];
                 if (g_str_equal(blk->name, "report")) {
@@ -1608,6 +1729,12 @@ static gpointer subagent_thread_fn(gpointer data) {
                     continue;
                 }
                 had_actions = true;
+                bool is_cancelled = g_atomic_int_get(&sub->cancel) != 0;
+                if (failures->len > 0 &&
+                    batch_blocked_by_prior_failure(failures, blk, is_cancelled)) {
+                    g_string_append_printf(skipped, "%s%s", skipped->len ? ", " : "", blk->name);
+                    continue;
+                }
                 if (blk->argument && *blk->argument) {
                     g_autofree char *a80 = g_strndup(blk->argument, 48);
                     sub_set_live_status(sub, "step %d · &%s %s", step + 1, blk->name, a80);
@@ -1623,8 +1750,16 @@ static gpointer subagent_thread_fn(gpointer data) {
                 g_autofree char *esc = tools_escape_sigils(res);
                 g_string_append_printf(reply, "§%s %s\n", kind, esc);
                 if (g_str_equal(kind, "err")) {
-                    break;
+                    BatchFailure bf = {
+                        .name = blk->name,
+                        .arg = blk->argument ? blk->argument : "",
+                        .err_body = g_strdup(res ? res : ""),
+                    };
+                    g_array_append_val(failures, bf);
                 }
+            }
+            if (skipped->len > 0) {
+                g_string_append_printf(reply, "§aborted %s\n", skipped->str);
             }
             if (batch->issue && g_str_equal(batch->issue, "truncated")) {
                 had_actions = true;
@@ -2110,19 +2245,111 @@ guint agent_working_subagent_count(Agent *a) {
     return n;
 }
 
+static bool parse_iso8601_duration_sec(const char *s, double *secs_out) {
+    if (!s || (s[0] != 'P' && s[0] != 'p')) {
+        return false;
+    }
+    const char *p = s + 1;
+    if (*p != 'T' && *p != 't') {
+        return false;
+    }
+    p++;
+    if (!*p) {
+        return false;
+    }
+    double total = 0.0;
+    bool any = false;
+    while (*p) {
+        char *end = NULL;
+        double val = g_ascii_strtod(p, &end);
+        if (!end || end == p || val < 0.0 || !*end) {
+            return false;
+        }
+        char unit = g_ascii_toupper(*end);
+        if (unit == 'H') {
+            total += val * 3600.0;
+        } else if (unit == 'M') {
+            total += val * 60.0;
+        } else if (unit == 'S') {
+            total += val;
+        } else {
+            return false;
+        }
+        any = true;
+        p = end + 1;
+    }
+    if (!any) {
+        return false;
+    }
+    *secs_out = total;
+    return true;
+}
+
+static char *extract_timer_label(const GPtrArray *toks, guint start_idx, const char *fallback) {
+    if (!toks || start_idx >= toks->len) {
+        return g_strdup(fallback);
+    }
+    GString *s = g_string_new(NULL);
+    for (guint i = start_idx; i < toks->len; i++) {
+        const char *tok = toks->pdata[i];
+        if (i == start_idx && g_str_has_prefix(tok, "label=")) {
+            tok += 6;
+        }
+        if (!*tok) {
+            continue;
+        }
+        if (s->len > 0) {
+            g_string_append_c(s, ' ');
+        }
+        g_string_append(s, tok);
+    }
+    if (!s->len) {
+        g_string_free(s, true);
+        return g_strdup(fallback);
+    }
+    return g_string_free(s, false);
+}
+
 static char *do_timer(Agent *a, const char *arg, const char **kind) {
     g_autoptr(GPtrArray) toks = tools_tokenize(arg ? arg : "");
     if (!toks->len) {
         *kind = "err";
-        return g_strdup("timer parse: expected <sec|ISO8601> [label] or off <label>");
+        return g_strdup("timer parse: expected <sec|ISO8601> [label=<text>|<label>], off <label|all>, or list");
     }
     const char *first = toks->pdata[0];
+    if (g_str_equal(first, "list")) {
+        gint64 now = g_get_monotonic_time();
+        g_mutex_lock(&a->swarm_lock);
+        if (!a->timers->len) {
+            g_mutex_unlock(&a->swarm_lock);
+            *kind = "out";
+            return g_strdup("timer list: 0 active timers");
+        }
+        GString *out = g_string_new(NULL);
+        g_string_append_printf(out, "timer list: %u active", a->timers->len);
+        for (guint i = 0; i < a->timers->len; i++) {
+            AgentTimer *t = a->timers->pdata[i];
+            double rem = MAX(0.0, (t->fire_at_us - now) / 1000000.0);
+            g_string_append_printf(out, "\n%s (%.1fs remaining)", t->label, rem);
+        }
+        g_mutex_unlock(&a->swarm_lock);
+        *kind = "out";
+        return g_string_free(out, false);
+    }
     if (g_str_equal(first, "off")) {
         if (toks->len < 2) {
             *kind = "err";
-            return g_strdup("timer parse: expected timer off <label>");
+            return g_strdup("timer parse: expected timer off <label|all>");
         }
-        const char *lbl = toks->pdata[1];
+        g_autofree char *lbl = extract_timer_label(toks, 1, "");
+        if (g_str_equal(lbl, "all")) {
+            g_mutex_lock(&a->swarm_lock);
+            guint n = a->timers->len;
+            g_ptr_array_set_size(a->timers, 0);
+            g_mutex_unlock(&a->swarm_lock);
+            *kind = "out";
+            return g_strdup_printf("timer off all: cancelled %u timer%s", n, n == 1 ? "" : "s");
+        }
         g_mutex_lock(&a->swarm_lock);
         bool removed = false;
         for (guint i = 0; i < a->timers->len; i++) {
@@ -2145,8 +2372,11 @@ static char *do_timer(Agent *a, const char *arg, const char **kind) {
     gint64 delay_us = 0;
     char *end = NULL;
     double secs = g_ascii_strtod(first, &end);
+    double iso_dur = 0.0;
     if (end && *end == '\0' && secs >= 0.0) {
         delay_us = (gint64)(CLAMP(secs, 0.0, 86400.0) * (double)G_USEC_PER_SEC);
+    } else if (parse_iso8601_duration_sec(first, &iso_dur)) {
+        delay_us = (gint64)(CLAMP(iso_dur, 0.0, 86400.0) * (double)G_USEC_PER_SEC);
     } else {
         // Spec §4.4: ISO8601 timestamp MUST carry an explicit timezone offset (Z or +/-HH:MM).
         if (!strchr(first, 'Z') && !strchr(first, 'z') && !strchr(first, '+') &&
@@ -2162,15 +2392,28 @@ static char *do_timer(Agent *a, const char *arg, const char **kind) {
         g_autoptr(GDateTime) now_dt = g_date_time_new_now_utc();
         delay_us = MAX(0, g_date_time_difference(target, now_dt));
     }
-    const char *label = toks->len >= 2 ? toks->pdata[1] : "timer";
-    AgentTimer *t = g_new0(AgentTimer, 1);
-    t->label = g_strdup(label);
-    t->fire_at_us = g_get_monotonic_time() + delay_us;
+    g_autofree char *label = extract_timer_label(toks, 1, "timer");
+    gint64 fire_at = g_get_monotonic_time() + delay_us;
+    bool replaced = false;
     g_mutex_lock(&a->swarm_lock);
-    g_ptr_array_add(a->timers, t);
+    for (guint i = 0; i < a->timers->len; i++) {
+        AgentTimer *existing = a->timers->pdata[i];
+        if (g_str_equal(existing->label, label)) {
+            existing->fire_at_us = fire_at;
+            replaced = true;
+            break;
+        }
+    }
+    if (!replaced) {
+        AgentTimer *t = g_new0(AgentTimer, 1);
+        t->label = g_strdup(label);
+        t->fire_at_us = fire_at;
+        g_ptr_array_add(a->timers, t);
+    }
     g_mutex_unlock(&a->swarm_lock);
     *kind = "out";
-    return g_strdup_printf("timer %s: armed (%.1fs)", label, delay_us / 1000000.0);
+    return g_strdup_printf("timer %s: %s (%.1fs)", label, replaced ? "updated" : "armed",
+                           delay_us / 1000000.0);
 }
 
 static bool has_working_subagents(Agent *a) {
@@ -3733,6 +3976,9 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
                     "immediately after &end.\n",
                     batch->detail, cut_esc);
             }
+            g_autoptr(GArray) failures = g_array_new(FALSE, FALSE, sizeof(BatchFailure));
+            g_array_set_clear_func(failures, batch_failure_clear);
+            g_autoptr(GString) skipped = g_string_new(NULL);
             for (guint i = 0; i < batch->blocks->len; i++) {
                 Block *blk = batch->blocks->pdata[i];
                 if (g_str_equal(blk->name, "thoughts") && blk->body->len > 0) {
@@ -3753,6 +3999,13 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
                     continue;
                 }
                 if (g_str_equal(blk->name, "ask")) {
+                    if (failures->len > 0 &&
+                        batch_blocked_by_prior_failure(failures, blk,
+                                                       g_atomic_int_get(&a->cancel) != 0)) {
+                        g_string_append_printf(skipped, "%s%s", skipped->len ? ", " : "",
+                                               blk->name);
+                        break;
+                    }
                     has_ask = true;
                     if (!a->session->interactive) {
                         g_autofree char *first =
@@ -3767,6 +4020,12 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
                     continue;
                 }
                 had_actions = true;
+                bool is_cancelled = g_atomic_int_get(&a->cancel) != 0;
+                if (failures->len > 0 &&
+                    batch_blocked_by_prior_failure(failures, blk, is_cancelled)) {
+                    g_string_append_printf(skipped, "%s%s", skipped->len ? ", " : "", blk->name);
+                    continue;
+                }
                 if (cb && cb->on_status && !lp.has_explicit_status) {
                     g_autofree char *st =
                         (blk->argument && *blk->argument)
@@ -3803,28 +4062,22 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
                     g_autofree char *esc = tools_escape_sigils(result);
                     g_string_append_printf(reply, "§%s %s\n", kind, esc);
                 }
-                g_free(result);
-
                 if (g_str_equal(kind, "err")) {
-                    if (i + 1 < batch->blocks->len) {
-                        g_autoptr(GString) skipped = g_string_new(NULL);
-                        for (guint j = i + 1; j < batch->blocks->len; j++) {
-                            Block *nxt = batch->blocks->pdata[j];
-                            if (!is_meta_command(nxt->name)) {
-                                g_string_append_printf(skipped, "%s%s", skipped->len ? ", " : "",
-                                                       nxt->name);
-                            }
-                        }
-                        if (skipped->len) {
-                            ToolEvent *ab = g_new0(ToolEvent, 1);
-                            ab->kind = g_strdup("aborted");
-                            ab->body = g_strdup(skipped->str);
-                            g_ptr_array_add(tool_events, ab);
-                            g_string_append_printf(reply, "§aborted %s\n", skipped->str);
-                        }
-                    }
-                    break;
+                    BatchFailure bf = {
+                        .name = blk->name,
+                        .arg = blk->argument ? blk->argument : "",
+                        .err_body = g_strdup(result ? result : ""),
+                    };
+                    g_array_append_val(failures, bf);
                 }
+                g_free(result);
+            }
+            if (skipped->len > 0) {
+                ToolEvent *ab = g_new0(ToolEvent, 1);
+                ab->kind = g_strdup("aborted");
+                ab->body = g_strdup(skipped->str);
+                g_ptr_array_add(tool_events, ab);
+                g_string_append_printf(reply, "§aborted %s\n", skipped->str);
             }
             if (batch->issue && g_str_equal(batch->issue, "truncated")) {
                 had_actions = true;

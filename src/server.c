@@ -3,6 +3,7 @@
 #include "mcp.h"
 #include "snapshot.h"
 #include "themes.h"
+#include "updater.h"
 #include "web_assets.h"
 #include <errno.h>
 #include <json-glib/json-glib.h>
@@ -37,7 +38,7 @@ typedef int srv_sock_t;
 #endif
 
 #ifndef COLOSSEUM_VERSION
-#define COLOSSEUM_VERSION "1.4.0"
+#define COLOSSEUM_VERSION "1.5.0"
 #endif
 
 #define MAX_HTTP_HEADER (64 * 1024)
@@ -96,6 +97,11 @@ struct ColoServer {
     GPtrArray *sse_clients; // SseClient*
     GHashTable *ext_calls;  // call_id -> PendingExtCall*
     int ext_seq;
+    char *boot_id;
+
+    UpdateStatus update;
+    bool update_busy;
+    GThread *update_thread;
 };
 
 typedef struct {
@@ -1178,6 +1184,111 @@ static bool check_auth(ColoServer *srv, const HttpReq *req) {
     return false;
 }
 
+static char *build_update_json_locked(ColoServer *srv) {
+    g_autoptr(JsonBuilder) b = json_builder_new();
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "ok");
+    json_builder_add_boolean_value(b, TRUE);
+    json_builder_set_member_name(b, "state");
+    json_builder_add_string_value(b, updater_state_name(srv->update.state));
+    json_builder_set_member_name(b, "current_version");
+    json_builder_add_string_value(b, srv->update.current_version ? srv->update.current_version
+                                                                 : COLOSSEUM_VERSION);
+    json_builder_set_member_name(b, "latest_version");
+    json_builder_add_string_value(b, srv->update.latest_version ? srv->update.latest_version : "");
+    json_builder_set_member_name(b, "tag_name");
+    json_builder_add_string_value(b, srv->update.tag_name ? srv->update.tag_name : "");
+    json_builder_set_member_name(b, "release_notes");
+    json_builder_add_string_value(b, srv->update.release_notes ? srv->update.release_notes : "");
+    json_builder_set_member_name(b, "release_url");
+    json_builder_add_string_value(b, srv->update.release_url ? srv->update.release_url : "");
+    json_builder_set_member_name(b, "asset_name");
+    json_builder_add_string_value(b, srv->update.asset_name ? srv->update.asset_name : "");
+    json_builder_set_member_name(b, "can_auto_update");
+    json_builder_add_boolean_value(b, srv->update.asset_url && *srv->update.asset_url);
+    json_builder_set_member_name(b, "progress_pct");
+    json_builder_add_int_value(b, srv->update.progress_pct);
+    json_builder_set_member_name(b, "message");
+    json_builder_add_string_value(b, srv->update.message ? srv->update.message : "");
+    json_builder_set_member_name(b, "dismissed");
+    json_builder_add_boolean_value(b, srv->update.dismissed);
+    json_builder_set_member_name(b, "busy");
+    json_builder_add_boolean_value(b, srv->update_busy);
+    json_builder_end_object(b);
+    return json_build_to_string(b);
+}
+
+static void broadcast_update_locked(ColoServer *srv) {
+    g_autofree char *js = build_update_json_locked(srv);
+    broadcast_sse_locked(srv, 0, "update", js);
+}
+
+static gpointer srv_update_check_thread(gpointer data) {
+    ColoServer *srv = data;
+    UpdateStatus res = {0};
+    g_autofree char *err = NULL;
+    updater_check_sync(&res, &err);
+
+    g_mutex_lock(&srv->lock);
+    bool was_dismissed =
+        srv->update.dismissed && srv->update.latest_version && res.latest_version &&
+        g_str_equal(srv->update.latest_version, res.latest_version);
+    update_status_clear(&srv->update);
+    srv->update = res;
+    srv->update.dismissed = was_dismissed;
+    srv->update_busy = false;
+    broadcast_update_locked(srv);
+    g_mutex_unlock(&srv->lock);
+    return NULL;
+}
+
+static void srv_update_progress_cb(UpdateState state, int pct, const char *msg, void *userdata) {
+    ColoServer *srv = userdata;
+    g_mutex_lock(&srv->lock);
+    srv->update.state = state;
+    srv->update.progress_pct = pct;
+    g_free(srv->update.message);
+    srv->update.message = g_strdup(msg ? msg : "");
+    broadcast_update_locked(srv);
+    g_mutex_unlock(&srv->lock);
+}
+
+static gpointer srv_update_apply_thread(gpointer data) {
+    ColoServer *srv = data;
+    g_mutex_lock(&srv->lock);
+    UpdateStatus *snap = update_status_copy(&srv->update);
+    g_mutex_unlock(&srv->lock);
+
+    g_autofree char *stage_dir = NULL;
+    g_autofree char *err = NULL;
+    bool ok = updater_prepare_sync(snap, srv_update_progress_cb, srv, &stage_dir, &err);
+    update_status_free(snap);
+
+    g_mutex_lock(&srv->lock);
+    if (!ok) {
+        srv->update.state = UPDATE_ERROR;
+        srv->update.progress_pct = 0;
+        g_free(srv->update.message);
+        srv->update.message = g_strdup(err ? err : "Update failed");
+        srv->update_busy = false;
+        broadcast_update_locked(srv);
+        g_mutex_unlock(&srv->lock);
+        return NULL;
+    }
+    srv->update.state = UPDATE_RESTARTING;
+    srv->update.progress_pct = 100;
+    g_free(srv->update.message);
+    srv->update.message = g_strdup("Restarting Colosseum…");
+    broadcast_update_locked(srv);
+    g_mutex_unlock(&srv->lock);
+
+    // Give SSE clients a brief moment to receive the restarting event before closing sockets.
+    g_usleep(350000);
+    updater_request_restart(stage_dir, true, false);
+    colo_server_stop(srv);
+    return NULL;
+}
+
 static void handle_api_status(ColoServer *srv, srv_sock_t fd) {
     g_mutex_lock(&srv->lock);
     g_autoptr(JsonBuilder) b = json_builder_new();
@@ -1186,6 +1297,8 @@ static void handle_api_status(ColoServer *srv, srv_sock_t fd) {
     json_builder_add_boolean_value(b, TRUE);
     json_builder_set_member_name(b, "version");
     json_builder_add_string_value(b, COLOSSEUM_VERSION);
+    json_builder_set_member_name(b, "boot_id");
+    json_builder_add_string_value(b, srv->boot_id ? srv->boot_id : "");
     json_builder_set_member_name(b, "root");
     json_builder_add_string_value(b, srv->session->path ? srv->session->path : ".");
     json_builder_set_member_name(b, "session_id");
@@ -3226,6 +3339,80 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         }
     }
 
+    if (g_str_equal(m, "GET") && g_str_equal(p, "/api/update")) {
+        g_mutex_lock(&srv->lock);
+        g_autofree char *js = build_update_json_locked(srv);
+        g_mutex_unlock(&srv->lock);
+        send_json(srv, fd, 200, js);
+        return;
+    }
+    if (g_str_equal(m, "POST") && g_str_equal(p, "/api/update/dismiss")) {
+        g_mutex_lock(&srv->lock);
+        srv->update.dismissed = true;
+        g_mutex_unlock(&srv->lock);
+        send_json(srv, fd, 200, "{\"ok\":true}");
+        return;
+    }
+    if (g_str_equal(m, "POST") && g_str_equal(p, "/api/update/check")) {
+        g_mutex_lock(&srv->lock);
+        if (srv->update_busy) {
+            g_mutex_unlock(&srv->lock);
+            send_json(srv, fd, 202, "{\"ok\":true,\"checking\":true}");
+            return;
+        }
+        if (srv->update_thread) {
+            GThread *old = g_steal_pointer(&srv->update_thread);
+            g_mutex_unlock(&srv->lock);
+            g_thread_join(old);
+            g_mutex_lock(&srv->lock);
+        }
+        srv->update_busy = true;
+        srv->update.state = UPDATE_CHECKING;
+        srv->update.dismissed = false;
+        g_free(srv->update.message);
+        srv->update.message = g_strdup("Checking for updates…");
+        broadcast_update_locked(srv);
+        srv->update_thread = g_thread_new("colo-upd-chk", srv_update_check_thread, srv);
+        g_mutex_unlock(&srv->lock);
+        send_json(srv, fd, 202, "{\"ok\":true,\"checking\":true}");
+        return;
+    }
+    if (g_str_equal(m, "POST") && g_str_equal(p, "/api/update/apply")) {
+        g_mutex_lock(&srv->lock);
+        if (srv->update_busy) {
+            g_mutex_unlock(&srv->lock);
+            send_json_error(srv, fd, 409, "Update already in progress");
+            return;
+        }
+        if (srv->busy) {
+            g_mutex_unlock(&srv->lock);
+            send_json_error(srv, fd, 409, "Stop the active agent turn before updating");
+            return;
+        }
+        if (srv->update.state != UPDATE_AVAILABLE || !srv->update.asset_url ||
+            !*srv->update.asset_url) {
+            g_mutex_unlock(&srv->lock);
+            send_json_error(srv, fd, 400, "No downloadable update available");
+            return;
+        }
+        if (srv->update_thread) {
+            GThread *old = g_steal_pointer(&srv->update_thread);
+            g_mutex_unlock(&srv->lock);
+            g_thread_join(old);
+            g_mutex_lock(&srv->lock);
+        }
+        srv->update_busy = true;
+        srv->update.state = UPDATE_DOWNLOADING;
+        srv->update.progress_pct = 0;
+        g_free(srv->update.message);
+        srv->update.message = g_strdup("Starting download…");
+        broadcast_update_locked(srv);
+        srv->update_thread = g_thread_new("colo-upd-apply", srv_update_apply_thread, srv);
+        g_mutex_unlock(&srv->lock);
+        send_json(srv, fd, 202, "{\"ok\":true,\"started\":true}");
+        return;
+    }
+
     send_json_error(srv, fd, 404, "API endpoint not found");
 }
 
@@ -3337,6 +3524,8 @@ ColoServer *colo_server_new(Session *session, ColoConfig *cfg, ProtocolProfile *
     srv->web_dir = g_strdup(opts && opts->web_dir ? opts->web_dir : "");
     srv->listen_fd = lfd;
     srv->started_us = g_get_monotonic_time();
+    srv->boot_id = g_strdup_printf("%" G_GINT64_FORMAT "-%d", g_get_real_time(), (int)getpid());
+    srv->update.current_version = g_strdup(COLOSSEUM_VERSION);
     /* Load custom themes & MCP configs for this workspace; Web UI defaults to Vesper. */
     theme_reload(session->path);
     mcp_reload(session->path);
@@ -3346,6 +3535,11 @@ ColoServer *colo_server_new(Session *session, ColoConfig *cfg, ProtocolProfile *
     srv->sse_clients = g_ptr_array_new();
     srv->ext_calls = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, pending_ext_free);
     detect_pending_ask_locked(srv);
+    if (!srv->api_only && !updater_auto_check_disabled()) {
+        srv->update_busy = true;
+        srv->update.state = UPDATE_CHECKING;
+        srv->update_thread = g_thread_new("colo-upd-chk", srv_update_check_thread, srv);
+    }
     return srv;
 }
 
@@ -3489,6 +3683,12 @@ void colo_server_free(ColoServer *srv) {
         g_thread_join(srv->turn_thread);
         srv->turn_thread = NULL;
     }
+    if (srv->update_thread) {
+        g_thread_join(srv->update_thread);
+        srv->update_thread = NULL;
+    }
+    update_status_clear(&srv->update);
+    g_free(srv->boot_id);
     agent_free(srv->agent);
     g_hash_table_unref(srv->ext_calls);
     g_ptr_array_unref(srv->sse_clients);

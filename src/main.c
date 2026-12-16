@@ -5,6 +5,7 @@
 #include "server.h"
 #include "themes.h"
 #include "ui.h"
+#include "updater.h"
 #include <errno.h>
 #include <getopt.h>
 #include <json-glib/json-glib.h>
@@ -15,7 +16,7 @@
 #include <sys/stat.h>
 
 #ifndef COLOSSEUM_VERSION
-#define COLOSSEUM_VERSION "1.4.0"
+#define COLOSSEUM_VERSION "1.5.0"
 #endif
 
 static int replay(Session *s, const char *path, Finish finish, bool verbose) {
@@ -579,9 +580,65 @@ static ProtocolProfile *build_profile_from_cli(const ColoConfig *cfg, bool for_p
     return prof;
 }
 
+static void cli_update_progress(UpdateState st, int pct, const char *msg, void *ud) {
+    (void)st;
+    (void)ud;
+    if (st == UPDATE_DOWNLOADING) {
+        fprintf(stderr, "\r  %s (%d%%)   ", msg ? msg : "Downloading...", pct);
+    } else {
+        fprintf(stderr, "\n  %s\n", msg ? msg : "");
+    }
+    fflush(stderr);
+}
+
+static int run_cli_update(bool check_only) {
+    UpdateStatus st = {0};
+    g_autofree char *err = NULL;
+    printf("Checking for Colosseum updates (current: v%s, platform: %s)...\n", COLOSSEUM_VERSION,
+           updater_platform_target());
+    if (!updater_check_sync(&st, &err)) {
+        fprintf(stderr, "Update check failed: %s\n", err ? err : "unknown error");
+        update_status_clear(&st);
+        return 1;
+    }
+    if (st.state != UPDATE_AVAILABLE) {
+        printf("Colosseum v%s is already up to date (latest: %s).\n", COLOSSEUM_VERSION,
+               st.tag_name ? st.tag_name : COLOSSEUM_VERSION);
+        update_status_clear(&st);
+        return 0;
+    }
+    printf("New version available: %s -> %s\n", COLOSSEUM_VERSION, st.tag_name);
+    if (st.release_url && *st.release_url) {
+        printf("Release: %s\n", st.release_url);
+    }
+    if (check_only) {
+        update_status_clear(&st);
+        return 0;
+    }
+    g_autofree char *stage_dir = NULL;
+    if (!updater_prepare_sync(&st, cli_update_progress, NULL, &stage_dir, &err)) {
+        fprintf(stderr, "\nUpdate failed: %s\n", err ? err : "unknown error");
+        update_status_clear(&st);
+        return 1;
+    }
+    printf("\nUpdate ready — launching Colosseum %s...\n", st.tag_name);
+    fflush(stdout);
+    // For CLI `colo update`, relaunch with `--version` so user sees the updated binary verify itself.
+    char *ver_argv[] = {(char *)"colo", (char *)"--version", NULL};
+    updater_set_launch_args(2, ver_argv);
+    if (!updater_execute_restart(stage_dir, false, true, &err)) {
+        fprintf(stderr, "Update handoff failed: %s\n", err ? err : "unknown error");
+        update_status_clear(&st);
+        return 1;
+    }
+    update_status_clear(&st);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     setlocale(LC_ALL, "");
     umask(0077);
+    updater_set_launch_args(argc, argv);
     const char *root = ".", *file = NULL, *db = NULL;
     const char *profile_path = NULL, *agent_name = NULL, *agent_role = NULL;
     const char *packs_csv = NULL, *enable_packs_csv = NULL, *disable_packs_csv = NULL;
@@ -671,6 +728,14 @@ int main(int argc, char **argv) {
             }
             profile_free(prof);
             return 0;
+        } else if (g_str_equal(argv[1], "update")) {
+            bool check_only = false;
+            for (int i = 2; i < argc; i++) {
+                if (g_str_equal(argv[i], "--check") || g_str_equal(argv[i], "-c")) {
+                    check_only = true;
+                }
+            }
+            return run_cli_update(check_only);
         } else if (g_str_equal(argv[1], "serve")) {
             serve_mode = true;
             argv[1] = argv[0];
@@ -966,6 +1031,7 @@ int main(int argc, char **argv) {
                  "Packs & Composable Profiles:\n"
                  "  colo pack install <file.lua|file.ini|folder|url> [--workspace]\n"
                  "  colo pack list | colo pack remove <name>\n"
+                 "  colo update [--check]               (check or install latest GitHub release)\n"
                  "  colo [--profile FILE] [--pack-file FILE] [--pack-dir DIR] [--no-default-packs]\n"
                  "       [--packs all|none|core,fs,exec,web,vision,subagents,skills,mcp,<custom>]\n"
                  "       [--enable-pack NAME,...] [--disable-pack NAME,...]\n"
@@ -1151,5 +1217,17 @@ int main(int argc, char **argv) {
     mcp_shutdown_all();
     gladius_shutdown();
     config_free(cfg);
+
+    g_autofree char *upd_stage = NULL;
+    bool upd_strip_open = false;
+    bool upd_is_tui = false;
+    if (updater_take_pending_restart(&upd_stage, &upd_strip_open, &upd_is_tui)) {
+        g_autofree char *rerr = NULL;
+        if (!updater_execute_restart(upd_stage, upd_strip_open, upd_is_tui, &rerr)) {
+            fprintf(stderr, "colo: update restart failed: %s\n", rerr ? rerr : "unknown error");
+            return 1;
+        }
+        return 0;
+    }
     return code;
 }

@@ -36,11 +36,58 @@ typedef struct {
     char *name;
     GPid pid;
     char *log_path;
+    char *display_log;
+    bool temp_log;
     size_t read_offset;
     bool exited;
     bool exit_reported;
     int exit_code;
 } BgJob;
+
+static char *colosseum_temp_run_dir(void) {
+    char *dir = g_build_filename(g_get_tmp_dir(), "colosseum-run", NULL);
+    g_mkdir_with_parents(dir, 0700);
+    return dir;
+}
+
+static void unlink_with_retry(const char *path) {
+    if (!path || !*path) {
+        return;
+    }
+    if (unlink(path) == 0) {
+        return;
+    }
+#ifdef _WIN32
+    for (int i = 0; i < 6; i++) {
+        g_usleep(25000);
+        if (unlink(path) == 0) {
+            return;
+        }
+    }
+#endif
+}
+
+#ifdef _WIN32
+static void win_terminate_process_tree(HANDLE hproc) {
+    if (!hproc) {
+        return;
+    }
+    DWORD pid = GetProcessId(hproc);
+    if (pid > 0) {
+        char cmd[96];
+        snprintf(cmd, sizeof cmd, "taskkill /F /T /PID %lu", (unsigned long)pid);
+        STARTUPINFOA si = {.cb = sizeof si};
+        PROCESS_INFORMATION pi = {0};
+        if (CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+            WaitForSingleObject(pi.hProcess, 1500);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+    }
+    TerminateProcess(hproc, 1);
+    WaitForSingleObject(hproc, 2000);
+}
+#endif
 
 static int stat_nofollow(const char *path, struct stat *st, bool *is_link) {
     if (is_link) {
@@ -135,8 +182,7 @@ static void bg_job_kill_locked(BgJob *j) {
         return;
     }
 #ifdef _WIN32
-    TerminateProcess((HANDLE)j->pid, 1);
-    WaitForSingleObject((HANDLE)j->pid, 2000);
+    win_terminate_process_tree((HANDLE)j->pid);
     g_spawn_close_pid(j->pid);
     j->pid = (GPid)0;
     j->exited = true;
@@ -166,8 +212,12 @@ static void bg_job_kill_locked(BgJob *j) {
 static void bg_job_free(gpointer data) {
     BgJob *j = data;
     bg_job_kill_locked(j);
+    if (j->temp_log && j->log_path) {
+        unlink_with_retry(j->log_path);
+    }
     g_free(j->name);
     g_free(j->log_path);
+    g_free(j->display_log);
     g_free(j);
 }
 
@@ -381,9 +431,13 @@ GPtrArray *tool_context_poll_bg_exits(ToolContext *tc) {
             if (!events) {
                 events = g_ptr_array_new_with_free_func(g_free);
             }
-            g_ptr_array_add(events,
-                            g_strdup_printf("§bgexit %s code=%d log=.colosseum/run/%s.log",
-                                            j->name, j->exit_code, j->name));
+            if (j->display_log && *j->display_log) {
+                g_ptr_array_add(events, g_strdup_printf("§bgexit %s code=%d log=%s", j->name,
+                                                        j->exit_code, j->display_log));
+            } else {
+                g_ptr_array_add(events, g_strdup_printf("§bgexit %s code=%d (use &bglog %s)",
+                                                        j->name, j->exit_code, j->name));
+            }
         }
     }
     return events;
@@ -1275,7 +1329,8 @@ static char *do_grep(ToolContext *tc, const char *arg, const char *body, const c
     g_strchomp(pattern);
     if (!*pattern) {
         *kind = "err";
-        return g_strdup("grep parse: empty pattern body");
+        return g_strdup("grep parse: empty pattern body — put the search pattern on the next line "
+                        "(body), e.g.:\n&grep . mode=files\n<pattern>");
     }
 
     g_autofree char *rg_path = g_find_program_in_path("rg");
@@ -1698,8 +1753,7 @@ static char *do_bash(ToolContext *tc, const char *arg, const char *body, const c
         return g_strdup_printf("bash %s: invalid cwd %s", reason, cwd_arg);
     }
 
-    g_autofree char *run_dir = g_build_filename(tc->root_path, ".colosseum", "run", NULL);
-    g_mkdir_with_parents(run_dir, 0700);
+    g_autofree char *run_dir = colosseum_temp_run_dir();
     g_autofree char *log_path = g_strdup_printf("%s/bash-%d-%d.log", run_dir, (int)getpid(),
                                                 ++tc->bg_seq);
 
@@ -1712,7 +1766,7 @@ static char *do_bash(ToolContext *tc, const char *arg, const char *body, const c
 #ifdef _WIN32
     g_autofree char *spawn_err = NULL;
     if (!win_spawn_shell_to_log(abs_cwd, body, log_path, &child_pid, &spawn_err)) {
-        unlink(log_path);
+        unlink_with_retry(log_path);
         *kind = "err";
         return g_strdup_printf("bash io: %s", spawn_err ? spawn_err : "spawn failed");
     }
@@ -1728,8 +1782,7 @@ static char *do_bash(ToolContext *tc, const char *arg, const char *body, const c
         }
         if (is_cancelled(tc)) {
             cancelled = true;
-            TerminateProcess((HANDLE)child_pid, 1);
-            WaitForSingleObject((HANDLE)child_pid, 2000);
+            win_terminate_process_tree((HANDLE)child_pid);
             g_spawn_close_pid(child_pid);
             child_pid = (GPid)0;
             break;
@@ -1809,7 +1862,7 @@ static char *do_bash(ToolContext *tc, const char *arg, const char *body, const c
     g_strchomp(formatted);
 
     if (cancelled) {
-        unlink(log_path);
+        unlink_with_retry(log_path);
         *kind = "err";
         return g_strdup_printf("bash cancelled after %.1fs", dt);
     }
@@ -1817,8 +1870,7 @@ static char *do_bash(ToolContext *tc, const char *arg, const char *body, const c
         // Spec §4.4: timeout moves process to background as job<N> unless it starts with sleep.
         if (starts_with_sleep(body)) {
 #ifdef _WIN32
-            TerminateProcess((HANDLE)child_pid, 1);
-            WaitForSingleObject((HANDLE)child_pid, 2000);
+            win_terminate_process_tree((HANDLE)child_pid);
             g_spawn_close_pid(child_pid);
 #else
             kill(-(pid_t)child_pid, SIGTERM);
@@ -1827,35 +1879,30 @@ static char *do_bash(ToolContext *tc, const char *arg, const char *body, const c
             while (waitpid((pid_t)child_pid, &status, 0) < 0 && errno == EINTR) {
             }
 #endif
-            unlink(log_path);
+            unlink_with_retry(log_path);
             *kind = "err";
             return *formatted
                        ? g_strdup_printf("bash timeout after %ds\n%s", timeout_sec, formatted)
                        : g_strdup_printf("bash timeout after %ds", timeout_sec);
         }
         g_autofree char *jname = g_strdup_printf("job%d", tc->bg_seq);
-#ifdef _WIN32
-        g_autofree char *jlog = g_strdup(log_path);
-#else
-        g_autofree char *jlog = g_strdup_printf("%s/%s.log", run_dir, jname);
-        rename(log_path, jlog);
-#endif
         BgJob *j = g_new0(BgJob, 1);
         j->name = g_strdup(jname);
         j->pid = child_pid;
-        j->log_path = g_strdup(jlog);
+        j->log_path = g_strdup(log_path);
+        j->temp_log = true;
         g_hash_table_insert(tc->bg_jobs, g_strdup(jname), j);
         *kind = "out";
         return *formatted
                    ? g_strdup_printf("bash: timeout after %ds, moved to background as %s "
-                                     "(log=.colosseum/run/%s.log)\n%s",
+                                     "(inspect with &bglog %s)\n%s",
                                      timeout_sec, jname, jname, formatted)
                    : g_strdup_printf("bash: timeout after %ds, moved to background as %s "
-                                     "(log=.colosseum/run/%s.log)",
+                                     "(inspect with &bglog %s)",
                                      timeout_sec, jname, jname);
     }
 
-    unlink(log_path);
+    unlink_with_retry(log_path);
     if (exit_code != 0) {
         *kind = "err";
         return *formatted
@@ -1956,6 +2003,7 @@ static char *do_bg(ToolContext *tc, const char *arg, const char *body, const cha
     j->name = g_strdup(name);
     j->pid = child_pid;
     j->log_path = g_strdup(log_path);
+    j->display_log = g_strdup_printf(".colosseum/run/%s.log", name);
     g_hash_table_insert(tc->bg_jobs, g_strdup(name), j);
 
     bool matched_ready = !ready;
@@ -2744,8 +2792,7 @@ static char *do_custom_exec(ToolContext *tc, const CommandSpec *spec, const char
         return g_strdup_printf("%s config: missing exec command", spec->name);
     }
     int timeout_sec = spec->timeout_sec > 0 ? CLAMP(spec->timeout_sec, 1, 600) : 30;
-    g_autofree char *run_dir = g_build_filename(tc->root_path, ".colosseum", "run", NULL);
-    g_mkdir_with_parents(run_dir, 0700);
+    g_autofree char *run_dir = colosseum_temp_run_dir();
     int seq = ++tc->bg_seq;
     g_autofree char *in_path = g_strdup_printf("%s/custom-in-%d-%d.txt", run_dir, (int)getpid(), seq);
     g_autofree char *log_path = g_strdup_printf("%s/custom-out-%d-%d.log", run_dir, (int)getpid(), seq);
@@ -2899,8 +2946,8 @@ static char *do_custom_exec(ToolContext *tc, const CommandSpec *spec, const char
 
     g_autofree char *raw_out = NULL;
     g_file_get_contents(log_path, &raw_out, NULL, NULL);
-    unlink(in_path);
-    unlink(log_path);
+    unlink_with_retry(in_path);
+    unlink_with_retry(log_path);
 
     if (cancelled) {
         *kind = "err";

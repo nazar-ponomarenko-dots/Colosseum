@@ -5,6 +5,7 @@
 #include "gladius.h"
 #include "llm.h"
 #include "themes.h"
+#include "updater.h"
 #include <opentui.h>
 
 typedef struct {
@@ -30,7 +31,9 @@ typedef enum {
     EFFORT,
     SUBAGENTS,
     GLADIUS,
-    PACKS
+    PACKS,
+    HELP,
+    UPDATE
 } Page;
 
 typedef enum {
@@ -71,7 +74,10 @@ typedef enum {
     HIT_MODEL_SLOT,
     HIT_PACK_EXPAND,
     HIT_PACK_BACK,
-    HIT_PACK_RELOAD
+    HIT_PACK_RELOAD,
+    HIT_UPDATE_APPLY,
+    HIT_UPDATE_DISMISS,
+    HIT_UPDATE_CHECK
 } HitAction;
 
 typedef struct {
@@ -103,6 +109,7 @@ typedef struct ModelFetchJob ModelFetchJob;
 typedef struct TitleWork TitleWork;
 typedef struct PrepareWork PrepareWork;
 typedef struct GladiusInfoJob GladiusInfoJob;
+typedef struct UpdateWork UpdateWork;
 typedef struct {
     const Event *message;
     const char *status;
@@ -221,6 +228,15 @@ typedef struct {
     GladiusStatus *gladius_status;
     GPtrArray *gladius_accounts; // GladiusAccountInfo*
     char *gladius_info_error;
+    // Auto-update background job & modal state
+    UpdateWork *update_work;
+    UpdateStatus update_status;
+    bool update_prompt_shown;
+    bool update_restart_now;
+    // Hover marquee state for truncated labels
+    guint64 marquee_key;
+    gint64 marquee_since;
+    bool marquee_active;
     // Question dock
     Event *question;
     int option, checked, ask_index, ask_total, reveal_turn;
@@ -262,6 +278,9 @@ void finish_title_work(UI *u);
 void model_fetch_close(UI *u);
 void prepare_work_close(UI *u);
 void gladius_info_close(UI *u);
+void update_check_start(UI *u, bool manual);
+void update_apply_start(UI *u);
+void update_work_close(UI *u);
 void rebuild_filtered_models(UI *u);
 void pasted_chunk_free(gpointer data);
 bool selection_mouse(UI *u, ot_input_event e);

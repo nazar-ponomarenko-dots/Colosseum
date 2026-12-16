@@ -19,10 +19,15 @@
           </div>
           <div class="brand-text">
             <span class="brand-name">Colosseum</span>
-            <span class="brand-ver" id="brand-ver">v1.4.0</span>
+            <button type="button" class="brand-ver" id="brand-ver" title="Check for updates">v1.5.0</button>
           </div>
         </div>
-        <span class="conn-dot" id="conn-dot" title="Server status"></span>
+        <div class="brand-right">
+          <span class="conn-dot" id="conn-dot" title="Server status"></span>
+          <button type="button" class="icon-btn sidebar-collapse-btn" id="btn-sidebar-collapse" title="Collapse sidebar">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/><path class="collapse-chev" d="m15 9-3 3 3 3"/></svg>
+          </button>
+        </div>
       </div>
 
       <button class="btn-new-session" id="btn-new-session" title="Start a new session">
@@ -31,30 +36,30 @@
       </button>
 
       <nav class="nav-list" aria-label="Workspace views">
-        <button class="nav-item active" data-view="chat">
+        <button class="nav-item active" data-view="chat" title="Chat">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
           <span>Chat</span>
         </button>
-        <button class="nav-item" data-view="packs">
+        <button class="nav-item" data-view="packs" title="Packs Studio">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><path d="M3.27 6.96 12 12.01l8.73-5.05M12 22.08V12"/></svg>
           <span>Packs Studio</span>
           <span class="nav-badge" id="badge-packs">0</span>
         </button>
-        <button class="nav-item" data-view="mcp">
+        <button class="nav-item" data-view="mcp" title="MCP Servers">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 2v6m0 8v6M4.93 4.93l4.24 4.24m5.66 5.66 4.24 4.24M2 12h6m8 0h6M4.93 19.07l4.24-4.24m5.66-5.66 4.24-4.24"/><circle cx="12" cy="12" r="3"/></svg>
           <span>MCP Servers</span>
           <span class="nav-badge" id="badge-mcp">0</span>
         </button>
-        <button class="nav-item" data-view="themes">
+        <button class="nav-item" data-view="themes" title="Themes">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 0 0 17z" fill="currentColor" stroke="none"/></svg>
           <span>Themes</span>
           <span class="nav-badge" id="badge-themes">30</span>
         </button>
-        <button class="nav-item" data-view="providers">
+        <button class="nav-item" data-view="providers" title="Providers &amp; Models">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><circle cx="6" cy="6.5" r="1" fill="currentColor"/><circle cx="6" cy="17.5" r="1" fill="currentColor"/></svg>
           <span>Providers &amp; Models</span>
         </button>
-        <button class="nav-item" data-view="backend">
+        <button class="nav-item" data-view="backend" title="Backend API">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
           <span>Backend API</span>
         </button>
@@ -696,6 +701,34 @@
           <button type="submit" class="btn-primary">Save &amp; Apply Theme</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Auto-Update Modal -->
+  <div class="modal-backdrop" id="update-modal" hidden>
+    <div class="modal">
+      <div class="modal-hdr">
+        <h3 id="update-modal-title">New Version Available</h3>
+        <button class="icon-btn" id="update-modal-close">&times;</button>
+      </div>
+      <div class="modal-body form-stack">
+        <div class="update-version-bar" id="update-version-bar">
+          <span class="update-ver-pill current" id="update-ver-cur">v1.5.0</span>
+          <span class="muted-text">&rarr;</span>
+          <span class="update-ver-pill next" id="update-ver-new">v1.5.1</span>
+          <a class="popover-link" id="update-release-link" href="#" target="_blank" rel="noopener" style="margin-left:auto">GitHub Release &nearr;</a>
+        </div>
+        <div class="update-progress-wrap" id="update-progress-wrap" hidden>
+          <div class="update-progress-track"><div class="update-progress-fill" id="update-progress-fill"></div></div>
+          <div class="update-progress-text" id="update-progress-text">Downloading…</div>
+        </div>
+        <div class="update-notes msg-body" id="update-notes"></div>
+        <div class="modal-footer">
+          <button type="button" class="btn-ghost" id="btn-update-check" hidden>Check again</button>
+          <button type="button" class="btn-ghost" id="btn-update-later">Not now</button>
+          <button type="button" class="btn-primary" id="btn-update-apply">Update &amp; Restart</button>
+        </div>
+      </div>
     </div>
   </div>
 

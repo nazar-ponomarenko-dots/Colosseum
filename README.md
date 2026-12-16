@@ -13,6 +13,7 @@
 </p>
 
 <p align="center">
+  <a href="#install">Install</a>&nbsp;&nbsp;·&nbsp;
   <a href="#quickstart">Quickstart</a>&nbsp;&nbsp;·&nbsp;
   <a href="docs/server.md">Web UI &amp; Backend</a>&nbsp;&nbsp;·&nbsp;
   <a href="docs/benchmark.md">Benchmark vs OpenCode</a>&nbsp;&nbsp;·&nbsp;
@@ -24,6 +25,28 @@
 </p>
 
 <br>
+
+## Install
+
+### macOS & Linux (per-user, no `sudo`)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/pka-human/Colosseum/main/scripts/install.sh | sh
+```
+
+Uninstall (add `--purge` to also remove saved config & sessions):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/pka-human/Colosseum/main/scripts/uninstall.sh | sh
+```
+
+### Windows (x64)
+
+Download and run **`colosseum-v1.5.0-windows-x64-setup.exe`** from [GitHub Releases](https://github.com/pka-human/Colosseum/releases) (Vesper-themed per-user installer with Install, Update & Uninstall), or extract the portable **`colosseum-v1.5.0-windows-x64.zip`**.
+
+> **Auto-Update:** Colosseum checks GitHub Releases automatically and shows an in-app **New Version Available** dialog in both TUI (`/update`) and Web UI (with **Not now**). Accepting downloads, verifies SHA-256, updates in place, and restarts seamlessly (reloading Web UI tabs automatically). You can also run `colo update` from the terminal.
+
+---
 
 **Colosseum** (`colo`) is a fast, native AI agent harness built on the plain-text `&` Colosseum v4.1 protocol, [OpenTUI](https://github.com/anomalyco/opentui), and an embedded zero-dependency HTTP/SSE Web UI & backend server. Models emit simple line-oriented command blocks instead of JSON tool calls while the harness keeps the prompt cache warm across long multi-step sessions.
 
@@ -65,8 +88,8 @@ Measured on 5 multi-file C engineering tasks (`deepseek-v4.1-flash`, identical p
 
 Grab the latest release from [GitHub Releases](https://github.com/pka-human/Colosseum/releases):
 
-- **Windows (x64):** Run **`colosseum-v1.4.0-windows-x64-setup.exe`** (native Vesper-themed per-user installer with Install, Update & Uninstall + optional "Also remove settings", adds `colo` to User `PATH` by default and cleans it up on uninstall), or extract the portable **`colosseum-v1.4.0-windows-x64.zip`** (`colo-web.cmd`, `colo.cmd`, or `.\install.ps1`).
-- **Linux (x64 / arm64) & macOS (arm64 / x64):** Extract the `.tar.gz` archive and run `./colo` or `./colo web`.
+- **macOS (arm64 / x64) & Linux (x64 / arm64):** Run the one-line installer at the top of this README (installs to `~/.local/lib/colosseum` and links `~/.local/bin/colo`), or extract the `.tar.gz` archive manually and run `./colo` or `./colo web`.
+- **Windows (x64):** Run **`colosseum-v1.5.0-windows-x64-setup.exe`** (native Vesper-themed per-user installer with Install, Update & Uninstall + optional "Also remove settings", adds `colo` to User `PATH` by default and cleans it up on uninstall), or extract the portable **`colosseum-v1.5.0-windows-x64.zip`** (`colo-web.cmd`, `colo.cmd`, or `.\install.ps1`).
 
 ### Run Modes
 
@@ -101,7 +124,7 @@ ctest --test-dir build --output-on-failure
 To build the self-contained Windows portable ZIP & native Vesper-themed Setup installer locally:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\package-windows.ps1 -Version 1.4.0
+powershell -ExecutionPolicy Bypass -File .\scripts\package-windows.ps1 -Version 1.5.0
 ```
 
 ## Documentation

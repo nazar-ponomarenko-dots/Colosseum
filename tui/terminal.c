@@ -225,7 +225,8 @@ static ot_status loop(UI *u) {
     while (!stopped) {
         gint64 now = g_get_monotonic_time();
         if (u->quit) {
-            if (!u->motion || (u->closing && now - u->closing >= 480000)) {
+            if (!u->motion || u->update_restart_now ||
+                (u->closing && now - u->closing >= 480000)) {
                 break;
             }
             if (!u->closing) {
@@ -295,10 +296,11 @@ static ot_status loop(UI *u) {
         bool reveal = u->palette_opened && now < u->palette_opened + 250000;
         bool modal_anim = u->modal_opened && now < u->modal_opened + 220000;
         bool notice_anim = u->notice_opened && now < u->notice_opened + 190000;
-        bool moving = u->motion && (u->art_moving || u->sidebar_moving || u->work ||
-                                    u->model_fetch || u->prepare_work || u->gladius_info_job ||
-                                    u->diff.pid || reveal || modal_anim || notice_anim ||
-                                    u->animating || u->closing);
+        bool moving = u->motion && (u->art_moving || u->sidebar_moving || u->marquee_active ||
+                                    u->work || u->model_fetch || u->prepare_work ||
+                                    u->gladius_info_job || u->update_work || u->diff.pid ||
+                                    reveal || modal_anim || notice_anim || u->animating ||
+                                    u->closing);
         if (phase == OT_TERMINAL_ACTIVE && (u->dirty || moving)) {
             u->frame_seq++;
             if (u->closing) {
@@ -368,11 +370,11 @@ static ot_status loop(UI *u) {
         bool sub_working = u->agent && agent_working_subagent_count(u->agent) > 0;
         if (moving || (u->motion && (u->palette_opened == now || u->art_moving)) || u->diff.pid ||
             u->work || sub_working || u->model_fetch || u->prepare_work || u->gladius_info_job ||
-            u->title_work) {
+            u->update_work || u->title_work) {
             wait = reveal || modal_anim || notice_anim || u->work || sub_working ||
                            (u->art_moving && u->art_amount < 1)
                        ? 16
-                       : 60;
+                       : (u->marquee_active ? 45 : 60);
         }
         if (u->sidebar_moving || u->animating || u->closing) {
             wait = MIN(wait, 16);
@@ -553,6 +555,9 @@ int run_tui(Session *session, ColoConfig *config, ProtocolProfile *profile, bool
             }
 #endif
         }
+        if (!updater_auto_check_disabled()) {
+            update_check_start(&u, false);
+        }
         err = loop(&u);
     }
     clipboard_close(&u);
@@ -572,6 +577,8 @@ int run_tui(Session *session, ColoConfig *config, ProtocolProfile *profile, bool
     model_fetch_close(&u);
     prepare_work_close(&u);
     gladius_info_close(&u);
+    update_work_close(&u);
+    update_status_clear(&u.update_status);
     agent_free(u.agent);
     g_clear_pointer(&u.gladius_status, gladius_status_free);
     g_clear_pointer(&u.gladius_accounts, g_ptr_array_unref);

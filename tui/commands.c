@@ -41,7 +41,8 @@ const Command commands[] = {
     {"/new", "Start an empty session", false},
     {"/clear", "Start an empty session (alias for /new)", false},
     {"/motion", "Toggle UI animations", false},
-    {"/help", "Show keys and shortcuts", false},
+    {"/update", "Check for updates, download & restart", false},
+    {"/help", "Open interactive help, keys & commands modal", false},
     {"/quit", "Close Colosseum", false},
     {"/exit", "Close Colosseum", false},
     {NULL, NULL, false}};
@@ -1300,6 +1301,131 @@ void gladius_info_close(UI *u) {
     u->gladius_info_job = NULL;
 }
 
+struct UpdateWork {
+    GThread *thread;
+    GMutex lock;
+    bool is_apply;
+    bool manual;
+    UpdateStatus *input_snap;
+    UpdateStatus result;
+    char *stage_dir;
+    char *error;
+    bool ok;
+    volatile gint finished;
+};
+
+static gpointer tui_update_check_fn(gpointer data) {
+    UpdateWork *w = data;
+    g_autofree char *err = NULL;
+    UpdateStatus st = {0};
+    bool ok = updater_check_sync(&st, &err);
+    g_mutex_lock(&w->lock);
+    w->result = st;
+    w->ok = ok;
+    w->error = g_strdup(err);
+    g_mutex_unlock(&w->lock);
+    g_atomic_int_set(&w->finished, 1);
+    return NULL;
+}
+
+static void tui_update_progress_cb(UpdateState state, int pct, const char *msg, void *ud) {
+    UpdateWork *w = ud;
+    g_mutex_lock(&w->lock);
+    w->result.state = state;
+    w->result.progress_pct = pct;
+    g_free(w->result.message);
+    w->result.message = g_strdup(msg ? msg : "");
+    g_mutex_unlock(&w->lock);
+}
+
+static gpointer tui_update_apply_fn(gpointer data) {
+    UpdateWork *w = data;
+    g_autofree char *stage = NULL;
+    g_autofree char *err = NULL;
+    bool ok = updater_prepare_sync(w->input_snap, tui_update_progress_cb, w, &stage, &err);
+    g_mutex_lock(&w->lock);
+    w->ok = ok;
+    w->stage_dir = g_strdup(stage);
+    w->error = g_strdup(err);
+    if (!ok) {
+        w->result.state = UPDATE_ERROR;
+        g_free(w->result.message);
+        w->result.message = g_strdup(err ? err : "Update failed");
+    } else {
+        w->result.state = UPDATE_RESTARTING;
+        w->result.progress_pct = 100;
+        g_free(w->result.message);
+        w->result.message = g_strdup("Restarting Colosseum…");
+    }
+    g_mutex_unlock(&w->lock);
+    g_atomic_int_set(&w->finished, 1);
+    return NULL;
+}
+
+void update_work_close(UI *u) {
+    if (!u || !u->update_work) {
+        return;
+    }
+    UpdateWork *w = u->update_work;
+    u->update_work = NULL;
+    if (w->thread) {
+        g_thread_join(w->thread);
+    }
+    g_mutex_clear(&w->lock);
+    update_status_free(w->input_snap);
+    update_status_clear(&w->result);
+    g_free(w->stage_dir);
+    g_free(w->error);
+    g_free(w);
+}
+
+void update_check_start(UI *u, bool manual) {
+    if (!u || u->update_work) {
+        return;
+    }
+    UpdateWork *w = g_new0(UpdateWork, 1);
+    g_mutex_init(&w->lock);
+    w->is_apply = false;
+    w->manual = manual;
+    if (manual) {
+        update_status_clear(&u->update_status);
+        u->update_status.current_version = g_strdup(COLOSSEUM_VERSION);
+        u->update_status.state = UPDATE_CHECKING;
+        g_clear_pointer(&u->rows, g_ptr_array_unref);
+    }
+    u->update_work = w;
+    w->thread = g_thread_new("colo-tui-upd-chk", tui_update_check_fn, w);
+    u->dirty = true;
+}
+
+void update_apply_start(UI *u) {
+    if (!u || u->update_work) {
+        return;
+    }
+    if (u->work) {
+        notice(u, "Stop the active agent turn before updating.");
+        return;
+    }
+    if (u->update_status.state != UPDATE_AVAILABLE || !u->update_status.asset_url ||
+        !*u->update_status.asset_url) {
+        notice(u, "No downloadable update available for this platform.");
+        return;
+    }
+    UpdateWork *w = g_new0(UpdateWork, 1);
+    g_mutex_init(&w->lock);
+    w->is_apply = true;
+    w->manual = true;
+    w->input_snap = update_status_copy(&u->update_status);
+    u->update_status.state = UPDATE_DOWNLOADING;
+    u->update_status.progress_pct = 0;
+    g_free(u->update_status.message);
+    u->update_status.message = g_strdup("Starting download…");
+    g_clear_pointer(&u->rows, g_ptr_array_unref);
+    u->update_work = w;
+    w->thread = g_thread_new("colo-tui-upd-app", tui_update_apply_fn, w);
+    u->dirty = true;
+}
+
 static void start_gladius_info(UI *u, bool refresh_accounts) {
     gladius_info_close(u);
     g_clear_pointer(&u->gladius_info_error, g_free);
@@ -1348,6 +1474,8 @@ static void ensure_gladius_provider_selected(UI *u, const char *model_if_empty) 
     agent_sync_profile(u->agent);
 }
 
+static void open_page(UI *u, Page page);
+
 void work_tick(UI *u, gint64 now) {
     if (u->interrupt_until && now >= u->interrupt_until) {
         u->interrupt_until = 0;
@@ -1356,6 +1484,71 @@ void work_tick(UI *u, gint64 now) {
     if (u->title_work && g_atomic_int_get(&u->title_work->finished)) {
         finish_title_work(u);
         u->dirty = true;
+    }
+    if (u->update_work) {
+        UpdateWork *uw = u->update_work;
+        if (uw->is_apply) {
+            bool prog_changed = false;
+            g_mutex_lock(&uw->lock);
+            if (uw->result.state != UPDATE_IDLE &&
+                (u->update_status.state != uw->result.state ||
+                 u->update_status.progress_pct != uw->result.progress_pct ||
+                 g_strcmp0(u->update_status.message, uw->result.message) != 0)) {
+                u->update_status.state = uw->result.state;
+                u->update_status.progress_pct = uw->result.progress_pct;
+                g_free(u->update_status.message);
+                u->update_status.message = g_strdup(uw->result.message);
+                prog_changed = true;
+            }
+            g_mutex_unlock(&uw->lock);
+            if (prog_changed) {
+                if (u->page == UPDATE) {
+                    g_clear_pointer(&u->rows, g_ptr_array_unref);
+                }
+                u->dirty = true;
+            }
+        }
+        if (g_atomic_int_get(&uw->finished)) {
+            bool was_apply = uw->is_apply;
+            bool was_manual = uw->manual;
+            bool ok = uw->ok;
+            g_autofree char *stage = g_steal_pointer(&uw->stage_dir);
+            g_autofree char *uerr = g_steal_pointer(&uw->error);
+            if (!was_apply) {
+                UpdateStatus next = uw->result;
+                uw->result = (UpdateStatus){0};
+                update_work_close(u);
+                bool was_dismissed = u->update_status.dismissed &&
+                                     u->update_status.latest_version && next.latest_version &&
+                                     g_str_equal(u->update_status.latest_version,
+                                                 next.latest_version);
+                update_status_clear(&u->update_status);
+                u->update_status = next;
+                u->update_status.dismissed = was_manual ? false : was_dismissed;
+                if (u->page == UPDATE) {
+                    g_clear_pointer(&u->rows, g_ptr_array_unref);
+                } else if (!was_manual && u->update_status.state == UPDATE_AVAILABLE &&
+                           !u->update_status.dismissed && !u->update_prompt_shown &&
+                           u->page == CHAT && !u->work) {
+                    u->update_prompt_shown = true;
+                    open_page(u, UPDATE);
+                }
+                u->dirty = true;
+            } else {
+                update_work_close(u);
+                if (ok && stage) {
+                    updater_request_restart(stage, false, true);
+                    u->update_restart_now = true;
+                    u->quit = true;
+                } else {
+                    u->update_status.state = UPDATE_ERROR;
+                    g_free(u->update_status.message);
+                    u->update_status.message = g_strdup(uerr ? uerr : "Update failed");
+                    g_clear_pointer(&u->rows, g_ptr_array_unref);
+                }
+                u->dirty = true;
+            }
+        }
     }
     if (u->model_fetch && g_atomic_int_get(&u->model_fetch->finished)) {
         g_thread_join(u->model_fetch->thread);
@@ -2999,34 +3192,16 @@ void submit(UI *u) {
             }
         } else if (!strcmp(copy, "/quit") || !strcmp(copy, "/exit")) {
             u->quit = true;
-        } else if (!strcmp(copy, "/help")) {
-            if (u->gladius_available) {
-                notice(u,
-                       "Controls & Commands (full keyboard + mouse)\n"
-                       "/ or Ctrl+P    Command palette     @file          Autocomplete workspace file\n"
-                       "Ctrl+V         Paste clipboard     Shift+Enter    New line\n"
-                       "Ctrl+Bksp/Del  Delete word ← / →   Ctrl+C         Clear input / queue\n"
-                       "Ctrl+A / E / K Line start/end/kill Esc twice      Stop running turn\n"
-                       "Alt+↑/↓ PgUp/Dn Scroll chat        Home / End / ↓ Jump top / bottom\n"
-                       "/providers     Switch/add/edit     /model         Models & role slots\n"
-                       "/plan /todo    View plan / tasks   /undo /redo    Rollback & restore files\n"
-                       "/gladius       Arena.ai dashboard  /prepare [N]   Prepare frontier battles\n"
-                       "/thinking      Show/hide thoughts  /compact [new] Compact context\n"
-                       "/subagents     Inspect subagents   /copy /export  Copy or save MD   Ctrl+Q Quit");
-            } else {
-                notice(u,
-                       "Controls & Commands (full keyboard + mouse)\n"
-                       "/ or Ctrl+P    Command palette     @file          Autocomplete workspace file\n"
-                       "Ctrl+V         Paste clipboard     Shift+Enter    New line\n"
-                       "Ctrl+Bksp/Del  Delete word ← / →   Ctrl+C         Clear input / queue\n"
-                       "Ctrl+A / E / K Line start/end/kill Esc twice      Stop running turn\n"
-                       "Alt+↑/↓ PgUp/Dn Scroll chat        Home / End / ↓ Jump top / bottom\n"
-                       "/providers     Switch/add/edit     /model         Models & role slots\n"
-                       "/plan /todo    View plan / tasks   /undo /redo    Rollback & restore files\n"
-                       "/effort        Reasoning depth     /compact [new] Compact context\n"
-                       "/thinking      Show/hide thoughts  /diff          Workspace Git changes\n"
-                       "/subagents     Inspect subagents   /copy /export  Copy or save MD   Ctrl+Q Quit");
+        } else if (!strcmp(copy, "/update")) {
+            open_page(u, UPDATE);
+            if (u->update_status.state != UPDATE_AVAILABLE &&
+                u->update_status.state != UPDATE_DOWNLOADING &&
+                u->update_status.state != UPDATE_VERIFYING &&
+                u->update_status.state != UPDATE_INSTALLING) {
+                update_check_start(u, true);
             }
+        } else if (!strcmp(copy, "/help")) {
+            open_page(u, HELP);
         } else {
             notice(u, "Unknown command or missing argument. Type / to browse commands.");
         }
@@ -3877,12 +4052,31 @@ static void modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
         return;
     }
     if (code == OT_INPUT_KEY_ESCAPE) {
+        if (u->page == UPDATE) {
+            if (u->update_work && u->update_work->is_apply) {
+                return;
+            }
+            u->update_status.dismissed = true;
+            open_page(u, CHAT);
+            return;
+        }
         if (u->page == PACKS && u->pack_detail_name) {
             close_pack_commands(u);
             return;
         }
         open_page(u, CHAT);
         return;
+    }
+    if (u->page == UPDATE) {
+        if (code == OT_INPUT_KEY_ENTER && u->update_status.state == UPDATE_AVAILABLE &&
+            !u->update_work) {
+            update_apply_start(u);
+            return;
+        }
+        if (lkey == 'r' && !u->update_work) {
+            update_check_start(u, true);
+            return;
+        }
     }
     if (u->page == PLAN && lkey == 't') {
         open_page(u, TODO);
@@ -4456,6 +4650,16 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
                         u->model_slot = (ModelSlot)CLAMP(hit.arg, 0, MODEL_SLOT_COUNT - 1);
                         u->picked = 0;
                         rebuild_filtered_models(u);
+                        break;
+                    case HIT_UPDATE_APPLY:
+                        update_apply_start(u);
+                        break;
+                    case HIT_UPDATE_DISMISS:
+                        u->update_status.dismissed = true;
+                        open_page(u, CHAT);
+                        break;
+                    case HIT_UPDATE_CHECK:
+                        update_check_start(u, true);
                         break;
                     }
                     break;

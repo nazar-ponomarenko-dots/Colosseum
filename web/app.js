@@ -47,6 +47,11 @@
     busySince: 0,
     busyTimer: null,
     wasOffline: false,
+    bootId: "",
+    updateInfo: null,
+    updateModalShown: false,
+    restartingForUpdate: false,
+    sidebarCollapsed: localStorage.getItem("colo.sidebarCollapsed") === "1",
   };
 
   const $ = (id) => document.getElementById(id);
@@ -85,131 +90,492 @@
     return data;
   }
 
-  // ---------- Markdown Renderer (Zero-Dependency, Safe) ----------
+  // ---------- Theme-Synced Syntax Highlighter (Matches TUI rich.c) ----------
+
+  function detectCodeLang(langOrPath) {
+    if (!langOrPath) return "code";
+    let s = String(langOrPath).trim().toLowerCase();
+    // Strip optional line range suffix like `src/main.c:10-40`
+    s = s.replace(/:\d+(?:-\d+)?$/, "");
+    // Extract basename / extension if path-like
+    const base = s.split(/[\\/]/).pop();
+    if (base === "dockerfile") return "sh";
+    if (base === "makefile" || base === "cmakelists.txt") return "sh";
+    const dot = base.lastIndexOf(".");
+    const key = dot > 0 ? base.slice(dot + 1) : base;
+    if (["c", "h", "cpp", "cc", "cxx", "hpp", "hh", "objc", "m", "mm", "java", "cs", "kt", "swift", "zig"].includes(key)) return "c";
+    if (["js", "jsx", "ts", "tsx", "mjs", "cjs", "javascript", "typescript"].includes(key)) return "js";
+    if (["py", "pyw", "python"].includes(key)) return "py";
+    if (["rs", "rust"].includes(key)) return "rust";
+    if (["go", "golang"].includes(key)) return "go";
+    if (["lua"].includes(key)) return "lua";
+    if (["sh", "bash", "zsh", "fish", "shell", "ps1", "powershell", "cmd", "bat", "cmake", "make"].includes(key)) return "sh";
+    if (["json", "jsonc", "jsonl"].includes(key)) return "json";
+    if (["html", "htm", "xml", "svg", "xhtml"].includes(key)) return "html";
+    if (["css", "scss", "sass", "less"].includes(key)) return "css";
+    if (["sql", "sqlite"].includes(key)) return "sql";
+    if (["ini", "cfg", "conf", "toml", "yaml", "yml", "env", "properties"].includes(key)) return "ini";
+    if (["diff", "patch"].includes(key)) return "diff";
+    if (["md", "markdown"].includes(key)) return "md";
+    if (["txt", "text", "plain", "log", "out"].includes(key)) return "plain";
+    return "code";
+  }
+
+  function highlightHtmlXml(code) {
+    const re = /(<!--[\s\S]*?-->)|(<\/?[A-Za-z_][\w:-]*)|(\/?>)|(\s[A-Za-z_:][\w:.-]*(?=\s*=))|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')/g;
+    let out = "";
+    let last = 0;
+    let m;
+    while ((m = re.exec(code)) !== null) {
+      if (m.index > last) out += esc(code.slice(last, m.index));
+      if (m[1]) out += `<span class="tok-com">${esc(m[1])}</span>`;
+      else if (m[2] || m[3]) out += `<span class="tok-tag">${esc(m[2] || m[3])}</span>`;
+      else if (m[4]) out += `<span class="tok-attr">${esc(m[4])}</span>`;
+      else if (m[5]) out += `<span class="tok-str">${esc(m[5])}</span>`;
+      last = re.lastIndex;
+    }
+    if (last < code.length) out += esc(code.slice(last));
+    return out;
+  }
+
+  function highlightJson(code) {
+    const re = /(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|("(?:\\.|[^"\\])*"(?=\s*:))|("(?:\\.|[^"\\])*")|(\b(?:true|false|null)\b)|(-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b)/g;
+    let out = "";
+    let last = 0;
+    let m;
+    while ((m = re.exec(code)) !== null) {
+      if (m.index > last) out += esc(code.slice(last, m.index));
+      if (m[1]) out += `<span class="tok-com">${esc(m[1])}</span>`;
+      else if (m[2]) out += `<span class="tok-fn">${esc(m[2])}</span>`;
+      else if (m[3]) out += `<span class="tok-str">${esc(m[3])}</span>`;
+      else if (m[4]) out += `<span class="tok-kw">${esc(m[4])}</span>`;
+      else if (m[5]) out += `<span class="tok-num">${esc(m[5])}</span>`;
+      last = re.lastIndex;
+    }
+    if (last < code.length) out += esc(code.slice(last));
+    return out;
+  }
+
+  function highlightCss(code) {
+    const re = /(\/\*[\s\S]*?\*\/)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|(@[A-Za-z-]+)|(--[A-Za-z0-9_-]+)|([A-Za-z-]+(?=\s*:))|(#[0-9a-fA-F]{3,8}\b|\b\d+(?:\.\d+)?(?:px|em|rem|%|vh|vw|s|ms|deg|fr)?\b)/g;
+    let out = "";
+    let last = 0;
+    let m;
+    while ((m = re.exec(code)) !== null) {
+      if (m.index > last) out += esc(code.slice(last, m.index));
+      if (m[1]) out += `<span class="tok-com">${esc(m[1])}</span>`;
+      else if (m[2]) out += `<span class="tok-str">${esc(m[2])}</span>`;
+      else if (m[3]) out += `<span class="tok-kw">${esc(m[3])}</span>`;
+      else if (m[4]) out += `<span class="tok-typ">${esc(m[4])}</span>`;
+      else if (m[5]) out += `<span class="tok-fn">${esc(m[5])}</span>`;
+      else if (m[6]) out += `<span class="tok-num">${esc(m[6])}</span>`;
+      last = re.lastIndex;
+    }
+    if (last < code.length) out += esc(code.slice(last));
+    return out;
+  }
+
+  function highlightIniYaml(code) {
+    return code
+      .split("\n")
+      .map((ln) => {
+        if (/^\s*[#;]/.test(ln)) return `<span class="tok-com">${esc(ln)}</span>`;
+        if (/^\s*\[[^\]]+\]\s*$/.test(ln)) return `<span class="tok-typ">${esc(ln)}</span>`;
+        const kv = ln.match(/^(\s*[\w.-]+)(\s*[:=]\s*)(.*)$/);
+        if (kv) {
+          const val = kv[3];
+          let vHtml = esc(val);
+          if (/^(true|false|yes|no|null|on|off)$/i.test(val.trim())) {
+            vHtml = `<span class="tok-kw">${esc(val)}</span>`;
+          } else if (/^-?\d+(?:\.\d+)?$/.test(val.trim())) {
+            vHtml = `<span class="tok-num">${esc(val)}</span>`;
+          } else if (val.trim()) {
+            vHtml = `<span class="tok-str">${esc(val)}</span>`;
+          }
+          return `<span class="tok-fn">${esc(kv[1])}</span>${esc(kv[2])}${vHtml}`;
+        }
+        return esc(ln);
+      })
+      .join("\n");
+  }
+
+  function highlightCode(code, langOrPath) {
+    const src = String(code ?? "");
+    if (!src) return "";
+    const lang = detectCodeLang(langOrPath);
+    if (lang === "plain") return esc(src);
+    if (lang === "html") return highlightHtmlXml(src);
+    if (lang === "json") return highlightJson(src);
+    if (lang === "css") return highlightCss(src);
+    if (lang === "ini") return highlightIniYaml(src);
+    if (lang === "diff") {
+      return src
+        .split("\n")
+        .map((ln) => {
+          if (ln.startsWith("+") && !ln.startsWith("+++")) return `<span class="tok-str">${esc(ln)}</span>`;
+          if (ln.startsWith("-") && !ln.startsWith("---")) return `<span class="tok-err">${esc(ln)}</span>`;
+          if (ln.startsWith("@@") || ln.startsWith("diff ")) return `<span class="tok-typ">${esc(ln)}</span>`;
+          return esc(ln);
+        })
+        .join("\n");
+    }
+
+    const commentRe =
+      lang === "lua"
+        ? "--\\[\\[[\\s\\S]*?\\]\\]|--[^\\n]*"
+        : lang === "sql"
+        ? "--[^\\n]*|/\\*[\\s\\S]*?\\*/"
+        : lang === "py" || lang === "sh"
+        ? "#[^\\n]*"
+        : lang === "c"
+        ? "//[^\\n]*|/\\*[\\s\\S]*?\\*/"
+        : "//[^\\n]*|#[^\\n]*|/\\*[\\s\\S]*?\\*/";
+    const prepRe = lang === "c" ? "|(^\\s*#[a-z]+\\b)" : "|(^&[a-z]+\\b)";
+    const re = new RegExp(
+      `(${commentRe})` +
+        `|("(?:\\\\.|[^"\\\\\\n])*"|'(?:\\\\.|[^'\\\\\\n])*'|\`(?:\\\\.|[^\`\\\\])*\`)` +
+        `${prepRe}` +
+        `|(\\b(?:async|await|def|class|import|from|if|else|elif|elsif|for|while|loop|repeat|until|return|raise|throw|try|catch|finally|assert|in|not|and|or|with|as|int|long|short|unsigned|signed|double|float|bool|char|const|constexpr|void|static|extern|inline|typedef|struct|enum|union|sizeof|typeof|auto|let|var|function|export|default|new|delete|this|self|super|fn|pub|mod|use|impl|trait|match|where|case|switch|break|continue|do|then|fi|esac|done|end|local|select|from|join|left|right|inner|outer|on|group|order|by|having|limit|insert|into|values|update|set|create|table|drop|alter|distinct|package|chan|go|defer|range|interface|map|True|False|None|true|false|null|nil|nullptr|NULL|undefined)\\b)` +
+        `|(\\b(?:0x[0-9a-fA-F]+|0b[01]+|[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)\\b)` +
+        `|(\\b[A-Za-z_]\\w*(?=\\s*\\())` +
+        `|(\\b[A-Z][A-Za-z_0-9]*\\b)`,
+      "gm"
+    );
+
+    let out = "";
+    let last = 0;
+    let m;
+    while ((m = re.exec(src)) !== null) {
+      if (m.index > last) out += esc(src.slice(last, m.index));
+      if (m[1]) out += `<span class="tok-com">${esc(m[1])}</span>`;
+      else if (m[2]) out += `<span class="tok-str">${esc(m[2])}</span>`;
+      else if (m[3]) out += `<span class="tok-cmd">${esc(m[3])}</span>`;
+      else if (m[4]) out += `<span class="tok-kw">${esc(m[4])}</span>`;
+      else if (m[5]) out += `<span class="tok-num">${esc(m[5])}</span>`;
+      else if (m[6]) out += `<span class="tok-fn">${esc(m[6])}</span>`;
+      else if (m[7]) out += `<span class="tok-typ">${esc(m[7])}</span>`;
+      last = re.lastIndex;
+      if (m[0].length === 0) {
+        re.lastIndex++;
+      }
+    }
+    if (last < src.length) out += esc(src.slice(last));
+    return out;
+  }
+
+  // Split flat-span highlighted HTML into per-line HTML strings, safely reopening multiline tokens.
+  function splitHighlightedLines(highlightedHtml) {
+    const rawLines = highlightedHtml.split("\n");
+    const out = [];
+    let openTag = "";
+    for (const ln of rawLines) {
+      let cur = openTag + ln;
+      const re = /<span class="([^"]+)">|<\/span>/g;
+      let m;
+      let nextOpen = openTag;
+      while ((m = re.exec(ln)) !== null) {
+        nextOpen = m[1] ? `<span class="${m[1]}">` : "";
+      }
+      if (nextOpen) cur += "</span>";
+      out.push(cur);
+      openTag = nextOpen;
+    }
+    return out;
+  }
+
+  function renderCodeViewer(code, langOrPath, opts = {}) {
+    const lines = String(code ?? "").split("\n");
+    if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
+    const startNum = opts.startLine || 1;
+    const nums = opts.lineNumbers || null; // optional array of explicit line number strings
+    const showNums = opts.numbered !== false;
+    const htmlLines = splitHighlightedLines(highlightCode(lines.join("\n"), langOrPath));
+    if (!showNums) {
+      return `<pre class="act-code${opts.cls ? ` ${opts.cls}` : ""}">${htmlLines.join("\n")}</pre>`;
+    }
+    const rows = htmlLines
+      .map((hl, idx) => {
+        const lnNum = nums ? nums[idx] ?? "" : String(startNum + idx);
+        return `<div class="code-row"><span class="code-ln">${esc(lnNum)}</span><span class="code-tx">${hl || " "}</span></div>`;
+      })
+      .join("");
+    return `<div class="act-code code-numbered${opts.cls ? ` ${opts.cls}` : ""}">${rows}</div>`;
+  }
+
+  function renderReadOutput(text, filePath) {
+    const lines = String(text || "").split("\n");
+    // Detect `&read` numbered lines (`12\tcode...`) vs directory listing (`dir/` / `file`).
+    const numberedCount = lines.filter((l) => /^\d+\t/.test(l)).length;
+    if (numberedCount >= Math.max(1, Math.floor(lines.length * 0.5))) {
+      const nums = [];
+      const codeLines = [];
+      for (const l of lines) {
+        const m = l.match(/^(\d+)\t(.*)$/);
+        if (m) {
+          nums.push(m[1]);
+          codeLines.push(m[2]);
+        } else {
+          nums.push("");
+          codeLines.push(l);
+        }
+      }
+      return renderCodeViewer(codeLines.join("\n"), filePath, { numbered: true, lineNumbers: nums });
+    }
+    return `<pre class="act-code">${esc(text)}</pre>`;
+  }
+
+  // ---------- Full GFM Markdown Renderer (Zero-Dependency, Safe) ----------
+
+  function sanitizeHref(url) {
+    const u = String(url || "").trim();
+    if (/^(https?:\/\/|mailto:|#|\/)/i.test(u)) return u;
+    return "";
+  }
+
+  function sanitizeImgSrc(url) {
+    const u = String(url || "").trim();
+    if (/^(https?:\/\/|data:image\/(png|jpeg|jpg|gif|webp|svg\+xml);base64,|\/)/i.test(u)) return u;
+    return "";
+  }
+
+  function splitTableRowCells(row) {
+    let s = row.trim();
+    if (s.startsWith("|")) s = s.slice(1);
+    if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
+    const out = [];
+    let cur = "";
+    let inCode = false;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (ch === "\\" && s[i + 1] === "|") {
+        cur += "|";
+        i++;
+      } else if (ch === "`") {
+        inCode = !inCode;
+        cur += ch;
+      } else if (ch === "|" && !inCode) {
+        out.push(cur.trim());
+        cur = "";
+      } else {
+        cur += ch;
+      }
+    }
+    out.push(cur.trim());
+    return out;
+  }
 
   function renderInline(text) {
-    const codes = [];
-    let s = String(text).replace(/`([^`\n]+)`/g, (_, c) => {
-      codes.push(c);
-      return `\u0000${codes.length - 1}\u0000`;
+    const slots = [];
+    const stash = (html) => {
+      slots.push(html);
+      return `\u0000${slots.length - 1}\u0000`;
+    };
+    let s = String(text ?? "");
+    // 1. Protect double-backtick and single-backtick inline code spans first
+    s = s.replace(/``([\s\S]+?)``/g, (_, c) => stash(`<code>${esc(c.trim())}</code>`));
+    s = s.replace(/`([^`\n]+)`/g, (_, c) => stash(`<code>${esc(c)}</code>`));
+    // 2. Protect backslash-escaped markdown punctuation
+    s = s.replace(/\\([\\`*_{}[\]()#+\-.!|~>])/g, (_, ch) => stash(esc(ch)));
+    // 3. Images ![alt](url)
+    s = s.replace(/!\[([^\]]*)\]\(([^)\s]+(?:\([^)\s]*\)[^)\s]*)*)(?:\s+"([^"]*)")?\)/g, (_, alt, url, title) => {
+      const safe = sanitizeImgSrc(url);
+      if (!safe) return esc(alt || url);
+      return stash(
+        `<img class="md-img" src="${esc(safe)}" alt="${esc(alt)}"${title ? ` title="${esc(title)}"` : ""} loading="lazy">`
+      );
     });
+    // 4. Links [label](url) supporting balanced parens in URLs
+    s = s.replace(/\[([^\]]+)\]\(([^)\s]+(?:\([^)\s]*\)[^)\s]*)*)(?:\s+"([^"]*)")?\)/g, (_, label, url, title) => {
+      const safe = sanitizeHref(url);
+      if (!safe) return esc(label);
+      const ext = /^https?:\/\//i.test(safe) ? ' target="_blank" rel="noopener"' : "";
+      return stash(
+        `<a href="${esc(safe)}"${ext}${title ? ` title="${esc(title)}"` : ""}>${renderInline(label)}</a>`
+      );
+    });
+    // 5. Autolinks <https://...>
+    s = s.replace(/<(https?:\/\/[^\s<>]+)>/g, (_, url) =>
+      stash(`<a href="${esc(url)}" target="_blank" rel="noopener">${esc(url)}</a>`)
+    );
+
     s = esc(s);
-    s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    // 6. Bold + Italic, Bold (** and __), Italic (* and _), Strikethrough (~~)
+    s = s.replace(/\*\*\*([^*\n]+)\*\*\*/g, "<strong><em>$1</em></strong>");
+    s = s.replace(/(^|[^\w])___([^_\n]+)___(?!\w)/g, "$1<strong><em>$2</em></strong>");
+    s = s.replace(/\*\*([^*\n]+(?:\*(?!\*)[^*\n]*)*)\*\*/g, "<strong>$1</strong>");
+    s = s.replace(/(^|[^\w])__([^_\n]+)__(?!\w)/g, "$1<strong>$2</strong>");
     s = s.replace(/(^|[^*\w])\*([^*\n]+)\*(?!\w)/g, "$1<em>$2</em>");
-    s = s.replace(/~~([^~]+)~~/g, "<del>$1</del>");
-    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
-    s = s.replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>');
-    s = s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${esc(codes[Number(i)])}</code>`);
+    s = s.replace(/(^|[^\w])_([^_\n]+)_(?!\w)/g, "$1<em>$2</em>");
+    s = s.replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
+    // 7. Bare http(s) URLs
+    s = s.replace(/(^|[\s(])(https?:\/\/[^\s<)]+[^\s<).,;:!?'"])/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>');
+    // 8. Restore stashed HTML tokens
+    s = s.replace(/\u0000(\d+)\u0000/g, (_, i) => slots[Number(i)]);
     return s;
   }
 
   function renderTable(rows) {
-    const cells = (r) => r.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
-    const head = cells(rows[0]);
-    const body = rows.slice(2).map(cells);
-    return `<div class="md-table-wrap"><table class="md-table"><thead><tr>${head.map((h) => `<th>${renderInline(h)}</th>`).join("")}</tr></thead><tbody>${body
-      .map((r) => `<tr>${r.map((c) => `<td>${renderInline(c)}</td>`).join("")}</tr>`)
-      .join("")}</tbody></table></div>`;
+    const head = splitTableRowCells(rows[0]);
+    const sep = splitTableRowCells(rows[1]);
+    const aligns = sep.map((c) => {
+      const t = c.trim();
+      const l = t.startsWith(":");
+      const r = t.endsWith(":");
+      if (l && r) return "center";
+      if (r) return "right";
+      return "left";
+    });
+    const body = rows.slice(2).map(splitTableRowCells);
+    const thHtml = head
+      .map((h, i) => `<th style="text-align:${aligns[i] || "left"}">${renderInline(h)}</th>`)
+      .join("");
+    const tbHtml = body
+      .map(
+        (r) =>
+          `<tr>${head
+            .map((_, i) => `<td style="text-align:${aligns[i] || "left"}">${renderInline(r[i] ?? "")}</td>`)
+            .join("")}</tr>`
+      )
+      .join("");
+    return `<div class="md-table-wrap"><table class="md-table"><thead><tr>${thHtml}</tr></thead><tbody>${tbHtml}</tbody></table></div>`;
   }
 
   function renderMarkdown(md) {
     if (!md) return "";
     const src = String(md).replace(/\r\n/g, "\n");
-    const parts = [];
-    const fenceRe = /```([a-zA-Z0-9_+-]*)[^\n]*\n([\s\S]*?)(?:```|$)/g;
-    let last = 0;
-    let m;
-    while ((m = fenceRe.exec(src)) !== null) {
-      if (m.index > last) parts.push({ type: "text", val: src.slice(last, m.index) });
-      parts.push({ type: "code", lang: m[1] || "text", val: m[2] });
-      last = fenceRe.lastIndex;
-      if (m[0].length === 0) break;
-    }
-    if (last < src.length) parts.push({ type: "text", val: src.slice(last) });
+    const lines = src.split("\n");
+    let html = "";
+    const listStack = []; // [{ tag: "ul"|"ol", indent: number }]
+    let para = [];
 
-    return parts
-      .map((p) => {
-        if (p.type === "code") {
-          const codeEsc = esc(p.val.replace(/\n$/, ""));
-          return `<div class="code-block-wrap"><div class="code-block-hdr"><span>${esc(p.lang)}</span><button type="button" class="chip-btn copy-code-btn">Copy</button></div><pre><code>${codeEsc}</code></pre></div>`;
-        }
-        const lines = p.val.split("\n");
-        let html = "";
-        let list = null; // "ul" | "ol"
-        let para = [];
-        const closePara = () => {
-          if (para.length) html += `<p>${para.map(renderInline).join("<br>")}</p>`;
-          para = [];
-        };
-        const closeList = () => {
-          if (list) html += `</${list}>`;
-          list = null;
-        };
-        for (let i = 0; i < lines.length; i++) {
-          const line = lines[i];
-          if (/^\s*\|.*\|\s*$/.test(line) && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}/.test(lines[i + 1])) {
-            closePara();
-            closeList();
-            const rows = [line, lines[i + 1]];
-            i += 2;
-            while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) rows.push(lines[i++]);
-            i--;
-            html += renderTable(rows);
-            continue;
-          }
-          const h = line.match(/^(#{1,4})\s+(.*)$/);
-          if (h) {
-            closePara();
-            closeList();
-            html += `<h${h[1].length}>${renderInline(h[2])}</h${h[1].length}>`;
-            continue;
-          }
-          if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) {
-            closePara();
-            closeList();
-            html += "<hr>";
-            continue;
-          }
-          const ul = line.match(/^\s*[-*+]\s+(.*)$/);
-          const ol = !ul && line.match(/^\s*\d+[.)]\s+(.*)$/);
-          if (ul || ol) {
-            closePara();
-            const want = ul ? "ul" : "ol";
-            if (list !== want) {
-              closeList();
-              html += `<${want}>`;
-              list = want;
-            }
-            let item = (ul || ol)[1];
-            const task = item.match(/^\[([ xX])\]\s+(.*)$/);
-            if (task) {
-              item = `<span class="md-task ${task[1] === " " ? "" : "done"}">${task[1] === " " ? "○" : "✓"}</span> ${renderInline(task[2])}`;
-              html += `<li class="task">${item}</li>`;
-            } else {
-              html += `<li>${renderInline(item)}</li>`;
-            }
-            continue;
-          }
-          const bq = line.match(/^>\s?(.*)$/);
-          if (bq) {
-            closePara();
-            closeList();
-            html += `<blockquote>${renderInline(bq[1])}</blockquote>`;
-            continue;
-          }
-          if (!line.trim()) {
-            closePara();
-            closeList();
-            continue;
-          }
-          closeList();
-          para.push(line);
-        }
+    const closePara = () => {
+      if (para.length) html += `<p>${para.map(renderInline).join("<br>")}</p>`;
+      para = [];
+    };
+    const closeListsTo = (minIndent = -1) => {
+      while (listStack.length && listStack[listStack.length - 1].indent > minIndent) {
+        html += `</${listStack.pop().tag}>`;
+      }
+    };
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+
+      // Fenced code blocks (``` or ~~~)
+      const fenceOpen = line.match(/^\s{0,3}(`{3,}|~{3,})([^\n]*)$/);
+      if (fenceOpen) {
         closePara();
-        closeList();
-        return html;
-      })
-      .join("");
+        closeListsTo(-1);
+        const fence = fenceOpen[1];
+        const fenceCh = fence[0];
+        const fenceLen = fence.length;
+        const lang = (fenceOpen[2] || "").trim().split(/\s+/)[0] || "text";
+        const codeLines = [];
+        i++;
+        const closeRe = new RegExp(`^\\s{0,3}${fenceCh}{${fenceLen},}\\s*$`);
+        while (i < lines.length && !closeRe.test(lines[i])) {
+          codeLines.push(lines[i++]);
+        }
+        const rawCode = codeLines.join("\n");
+        const hiCode = highlightCode(rawCode, lang);
+        html += `<div class="code-block-wrap"><div class="code-block-hdr"><span>${esc(lang)}</span><button type="button" class="chip-btn copy-code-btn">Copy</button></div><pre><code>${hiCode}</code></pre></div>`;
+        continue;
+      }
+
+      // GFM Pipe tables
+      if (
+        line.includes("|") &&
+        i + 1 < lines.length &&
+        /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(lines[i + 1]) &&
+        lines[i + 1].includes("|")
+      ) {
+        closePara();
+        closeListsTo(-1);
+        const rows = [line, lines[i + 1]];
+        i += 2;
+        while (i < lines.length && lines[i].trim() && lines[i].includes("|")) rows.push(lines[i++]);
+        i--;
+        html += renderTable(rows);
+        continue;
+      }
+
+      // Headings (# through ######)
+      const h = line.match(/^\s{0,3}(#{1,6})\s+(.*?)(?:\s+#+\s*)?$/);
+      if (h) {
+        closePara();
+        closeListsTo(-1);
+        const lvl = h[1].length;
+        html += `<h${lvl}>${renderInline(h[2])}</h${lvl}>`;
+        continue;
+      }
+
+      // Horizontal rules
+      if (/^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(line)) {
+        closePara();
+        closeListsTo(-1);
+        html += "<hr>";
+        continue;
+      }
+
+      // Multi-line / nested blockquotes (recursive Markdown!)
+      if (/^\s{0,3}>\s?/.test(line)) {
+        closePara();
+        closeListsTo(-1);
+        const bqLines = [];
+        while (i < lines.length && /^\s{0,3}>\s?/.test(lines[i])) {
+          bqLines.push(lines[i++].replace(/^\s{0,3}>\s?/, ""));
+        }
+        i--;
+        html += `<blockquote>${renderMarkdown(bqLines.join("\n"))}</blockquote>`;
+        continue;
+      }
+
+      // Nested unordered / ordered / task lists
+      const lm = line.match(/^(\s*)(?:([-*+])|(\d+)[.)])\s+(.*)$/);
+      if (lm) {
+        closePara();
+        const indent = lm[1].replace(/\t/g, "  ").length;
+        const want = lm[2] ? "ul" : "ol";
+        while (listStack.length && listStack[listStack.length - 1].indent > indent) {
+          html += `</${listStack.pop().tag}>`;
+        }
+        if (
+          !listStack.length ||
+          listStack[listStack.length - 1].indent < indent ||
+          listStack[listStack.length - 1].tag !== want
+        ) {
+          if (listStack.length && listStack[listStack.length - 1].indent === indent) {
+            html += `</${listStack.pop().tag}>`;
+          }
+          const startAttr = want === "ol" && lm[3] && lm[3] !== "1" ? ` start="${Number(lm[3])}"` : "";
+          html += `<${want}${startAttr}>`;
+          listStack.push({ tag: want, indent });
+        }
+        const itemRaw = lm[4];
+        const task = itemRaw.match(/^\[([ xX~])\]\s+(.*)$/);
+        if (task) {
+          const ch = task[1];
+          const cls = ch === " " ? "" : ch === "~" ? "wip" : "done";
+          const sym = ch === " " ? "○" : ch === "~" ? "◐" : "✓";
+          html += `<li class="task"><span class="md-task ${cls}">${sym}</span> ${renderInline(task[2])}</li>`;
+        } else {
+          html += `<li>${renderInline(itemRaw)}</li>`;
+        }
+        continue;
+      }
+
+      if (!line.trim()) {
+        closePara();
+        closeListsTo(-1);
+        continue;
+      }
+      closeListsTo(-1);
+      para.push(line);
+    }
+
+    closePara();
+    closeListsTo(-1);
+    return html;
   }
 
   // ---------- Themes ----------
@@ -440,6 +806,14 @@
 
   // ---------- Sessions & Navigation ----------
 
+  function applySidebarCollapsed() {
+    const shell = $("app");
+    if (!shell) return;
+    shell.classList.toggle("sidebar-collapsed", !!state.sidebarCollapsed);
+    const btn = $("btn-sidebar-collapse");
+    if (btn) btn.title = state.sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar";
+  }
+
   function setSidebarOpen(open) {
     $("sidebar").classList.toggle("open", open);
     const bd = $("sidebar-backdrop");
@@ -483,7 +857,8 @@
       .map((s) => {
         const title = s.title || `Session #${s.id}`;
         return `
-          <div class="session-row ${s.active ? "active" : ""}" data-sid="${s.id}">
+          <div class="session-row ${s.active ? "active" : ""}" data-sid="${s.id}" title="${esc(title)} (#${s.id})">
+            <span class="session-rail-id">#${s.id}</span>
             <div class="session-info">
               <span class="session-title">${esc(title)}</span>
               <span class="session-meta">#${s.id} &middot; ${s.turns} turn${s.turns === 1 ? "" : "s"}</span>
@@ -842,25 +1217,32 @@
     return entries;
   }
 
-  function renderDiffLines(text) {
+  function renderDiffLines(text, defaultPath = "") {
+    let curPath = defaultPath;
     return String(text || "")
       .split("\n")
       .map((ln) => {
-        const cls =
-          ln.startsWith("+") && !ln.startsWith("+++")
-            ? "diff-add"
-            : ln.startsWith("-") && !ln.startsWith("---")
-            ? "diff-del"
-            : ln.startsWith("@@") || ln.startsWith("diff ")
-            ? "diff-hunk"
-            : "";
-        return `<div class="diff-line ${cls}">${esc(ln)}</div>`;
+        const dm = ln.match(/^diff --git a\/.+ b\/(.+)$/) || ln.match(/^\+\+\+ (?:b\/)?(.+)$/);
+        if (dm) curPath = dm[1];
+        const isAdd = ln.startsWith("+") && !ln.startsWith("+++");
+        const isDel = ln.startsWith("-") && !ln.startsWith("---");
+        const isHunk = ln.startsWith("@@") || ln.startsWith("diff ") || ln.startsWith("+++") || ln.startsWith("---");
+        const cls = isAdd ? "diff-add" : isDel ? "diff-del" : isHunk ? "diff-hunk" : "";
+        if (isAdd || isDel) {
+          const sign = ln[0];
+          const codeHtml = highlightCode(ln.slice(1), curPath);
+          return `<div class="diff-line ${cls}"><span class="diff-sign">${sign}</span>${codeHtml}</div>`;
+        }
+        if (isHunk) {
+          return `<div class="diff-line ${cls}">${esc(ln)}</div>`;
+        }
+        return `<div class="diff-line">${ln.startsWith(" ") ? " " + highlightCode(ln.slice(1), curPath) : highlightCode(ln, curPath)}</div>`;
       })
       .join("");
   }
 
-  function renderEditBody(body) {
-    // Parse &search / &replace pairs into a clean diff preview.
+  function renderEditBody(body, filePath = "") {
+    // Parse &search / &replace pairs into a clean syntax-highlighted diff preview.
     const lines = String(body || "").split("\n");
     let mode = "";
     const out = [];
@@ -873,9 +1255,10 @@
         mode = "add";
         continue;
       }
-      if (mode === "del") out.push(`<div class="diff-line diff-del">- ${esc(ln)}</div>`);
-      else if (mode === "add") out.push(`<div class="diff-line diff-add">+ ${esc(ln)}</div>`);
-      else out.push(`<div class="diff-line">${esc(ln)}</div>`);
+      const hi = highlightCode(ln, filePath);
+      if (mode === "del") out.push(`<div class="diff-line diff-del"><span class="diff-sign">-</span> ${hi}</div>`);
+      else if (mode === "add") out.push(`<div class="diff-line diff-add"><span class="diff-sign">+</span> ${hi}</div>`);
+      else out.push(`<div class="diff-line">${hi}</div>`);
     }
     return `<div class="act-diff">${out.join("")}</div>`;
   }
@@ -931,6 +1314,10 @@
           let badge = "";
           if (isErr) {
             badge = `<span class="step-meta err">error</span>`;
+          } else if (cmdName === "&fetch") {
+            const hm = resHead.match(/HTTP\s+(\d+)/);
+            const rawTag = /\braw\b/.test(cmdArg) || !cmdBody.trim() ? " · raw" : " · aux reader";
+            badge = `<span class="step-meta">${hm ? `HTTP ${esc(hm[1])}` : "ok"}${rawTag}</span>`;
           } else if (cmdName === "&bash" || cmdName === "&bg") {
             const em = resHead.match(/exit\s+(-?\d+)(?:\s+\(([^)]+)\))?/);
             if (em) {
@@ -946,14 +1333,15 @@
           }
 
           // Assemble inner body (command input + output)
+          const filePathArg = (cmdArg.split(/\s+/)[0] || "").replace(/^["']|["']$/g, "");
           let inner = "";
           if (cmdName === "&edit" && cmdBody) {
-            inner += renderEditBody(cmdBody);
+            inner += renderEditBody(cmdBody, filePathArg);
           } else if (cmdName === "&patch" && cmdBody) {
-            inner += `<div class="act-diff">${renderDiffLines(cmdBody)}</div>`;
+            inner += `<div class="act-diff">${renderDiffLines(cmdBody, filePathArg)}</div>`;
           } else if (cmdName === "&bash" || cmdName === "&bg") {
             if (cmdBody) {
-              inner += `<pre class="act-code cmd-in">${esc(cmdBody)}</pre>`;
+              inner += `<pre class="act-code cmd-in">${highlightCode(cmdBody, "bash")}</pre>`;
             }
             if (resRest) {
               const trimmed = resRest.length > 16000 ? resRest.slice(0, 16000) + "\n… (truncated)" : resRest;
@@ -965,11 +1353,12 @@
             if (cmdBody) {
               const lc = countLines(cmdBody);
               const trimmed = cmdBody.length > 20000 ? cmdBody.slice(0, 20000) + "\n… (truncated)" : cmdBody;
+              const codeHtml = renderCodeViewer(trimmed, filePathArg, { numbered: true });
               if (lc > 10) {
                 const openCode = state.openKeys.has(`${cmdKey}-code`);
-                inner += `<details class="act-fold" data-key="${cmdKey}-code"${openCode ? " open" : ""}><summary><span>${esc(resHead || "File content")}</span><span class="muted-text">${lc} lines</span></summary><pre class="act-code">${esc(trimmed)}</pre></details>`;
+                inner += `<details class="act-fold" data-key="${cmdKey}-code"${openCode ? " open" : ""}><summary><span>${esc(resHead || "File content")}</span><span class="muted-text">${lc} lines</span></summary>${codeHtml}</details>`;
               } else {
-                inner += `<pre class="act-code">${esc(trimmed)}</pre>`;
+                inner += codeHtml;
               }
             }
             if (isErr && resBody) inner += `<pre class="act-code is-err">${esc(resBody)}</pre>`;
@@ -979,8 +1368,8 @@
               const trimmed = resRest.length > 20000 ? resRest.slice(0, 20000) + "\n… (truncated)" : resRest;
               const isDiff = /\.diff lines=|\.patch lines=/.test(resHead);
               const bodyHtml = isDiff
-                ? `<div class="act-diff">${renderDiffLines(trimmed)}</div>`
-                : `<pre class="act-code">${esc(trimmed)}</pre>`;
+                ? `<div class="act-diff">${renderDiffLines(trimmed, filePathArg)}</div>`
+                : renderReadOutput(trimmed, filePathArg);
               if (lc > 10) {
                 const openCode = state.openKeys.has(`${cmdKey}-out`);
                 inner += `<details class="act-fold" data-key="${cmdKey}-out"${openCode ? " open" : ""}><summary><span>${esc(resHead)}</span><span class="muted-text">${lc} lines</span></summary>${bodyHtml}</details>`;
@@ -989,6 +1378,32 @@
               }
             } else if (resHead) {
               inner += `<div class="act-note${isErr ? " is-err" : ""}">${esc(resHead)}</div>`;
+            }
+          } else if (cmdName === "&fetch" || cmdName === "&digest") {
+            if (cmdBody && cmdBody.trim()) {
+              const qLbl =
+                cmdName === "&fetch"
+                  ? "Extract prompt → auxiliary reader LLM (keeps main context compact)"
+                  : "Digest question → auxiliary reader LLM";
+              inner += `<div class="act-sublabel">${qLbl}</div><div class="act-query">${esc(cmdBody.trim().slice(0, 4000))}</div>`;
+            }
+            if (isErr && resBody) {
+              inner += `<pre class="act-code is-err">${esc(resBody)}</pre>`;
+            } else if (resRest) {
+              const lc = countLines(resRest);
+              const trimmed = resRest.length > 16000 ? resRest.slice(0, 16000) + "\n… (truncated)" : resRest;
+              const looksRaw = /\braw\b/.test(cmdArg) || !cmdBody.trim();
+              const outEl = looksRaw
+                ? `<pre class="act-code">${esc(trimmed)}</pre>`
+                : `<div class="act-md msg-body">${renderMarkdown(trimmed)}</div>`;
+              if (lc > 10) {
+                const openCode = state.openKeys.has(`${cmdKey}-out`);
+                inner += `<details class="act-fold" data-key="${cmdKey}-out"${openCode ? " open" : ""}><summary><span>${esc(looksRaw ? "Raw response" : "Extracted response")}</span><span class="muted-text">${lc} lines</span></summary>${outEl}</details>`;
+              } else {
+                inner += outEl;
+              }
+            } else if (resHead) {
+              inner += `<div class="act-note">${esc(resHead)}</div>`;
             }
           } else {
             if (cmdBody) {
@@ -1006,7 +1421,7 @@
             }
           }
           if (diffEv && diffEv.body) {
-            inner += `<div class="act-diff">${renderDiffLines(diffEv.body)}</div>`;
+            inner += `<div class="act-diff">${renderDiffLines(diffEv.body, filePathArg)}</div>`;
           }
 
           html.push(`
@@ -1029,13 +1444,17 @@
           const nl = body.indexOf("\n");
           const head = nl >= 0 ? body.slice(0, nl) : body;
           const rest = nl >= 0 ? body.slice(nl + 1) : "";
+          const fallbackBodyHtml =
+            !isErr && head.startsWith("read ") && rest
+              ? renderReadOutput(rest.slice(0, 12000), extractTokenAfter(head, "read "))
+              : `<pre class="act-code${isErr ? " is-err" : ""}">${esc(rest.slice(0, 12000))}</pre>`;
           html.push(`
             <div class="act-cmd">
               <div class="act-cmd-head">
                 <span class="step-dot ${isErr ? "err" : "ok"}"></span>
                 <span class="act-cmd-arg">${esc(head)}</span>
               </div>
-              ${rest ? `<div class="act-cmd-body"><pre class="act-code${isErr ? " is-err" : ""}">${esc(rest.slice(0, 12000))}</pre></div>` : ""}
+              ${rest ? `<div class="act-cmd-body">${fallbackBodyHtml}</div>` : ""}
             </div>`);
         }
       }
@@ -1347,13 +1766,25 @@
         ? `<span class="step-meta">${lines} line${lines === 1 ? "" : "s"}</span>`
         : "";
     const head = `<span class="step-dot ${st}"></span><span class="act-cmd-verb">&amp;${esc(t.name)}</span>${t.argument ? `<span class="act-cmd-arg" title="${esc(t.argument)}">${esc(t.argument)}</span>` : ""}${meta}`;
-    if (!out) {
+    const isAuxReader = t.name === "fetch" || t.name === "digest";
+    const bodyNote =
+      isAuxReader && t.body && t.body.trim()
+        ? `<div class="act-sublabel">${t.name === "fetch" ? "Extract prompt → auxiliary reader LLM" : "Digest question → auxiliary reader LLM"}</div><div class="act-query">${esc(t.body.trim().slice(0, 1000))}</div>`
+        : "";
+    if (!out && !bodyNote) {
       return `<div class="act-cmd live"><div class="act-cmd-head">${head}</div></div>`;
     }
+    const outHtml = out
+      ? t.name === "read" && st !== "err"
+        ? renderReadOutput(out.slice(0, 12000), (t.argument || "").split(/\s+/)[0])
+        : isAuxReader && st !== "err"
+        ? `<div class="act-md msg-body">${renderMarkdown(out.slice(0, 12000))}</div>`
+        : `<pre class="act-code${st === "err" ? " is-err" : ""}">${esc(out.slice(0, 12000))}</pre>`
+      : "";
     return `
       <details class="act-cmd live" data-key="${key}"${open ? " open" : ""}>
         <summary class="act-cmd-head">${head}<span class="chev" aria-hidden="true"></span></summary>
-        <div class="act-cmd-body"><pre class="act-code${st === "err" ? " is-err" : ""}">${esc(out.slice(0, 12000))}</pre></div>
+        <div class="act-cmd-body">${bodyNote}${outHtml}</div>
       </details>`;
   }
 
@@ -1458,34 +1889,71 @@
       return;
     }
     banner.hidden = false;
+    const isMulti = /\s\[multi\]\s*$/i.test(ask.question) || /\smulti\s*$/i.test(ask.question);
+    const cleanQ = ask.question.replace(/\s+\[?multi\]?\s*$/i, "");
     const opts = (ask.body || "")
       .split("\n")
       .map((l) => l.trim())
       .filter(Boolean);
+    const selected = new Set();
     banner.innerHTML = `
-      <div><strong>Agent Question:</strong> ${esc(ask.question)}</div>
+      <div class="ask-hdr-row">
+        <strong>Agent Question:</strong> ${esc(cleanQ)}
+        ${isMulti ? `<span class="muted-text"> (select one or more)</span>` : ""}
+      </div>
       <div class="ask-options">
         ${opts
           .map((line) => {
             const [lbl, desc] = line.split("|").map((x) => x.trim());
-            return `<button type="button" class="ask-opt-btn" data-ans="${esc(lbl)}"><strong>${esc(lbl)}</strong>${desc ? ` <span class="muted-text">— ${esc(desc)}</span>` : ""}</button>`;
+            return `<button type="button" class="ask-opt-btn" data-ans="${esc(lbl)}">${isMulti ? `<span class="ask-chk" aria-hidden="true">○</span> ` : ""}<strong>${esc(lbl)}</strong>${desc ? ` <span class="muted-text">— ${esc(desc)}</span>` : ""}</button>`;
           })
           .join("")}
+      </div>
+      <div class="ask-foot-row">
+        <span class="muted-text">You can also reply with custom text in the composer below.</span>
+        ${isMulti ? `<button type="button" class="btn-primary ask-submit-multi" disabled>Submit selection</button>` : ""}
       </div>`;
+
+    const submitAnswer = async (ans) => {
+      try {
+        await api(`/api/sessions/${state.activeSession.id}/ask`, {
+          method: "POST",
+          body: { answer: ans },
+        });
+        banner.hidden = true;
+        updateBusyUI(true, "Resuming after answer...");
+      } catch (e) {
+        toast(e.message, "err");
+      }
+    };
+
+    const submitMultiBtn = banner.querySelector(".ask-submit-multi");
     banner.querySelectorAll(".ask-opt-btn").forEach((b) => {
-      b.addEventListener("click", async () => {
-        try {
-          await api(`/api/sessions/${state.activeSession.id}/ask`, {
-            method: "POST",
-            body: { answer: b.dataset.ans },
-          });
-          banner.hidden = true;
-          updateBusyUI(true, "Resuming after answer...");
-        } catch (e) {
-          toast(e.message, "err");
+      b.addEventListener("click", () => {
+        const val = b.dataset.ans;
+        if (!isMulti) {
+          submitAnswer(val);
+          return;
         }
+        if (selected.has(val)) {
+          selected.delete(val);
+          b.classList.remove("selected");
+          const chk = b.querySelector(".ask-chk");
+          if (chk) chk.textContent = "○";
+        } else {
+          selected.add(val);
+          b.classList.add("selected");
+          const chk = b.querySelector(".ask-chk");
+          if (chk) chk.textContent = "✓";
+        }
+        if (submitMultiBtn) submitMultiBtn.disabled = selected.size === 0;
       });
     });
+    if (submitMultiBtn) {
+      submitMultiBtn.addEventListener("click", () => {
+        if (selected.size > 0) submitAnswer(Array.from(selected).join(", "));
+      });
+    }
   }
 
   function scrollChatBottom(force = false) {
@@ -1654,19 +2122,7 @@
         el.innerHTML = `<p class="muted-text">Working tree clean (or not a git repository).</p>`;
         return;
       }
-      const lines = (res.diff || res.status || "").split("\n");
-      el.innerHTML = `<div class="diff-view">${lines
-        .map((ln) => {
-          const cls = ln.startsWith("+") && !ln.startsWith("+++")
-            ? "diff-add"
-            : ln.startsWith("-") && !ln.startsWith("---")
-            ? "diff-del"
-            : ln.startsWith("@@") || ln.startsWith("diff ")
-            ? "diff-hunk"
-            : "";
-          return `<div class="diff-line ${cls}">${esc(ln)}</div>`;
-        })
-        .join("")}</div>`;
+      el.innerHTML = `<div class="diff-view">${renderDiffLines(res.diff || res.status || "")}</div>`;
     } catch (e) {
       $("diff-content").innerHTML = `<p class="muted-text">${esc(e.message)}</p>`;
     }
@@ -2771,7 +3227,9 @@ header = true
 body = true
 webhook = http://127.0.0.1:9000/ops/notify`,
     };
-    $("api-snippet-code").textContent = snippets[state.snippetTab] || snippets.curl;
+    const snipLangMap = { curl: "bash", python: "py", js: "js", stdio: "json", pack: "ini" };
+    const snipRaw = snippets[state.snippetTab] || snippets.curl;
+    $("api-snippet-code").innerHTML = highlightCode(snipRaw, snipLangMap[state.snippetTab] || "bash");
     renderPlaygroundPacks();
   }
 
@@ -2811,7 +3269,11 @@ webhook = http://127.0.0.1:9000/ops/notify`,
   async function refreshStatus() {
     const st = await api("/api/status");
     state.status = st;
-    $("brand-ver").textContent = `v${st.version}`;
+    if (!state.bootId && st.boot_id) state.bootId = st.boot_id;
+    const verBtn = $("brand-ver");
+    if (verBtn && !verBtn.classList.contains("has-update")) {
+      verBtn.textContent = `v${st.version}`;
+    }
     $("workspace-path").textContent = shortPath(st.root || ".", 26);
     $("workspace-pill").title = st.root || ".";
     $("topbar-effort").value = st.effort || "low";
@@ -2870,6 +3332,148 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     await loadSession(sessRes.active_id || (state.sessions[0] && state.sessions[0].id) || 1);
   }
 
+  // ---------- Auto-Update & Seamless Page Reload ----------
+
+  function waitForServerRestartAndReload(prevBootId, prevVersion) {
+    if (state.restartingForUpdate) return;
+    state.restartingForUpdate = true;
+    const fill = $("update-progress-fill");
+    const txt = $("update-progress-text");
+    if (fill) fill.style.width = "100%";
+    if (txt) txt.textContent = "Restarting Colosseum… Page will reload automatically.";
+
+    let attempts = 0;
+    const poll = async () => {
+      attempts++;
+      try {
+        const res = await fetch("/api/status", { cache: "no-store" });
+        if (res.ok) {
+          const data = await res.json();
+          if (
+            (data.boot_id && prevBootId && data.boot_id !== prevBootId) ||
+            (data.version && prevVersion && data.version !== prevVersion)
+          ) {
+            if (txt) txt.textContent = `Updated to v${data.version} — reloading…`;
+            setTimeout(() => window.location.reload(), 250);
+            return;
+          }
+        }
+      } catch (_) {
+        // Expected while old process exits and new binary binds the port.
+      }
+      if (attempts < 120) {
+        setTimeout(poll, 500);
+      } else {
+        state.restartingForUpdate = false;
+        if (txt) txt.textContent = "Server is taking longer than expected — click reload manually.";
+      }
+    };
+    setTimeout(poll, 800);
+  }
+
+  function renderUpdateUI(u, forceOpen = false) {
+    if (!u) return;
+    state.updateInfo = u;
+    const verBtn = $("brand-ver");
+    if (verBtn) {
+      if (u.state === "available" && u.latest_version) {
+        verBtn.classList.add("has-update");
+        verBtn.textContent = `↑ v${u.latest_version}`;
+        verBtn.title = `Update available: v${u.latest_version} — click to update`;
+      } else {
+        verBtn.classList.remove("has-update");
+        verBtn.textContent = `v${u.current_version || (state.status && state.status.version) || ""}`;
+        verBtn.title = "Check for updates";
+      }
+    }
+
+    const modal = $("update-modal");
+    if (!modal) return;
+    const inProgress = ["downloading", "verifying", "installing", "restarting"].includes(u.state);
+    if (forceOpen || (u.state === "available" && !u.dismissed && !state.updateModalShown)) {
+      state.updateModalShown = true;
+      modal.hidden = false;
+    }
+
+    const titleEl = $("update-modal-title");
+    const verBar = $("update-version-bar");
+    const curEl = $("update-ver-cur");
+    const newEl = $("update-ver-new");
+    const linkEl = $("update-release-link");
+    const progWrap = $("update-progress-wrap");
+    const progFill = $("update-progress-fill");
+    const progText = $("update-progress-text");
+    const notesEl = $("update-notes");
+    const btnApply = $("btn-update-apply");
+    const btnLater = $("btn-update-later");
+    const btnCheck = $("btn-update-check");
+
+    if (curEl) curEl.textContent = `v${u.current_version || ""}`;
+    if (newEl) newEl.textContent = u.latest_version ? `v${u.latest_version}` : "latest";
+    if (linkEl) {
+      linkEl.href = u.release_url || "https://github.com/pka-human/Colosseum/releases";
+      linkEl.hidden = !u.release_url;
+    }
+
+    if (u.state === "available" || inProgress) {
+      titleEl.textContent = inProgress ? "Updating Colosseum…" : "New Version Available";
+      verBar.hidden = false;
+      progWrap.hidden = !inProgress;
+      if (inProgress) {
+        progFill.style.width = `${Math.max(5, Math.min(100, u.progress_pct || 0))}%`;
+        progText.textContent = u.message || "Updating…";
+      }
+      notesEl.innerHTML = u.release_notes
+        ? renderMarkdown(u.release_notes)
+        : `<p class="muted-text">Colosseum v${esc(u.latest_version || "")} is ready to download and install.</p>`;
+      btnApply.hidden = false;
+      btnApply.disabled = inProgress || !u.can_auto_update;
+      btnApply.textContent = inProgress ? "Updating…" : "Update & Restart";
+      btnLater.hidden = inProgress;
+      btnLater.textContent = "Not now";
+      btnCheck.hidden = true;
+      if (u.state === "restarting") {
+        waitForServerRestartAndReload(state.bootId, u.current_version);
+      }
+    } else if (u.state === "checking") {
+      titleEl.textContent = "Checking for Updates…";
+      verBar.hidden = true;
+      progWrap.hidden = false;
+      progFill.style.width = "35%";
+      progText.textContent = "Querying GitHub Releases…";
+      notesEl.innerHTML = `<p class="muted-text">Checking for newer releases of Colosseum.</p>`;
+      btnApply.hidden = true;
+      btnLater.hidden = false;
+      btnLater.textContent = "Close";
+      btnCheck.hidden = true;
+    } else if (u.state === "up_to_date") {
+      titleEl.textContent = "Colosseum is Up to Date";
+      verBar.hidden = true;
+      progWrap.hidden = true;
+      notesEl.innerHTML = `<p>You are running the latest version (<strong>v${esc(u.current_version || "")}</strong>).</p>`;
+      btnApply.hidden = true;
+      btnLater.hidden = false;
+      btnLater.textContent = "Close";
+      btnCheck.hidden = false;
+    } else if (u.state === "error") {
+      titleEl.textContent = "Update Check Failed";
+      verBar.hidden = true;
+      progWrap.hidden = true;
+      notesEl.innerHTML = `<p style="color:var(--removed)">${esc(u.message || "Could not check for updates.")}</p>`;
+      btnApply.hidden = true;
+      btnLater.hidden = false;
+      btnLater.textContent = "Close";
+      btnCheck.hidden = false;
+    }
+  }
+
+  async function loadUpdateStatus(forceOpen = false) {
+    try {
+      const u = await api("/api/update");
+      renderUpdateUI(u, forceOpen);
+    } catch (_) {}
+  }
+
   function connectSSE() {
     if (state.sse) state.sse.close();
     const es = new EventSource("/api/events");
@@ -2923,7 +3527,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     });
     es.addEventListener("tool_start", (e) => {
       const d = JSON.parse(e.data);
-      state.liveTools.push({ name: d.name, argument: d.argument, kind: "", output: "" });
+      state.liveTools.push({ name: d.name, argument: d.argument, body: d.body || "", kind: "", output: "" });
       renderLiveRegion();
     });
     es.addEventListener("tool_result", (e) => {
@@ -2951,6 +3555,12 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       state.mcpToolsCache.clear();
       await refreshAll();
     });
+    es.addEventListener("update", (e) => {
+      try {
+        const u = JSON.parse(e.data);
+        renderUpdateUI(u, false);
+      } catch (_) {}
+    });
     es.addEventListener("done", async (e) => {
       const d = JSON.parse(e.data);
       state.streamSay = "";
@@ -2977,6 +3587,59 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     $("btn-sidebar-toggle").addEventListener("click", () =>
       setSidebarOpen(!$("sidebar").classList.contains("open"))
     );
+    $("btn-sidebar-collapse").addEventListener("click", () => {
+      state.sidebarCollapsed = !state.sidebarCollapsed;
+      localStorage.setItem("colo.sidebarCollapsed", state.sidebarCollapsed ? "1" : "0");
+      applySidebarCollapsed();
+    });
+    applySidebarCollapsed();
+
+    // Update modal & version badge interactions
+    $("brand-ver").addEventListener("click", async () => {
+      if (state.updateInfo && state.updateInfo.state === "available") {
+        renderUpdateUI(state.updateInfo, true);
+      } else {
+        $("update-modal").hidden = false;
+        try {
+          await api("/api/update/check", { method: "POST" });
+          await loadUpdateStatus(true);
+        } catch (e) {
+          toast(e.message, "err");
+        }
+      }
+    });
+    const dismissUpdateModal = async () => {
+      if (state.updateInfo && ["downloading", "verifying", "installing", "restarting"].includes(state.updateInfo.state)) {
+        return;
+      }
+      $("update-modal").hidden = true;
+      if (state.updateInfo && state.updateInfo.state === "available") {
+        try {
+          await api("/api/update/dismiss", { method: "POST" });
+          state.updateInfo.dismissed = true;
+        } catch (_) {}
+      }
+    };
+    $("update-modal-close").addEventListener("click", dismissUpdateModal);
+    $("btn-update-later").addEventListener("click", dismissUpdateModal);
+    $("btn-update-check").addEventListener("click", async () => {
+      try {
+        await api("/api/update/check", { method: "POST" });
+        await loadUpdateStatus(true);
+      } catch (e) {
+        toast(e.message, "err");
+      }
+    });
+    $("btn-update-apply").addEventListener("click", async () => {
+      try {
+        $("btn-update-apply").disabled = true;
+        await api("/api/update/apply", { method: "POST" });
+        await loadUpdateStatus(true);
+      } catch (e) {
+        $("btn-update-apply").disabled = false;
+        toast(e.message, "err");
+      }
+    });
     $("sidebar-backdrop").addEventListener("click", () => setSidebarOpen(false));
     $("btn-inspector-toggle").addEventListener("click", () => {
       const insp = $("inspector");
@@ -3723,7 +4386,10 @@ webhook = http://127.0.0.1:9000/ops/notify`,
   // Boot
   initEvents();
   refreshAll()
-    .then(() => connectSSE())
+    .then(() => {
+      connectSSE();
+      loadUpdateStatus(false);
+    })
     .catch((e) => {
       $("conn-dot").classList.add("offline");
       toast(`Failed to load workspace: ${e.message}`, "err");

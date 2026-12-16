@@ -945,13 +945,13 @@ def keyboard_only_workflow(exe, root, env):
         os.write(master, b'\x1b[F')  # End -> back to bottom
         until('KBD_BOT_24')
 
-        # 2. Open /help and dismiss with Enter (no mouse, no Esc needed!)
+        # 2. Open /help modal, scroll, and close with Esc
         os.write(master, b'/help\r')
-        until('Controls & Commands')
-        until('Esc or click to close')
+        until('Help · Controls')
+        until('Esc close')
         until('\x1b[?2026l')
         pending.clear()
-        os.write(master, b'\r')
+        os.write(master, b'\x1b')
         until('\x1b[?2026l')
 
         # 3. Full keyboard /connect -> Alt+2 (Anthropic) -> Alt+3 (Google) -> Shift+Tab -> Ctrl+C -> localhost -> /model
@@ -1347,7 +1347,8 @@ def main():
         subprocess.run(['git', 'init', '-q', root], check=True)
         subprocess.run(['git', '-C', root, 'add', '-f', 'example.txt', '.env'], check=True)
         env = {**os.environ, 'TERM': 'xterm-256color', 'XDG_STATE_HOME': tmp,
-               'XDG_CONFIG_HOME': tmp, 'COLOSSEUM_NO_HOST_CLIPBOARD': '1'}
+               'XDG_CONFIG_HOME': tmp, 'COLOSSEUM_NO_HOST_CLIPBOARD': '1',
+               'COLOSSEUM_NO_UPDATE_CHECK': '1'}
         for k in ('COLOSSEUM_REDUCED_MOTION', 'COLOSSEUM_BASE_URL', 'OPENAI_BASE_URL',
                   'COLOSSEUM_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL',
                   'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GEMINI_BASE_URL', 'GOOGLE_BASE_URL',
