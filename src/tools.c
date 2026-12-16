@@ -1,6 +1,8 @@
 #include "tools.h"
 #include "config.h"
 #include "llm.h"
+#include "lua_pack.h"
+#include "mcp.h"
 #include <curl/curl.h>
 #include <dirent.h>
 #include <errno.h>
@@ -179,30 +181,34 @@ void tool_image_free(gpointer data) {
     g_free(img);
 }
 
-ToolContext *tool_context_new(int root_fd, const char *root_path) {
-    ToolContext *tc = g_new0(ToolContext, 1);
-    tc->root_fd = root_fd;
-    tc->root_path = g_strdup(root_path ? root_path : ".");
+static char *normalize_tool_root_path(const char *root_path) {
+    char *out = g_strdup(root_path ? root_path : ".");
 #ifdef _WIN32
-    for (char *p = tc->root_path; *p; p++) {
+    for (char *p = out; *p; p++) {
         if (*p == '\\') {
             *p = '/';
         }
     }
-    if (tc->root_path[0] == '/' && g_ascii_isalpha(tc->root_path[1]) &&
-        (tc->root_path[2] == '/' || tc->root_path[2] == '\0')) {
-        char *conv = g_strdup_printf("%c:%s", g_ascii_toupper(tc->root_path[1]),
-                                     tc->root_path[2] ? tc->root_path + 2 : "/");
-        g_free(tc->root_path);
-        tc->root_path = conv;
-    } else if (g_ascii_isalpha(tc->root_path[0]) && tc->root_path[1] == ':') {
-        tc->root_path[0] = (char)g_ascii_toupper(tc->root_path[0]);
+    if (out[0] == '/' && g_ascii_isalpha(out[1]) && (out[2] == '/' || out[2] == '\0')) {
+        char *conv =
+            g_strdup_printf("%c:%s", g_ascii_toupper(out[1]), out[2] ? out + 2 : "/");
+        g_free(out);
+        out = conv;
+    } else if (g_ascii_isalpha(out[0]) && out[1] == ':') {
+        out[0] = (char)g_ascii_toupper(out[0]);
     }
-    size_t rlen = strlen(tc->root_path);
-    while (rlen > 3 && tc->root_path[rlen - 1] == '/') {
-        tc->root_path[--rlen] = '\0';
+    size_t rlen = strlen(out);
+    while (rlen > 3 && out[rlen - 1] == '/') {
+        out[--rlen] = '\0';
     }
 #endif
+    return out;
+}
+
+ToolContext *tool_context_new(int root_fd, const char *root_path) {
+    ToolContext *tc = g_new0(ToolContext, 1);
+    tc->root_fd = root_fd;
+    tc->root_path = normalize_tool_root_path(root_path);
     tc->read_hashes = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     tc->owns_read_hashes = true;
     tc->read_ranges = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, read_cache_free);
@@ -211,6 +217,19 @@ ToolContext *tool_context_new(int root_fd, const char *root_path) {
     tc->changed_files = g_ptr_array_new_with_free_func(g_free);
     tc->loaded_skills = g_ptr_array_new_with_free_func(g_free);
     return tc;
+}
+
+void tool_context_set_root(ToolContext *tc, int root_fd, const char *root_path) {
+    if (!tc) {
+        return;
+    }
+    g_hash_table_remove_all(tc->bg_jobs);
+    tool_context_reset_epoch(tc);
+    g_ptr_array_set_size(tc->pending_images, 0);
+    g_ptr_array_set_size(tc->changed_files, 0);
+    tc->root_fd = root_fd;
+    g_free(tc->root_path);
+    tc->root_path = normalize_tool_root_path(root_path);
 }
 
 void tool_context_free(ToolContext *tc) {
@@ -3004,6 +3023,9 @@ char *tool_execute_with_profile(ToolContext *tc, const ProtocolProfile *prof, co
                 *kind = "err";
                 return g_strdup_printf("%s unavailable: custom command is disabled", n);
             }
+            if (spec->handler_kind == CMD_HANDLER_LUA) {
+                return lua_pack_execute(spec, tc->root_path, arg, body, tc->cancel_flag, kind);
+            }
             if (spec->handler_kind == CMD_HANDLER_EXEC) {
                 return do_custom_exec(tc, spec, arg, body, kind);
             }
@@ -3019,6 +3041,9 @@ char *tool_execute_with_profile(ToolContext *tc, const ProtocolProfile *prof, co
         }
     }
 
+    if (g_str_equal(n, "mcp")) {
+        return mcp_execute_command(tc->root_path, arg, body, kind);
+    }
     if (g_str_equal(n, "read")) {
         return do_read(tc, arg, kind);
     }

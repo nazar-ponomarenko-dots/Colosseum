@@ -1,5 +1,9 @@
 #include "profile.h"
+#include "llm.h"
+#include "lua_pack.h"
+#include <curl/curl.h>
 #include <errno.h>
+#include <glib/gstdio.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -21,6 +25,8 @@ static const BuiltinPackDef builtin_packs[] = {
      PACK_SUBAGENTS},
     {"skills", "Reusable skills, log digestion & compaction handover (&skill, &digest, &handover)",
      PACK_SKILLS},
+    {"mcp", "Model Context Protocol servers (&mcp list, tools, call, resources, prompts)",
+     PACK_MCP},
 };
 
 typedef struct {
@@ -96,6 +102,11 @@ static const BuiltinCmd builtins[] = {
      CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, false},
     {"handover", "&handover", "Compact handover summary when requested by §compact.",
      CMD_GROUP_ACTION, PACK_SKILLS, "skills", false, true},
+    {"mcp",
+     "&mcp list | tools <srv> [q] | call <srv> <tool> | resources <srv> | read <srv> <uri> | "
+     "prompts <srv> | prompt <srv> <name>",
+     "Query and invoke configured MCP servers. For call/prompt, put JSON arguments object in body.",
+     CMD_GROUP_ACTION, PACK_MCP, "mcp", true, true},
     {"ask", "&ask <question> [multi]",
      "Body: 2-5 options as label | explanation (first = recommended). Last command before &end.",
      CMD_GROUP_ASK, PACK_CORE, "core", true, true},
@@ -174,6 +185,8 @@ const char *profile_handler_name(CustomCommandHandler kind) {
         return "webhook";
     case CMD_HANDLER_EXTERNAL:
         return "external";
+    case CMD_HANDLER_LUA:
+        return "lua";
     default:
         return "builtin";
     }
@@ -642,8 +655,23 @@ bool profile_delete_custom_pack(ProtocolProfile *p, const char *pack_name, bool 
                 return false;
             }
             if (delete_file && pk->source_path && *pk->source_path) {
-                if (g_file_test(pk->source_path, G_FILE_TEST_EXISTS) &&
-                    remove(pk->source_path) != 0) {
+                g_autofree char *bname = g_path_get_basename(pk->source_path);
+                if (g_ascii_strcasecmp(bname, "pack.lua") == 0 ||
+                    g_ascii_strcasecmp(bname, "pack.ini") == 0) {
+                    // Folder-based addon: remove all files inside the addon folder and the folder itself.
+                    g_autofree char *adir = g_path_get_dirname(pk->source_path);
+                    GDir *gd = g_dir_open(adir, 0, NULL);
+                    if (gd) {
+                        const char *fn;
+                        while ((fn = g_dir_read_name(gd)) != NULL) {
+                            g_autofree char *fp = g_build_filename(adir, fn, NULL);
+                            g_unlink(fp);
+                        }
+                        g_dir_close(gd);
+                    }
+                    g_rmdir(adir);
+                } else if (g_file_test(pk->source_path, G_FILE_TEST_EXISTS) &&
+                           g_unlink(pk->source_path) != 0) {
                     if (err && err_size) {
                         snprintf(err, err_size, "failed to remove %s: %s", pk->source_path,
                                  g_strerror(errno));
@@ -783,6 +811,8 @@ unsigned profile_parse_pack_list(const char *csv, bool *ok) {
             mask |= PACK_SUBAGENTS;
         } else if (g_str_equal(s, "skills")) {
             mask |= PACK_SKILLS;
+        } else if (g_str_equal(s, "mcp")) {
+            mask |= PACK_MCP;
         } else if (ok) {
             *ok = false;
         }
@@ -797,6 +827,8 @@ static void parse_command_group(GKeyFile *kf, const char *group, const char *cna
     g_autofree char *cpack = g_key_file_get_string(kf, group, "pack", NULL);
     g_autofree char *exec_cmd = g_key_file_get_string(kf, group, "exec", NULL);
     g_autofree char *webhook = g_key_file_get_string(kf, group, "webhook", NULL);
+    g_autofree char *lua_code = g_key_file_get_string(kf, group, "lua", NULL);
+    g_autofree char *lua_file = g_key_file_get_string(kf, group, "lua_file", NULL);
     g_autofree char *handler = g_key_file_get_string(kf, group, "handler", NULL);
     bool hdr = g_key_file_has_key(kf, group, "header", NULL)
                    ? g_key_file_get_boolean(kf, group, "header", NULL)
@@ -818,8 +850,16 @@ static void parse_command_group(GKeyFile *kf, const char *group, const char *cna
     }
 
     CustomCommandHandler hkind = CMD_HANDLER_EXTERNAL;
+    g_autofree char *htarget_owned = NULL;
     const char *htarget = "";
-    if (exec_cmd && *exec_cmd) {
+    if (lua_file && *lua_file) {
+        hkind = CMD_HANDLER_LUA;
+        htarget_owned = g_strdup_printf("script:%s", lua_file);
+        htarget = htarget_owned;
+    } else if (lua_code && *lua_code) {
+        hkind = CMD_HANDLER_LUA;
+        htarget = lua_code;
+    } else if (exec_cmd && *exec_cmd) {
         hkind = CMD_HANDLER_EXEC;
         htarget = exec_cmd;
     } else if (webhook && *webhook) {
@@ -854,6 +894,23 @@ bool profile_load_pack_file(ProtocolProfile *p, const char *path, char *err, siz
             snprintf(err, err_size, "invalid pack path");
         }
         return false;
+    }
+    if (g_file_test(path, G_FILE_TEST_IS_DIR)) {
+        g_autofree char *plua = g_build_filename(path, "pack.lua", NULL);
+        if (g_file_test(plua, G_FILE_TEST_IS_REGULAR)) {
+            return lua_pack_load_file(p, plua, err, err_size);
+        }
+        g_autofree char *pini = g_build_filename(path, "pack.ini", NULL);
+        if (g_file_test(pini, G_FILE_TEST_IS_REGULAR)) {
+            return profile_load_pack_file(p, pini, err, err_size);
+        }
+        if (err && err_size) {
+            snprintf(err, err_size, "directory '%s' has no pack.lua or pack.ini", path);
+        }
+        return false;
+    }
+    if (g_str_has_suffix(path, ".lua")) {
+        return lua_pack_load_file(p, path, err, err_size);
     }
     g_autoptr(GKeyFile) kf = g_key_file_new();
     g_autoptr(GError) gerr = NULL;
@@ -930,6 +987,10 @@ bool profile_save_pack_file(ProtocolProfile *p, const char *pack_name, const cha
         g_autofree char *dir = profile_packs_dir();
         target = g_strdup_printf("%s/%s.ini", dir, pk->name);
     }
+    if (g_str_has_suffix(target, ".lua")) {
+        lua_pack_set_file_enabled(target, pk->enabled);
+        return true;
+    }
     g_autofree char *dir = g_path_get_dirname(target);
     if (g_mkdir_with_parents(dir, 0700) < 0) {
         if (err && err_size) {
@@ -960,7 +1021,13 @@ bool profile_save_pack_file(ProtocolProfile *p, const char *pack_name, const cha
         if (c->timeout_sec > 0 && c->timeout_sec != 30) {
             g_key_file_set_integer(kf, grp, "timeout", c->timeout_sec);
         }
-        if (c->handler_kind == CMD_HANDLER_EXEC && c->handler_target && *c->handler_target) {
+        if (c->handler_kind == CMD_HANDLER_LUA && c->handler_target && *c->handler_target) {
+            if (g_str_has_prefix(c->handler_target, "script:")) {
+                g_key_file_set_string(kf, grp, "lua_file", c->handler_target + 7);
+            } else {
+                g_key_file_set_string(kf, grp, "lua", c->handler_target);
+            }
+        } else if (c->handler_kind == CMD_HANDLER_EXEC && c->handler_target && *c->handler_target) {
             g_key_file_set_string(kf, grp, "exec", c->handler_target);
         } else if (c->handler_kind == CMD_HANDLER_WEBHOOK && c->handler_target &&
                    *c->handler_target) {
@@ -1003,8 +1070,17 @@ int profile_load_packs_dir(ProtocolProfile *p, const char *dir) {
     g_autoptr(GPtrArray) files = g_ptr_array_new_with_free_func(g_free);
     const char *entry;
     while ((entry = g_dir_read_name(d)) != NULL) {
-        if (g_str_has_suffix(entry, ".ini")) {
-            g_ptr_array_add(files, g_build_filename(dir, entry, NULL));
+        g_autofree char *full = g_build_filename(dir, entry, NULL);
+        if (g_str_has_suffix(entry, ".ini") || g_str_has_suffix(entry, ".lua")) {
+            g_ptr_array_add(files, g_steal_pointer(&full));
+        } else if (g_file_test(full, G_FILE_TEST_IS_DIR)) {
+            g_autofree char *plua = g_build_filename(full, "pack.lua", NULL);
+            g_autofree char *pini = g_build_filename(full, "pack.ini", NULL);
+            if (g_file_test(plua, G_FILE_TEST_IS_REGULAR)) {
+                g_ptr_array_add(files, g_steal_pointer(&plua));
+            } else if (g_file_test(pini, G_FILE_TEST_IS_REGULAR)) {
+                g_ptr_array_add(files, g_steal_pointer(&pini));
+            }
         }
     }
     g_dir_close(d);
@@ -1028,6 +1104,266 @@ void profile_load_default_packs(ProtocolProfile *p, const char *workspace_root) 
         g_autofree char *ws_dir = profile_workspace_packs_dir(workspace_root);
         profile_load_packs_dir(p, ws_dir);
     }
+}
+
+static size_t pack_dl_cb(char *ptr, size_t size, size_t nmemb, void *ud) {
+    GString *buf = ud;
+    size_t n = size * nmemb;
+    if (buf->len + n <= 2 * 1024 * 1024) {
+        g_string_append_len(buf, ptr, (gssize)n);
+    }
+    return n;
+}
+
+static bool copy_dir_recursive(const char *src_dir, const char *dst_dir, char *err,
+                               size_t err_size) {
+    if (g_mkdir_with_parents(dst_dir, 0700) < 0) {
+        if (err && err_size) {
+            snprintf(err, err_size, "failed to create %s: %s", dst_dir, g_strerror(errno));
+        }
+        return false;
+    }
+    g_autoptr(GError) gerr = NULL;
+    GDir *d = g_dir_open(src_dir, 0, &gerr);
+    if (!d) {
+        if (err && err_size) {
+            snprintf(err, err_size, "%s", gerr ? gerr->message : "cannot open addon directory");
+        }
+        return false;
+    }
+    const char *fn;
+    bool ok = true;
+    while (ok && (fn = g_dir_read_name(d)) != NULL) {
+        if (g_str_equal(fn, ".git")) {
+            continue;
+        }
+        g_autofree char *sp = g_build_filename(src_dir, fn, NULL);
+        g_autofree char *dp = g_build_filename(dst_dir, fn, NULL);
+        if (g_file_test(sp, G_FILE_TEST_IS_DIR)) {
+            ok = copy_dir_recursive(sp, dp, err, err_size);
+        } else if (g_file_test(sp, G_FILE_TEST_IS_REGULAR)) {
+            g_autofree char *data = NULL;
+            gsize len = 0;
+            g_autoptr(GError) ferr = NULL;
+            if (!g_file_get_contents(sp, &data, &len, &ferr) ||
+                !g_file_set_contents_full(dp, data, (gssize)len, G_FILE_SET_CONTENTS_CONSISTENT,
+                                          0600, &ferr)) {
+                if (err && err_size) {
+                    snprintf(err, err_size, "%s", ferr ? ferr->message : "copy failed");
+                }
+                ok = false;
+            }
+        }
+    }
+    g_dir_close(d);
+    return ok;
+}
+
+static char *sanitize_pack_filename(const char *raw_name, bool *is_lua_out) {
+    g_autofree char *base = g_path_get_basename(raw_name ? raw_name : "addon.lua");
+    bool is_lua = g_str_has_suffix(base, ".lua");
+    bool is_ini = g_str_has_suffix(base, ".ini");
+    if (!is_lua && !is_ini) {
+        is_lua = true;
+    }
+    if (is_lua_out) {
+        *is_lua_out = is_lua;
+    }
+    char *dot = strrchr(base, '.');
+    if (dot) {
+        *dot = '\0';
+    }
+    GString *slug = g_string_new(NULL);
+    for (const char *c = base; *c && slug->len < 40; c++) {
+        if (g_ascii_isalnum(*c) || *c == '_' || *c == '-') {
+            g_string_append_c(slug, *c);
+        } else if (slug->len > 0 && slug->str[slug->len - 1] != '-') {
+            g_string_append_c(slug, '-');
+        }
+    }
+    while (slug->len > 0 && !g_ascii_isalnum(slug->str[0])) {
+        g_string_erase(slug, 0, 1);
+    }
+    if (!slug->len) {
+        g_string_assign(slug, "addon");
+    }
+    g_string_append(slug, is_lua ? ".lua" : ".ini");
+    return g_string_free(slug, false);
+}
+
+bool profile_install_pack_content(ProtocolProfile *p, const char *filename, const char *content,
+                                  const char *workspace_root_or_null, char **installed_name_out,
+                                  char *err, size_t err_size) {
+    if (!content || !*content) {
+        if (err && err_size) {
+            snprintf(err, err_size, "pack content is empty");
+        }
+        return false;
+    }
+    bool is_lua = false;
+    g_autofree char *safe_fn = sanitize_pack_filename(filename, &is_lua);
+    g_autofree char *dest_dir = (workspace_root_or_null && *workspace_root_or_null)
+                                    ? profile_workspace_packs_dir(workspace_root_or_null)
+                                    : profile_packs_dir();
+    if (!dest_dir || g_mkdir_with_parents(dest_dir, 0700) < 0) {
+        if (err && err_size) {
+            snprintf(err, err_size, "failed to create packs dir: %s", g_strerror(errno));
+        }
+        return false;
+    }
+
+    // Validate in a scratch profile before installing permanently!
+    g_autofree char *tmp_dir = g_dir_make_tmp("colo-pack-check-XXXXXX", NULL);
+    if (!tmp_dir) {
+        if (err && err_size) {
+            snprintf(err, err_size, "failed to create temp validation dir");
+        }
+        return false;
+    }
+    g_autofree char *tmp_file = g_build_filename(tmp_dir, safe_fn, NULL);
+    g_autoptr(GError) gerr = NULL;
+    if (!g_file_set_contents(tmp_file, content, -1, &gerr)) {
+        if (err && err_size) {
+            snprintf(err, err_size, "%s", gerr ? gerr->message : "write temp failed");
+        }
+        g_rmdir(tmp_dir);
+        return false;
+    }
+
+    ProtocolProfile *probe = profile_new_default();
+    guint before_n = probe->packs->len;
+    bool valid = profile_load_pack_file(probe, tmp_file, err, err_size);
+    g_autofree char *pack_name = NULL;
+    if (valid && probe->packs->len > before_n) {
+        PackInfo *added = probe->packs->pdata[probe->packs->len - 1];
+        pack_name = g_strdup(added->name);
+    }
+    profile_free(probe);
+    g_unlink(tmp_file);
+    g_rmdir(tmp_dir);
+    if (!valid || !pack_name) {
+        if (err && err_size && !*err) {
+            snprintf(err, err_size, "addon validation failed");
+        }
+        return false;
+    }
+
+    g_autofree char *final_path =
+        g_strdup_printf("%s/%s.%s", dest_dir, pack_name, is_lua ? "lua" : "ini");
+    if (!g_file_set_contents_full(final_path, content, -1, G_FILE_SET_CONTENTS_CONSISTENT, 0600,
+                                  &gerr)) {
+        if (err && err_size) {
+            snprintf(err, err_size, "%s", gerr ? gerr->message : "failed to save addon");
+        }
+        return false;
+    }
+    if (p && !profile_load_pack_file(p, final_path, err, err_size)) {
+        return false;
+    }
+    if (installed_name_out) {
+        *installed_name_out = g_steal_pointer(&pack_name);
+    }
+    return true;
+}
+
+bool profile_install_pack_addon(ProtocolProfile *p, const char *source_path_or_url,
+                                const char *workspace_root_or_null, char **installed_name_out,
+                                char *err, size_t err_size) {
+    if (!source_path_or_url || !*source_path_or_url) {
+        if (err && err_size) {
+            snprintf(err, err_size, "missing pack addon source path or URL");
+        }
+        return false;
+    }
+    g_autofree char *src = g_strdup(source_path_or_url);
+    g_strstrip(src);
+    if (src[0] == '~' && (src[1] == '/' || src[1] == '\\')) {
+        const char *home = g_get_home_dir();
+        if (home && *home) {
+            char *exp = g_strconcat(home, src + 1, NULL);
+            g_free(src);
+            src = exp;
+        }
+    }
+
+    // Remote URL download (.lua or .ini)
+    if (g_str_has_prefix(src, "http://") || g_str_has_prefix(src, "https://")) {
+        CURL *curl = curl_easy_init();
+        if (!curl) {
+            if (err && err_size) snprintf(err, err_size, "curl init failed");
+            return false;
+        }
+        llm_configure_curl_ssl(curl);
+        g_autoptr(GString) buf = g_string_new(NULL);
+        curl_easy_setopt(curl, CURLOPT_URL, src);
+        curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, pack_dl_cb);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, buf);
+        CURLcode rc = curl_easy_perform(curl);
+        long status = 0;
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+        curl_easy_cleanup(curl);
+        if (rc != CURLE_OK || status < 200 || status >= 300) {
+            if (err && err_size) {
+                snprintf(err, err_size, "failed to download addon (HTTP %ld, %s)", status,
+                         curl_easy_strerror(rc));
+            }
+            return false;
+        }
+        const char *slash = strrchr(src, '/');
+        const char *fname = (slash && slash[1]) ? slash + 1 : "addon.lua";
+        return profile_install_pack_content(p, fname, buf->str, workspace_root_or_null,
+                                            installed_name_out, err, err_size);
+    }
+
+    // Local folder addon (must contain pack.lua or pack.ini)
+    if (g_file_test(src, G_FILE_TEST_IS_DIR)) {
+        ProtocolProfile *probe = profile_new_default();
+        guint before_n = probe->packs->len;
+        bool valid = profile_load_pack_file(probe, src, err, err_size);
+        g_autofree char *pack_name = NULL;
+        if (valid && probe->packs->len > before_n) {
+            PackInfo *added = probe->packs->pdata[probe->packs->len - 1];
+            pack_name = g_strdup(added->name);
+        }
+        profile_free(probe);
+        if (!valid || !pack_name) {
+            return false;
+        }
+        g_autofree char *dest_base = (workspace_root_or_null && *workspace_root_or_null)
+                                         ? profile_workspace_packs_dir(workspace_root_or_null)
+                                         : profile_packs_dir();
+        g_autofree char *dest_dir = g_build_filename(dest_base, pack_name, NULL);
+        if (!copy_dir_recursive(src, dest_dir, err, err_size)) {
+            return false;
+        }
+        if (p && !profile_load_pack_file(p, dest_dir, err, err_size)) {
+            return false;
+        }
+        if (installed_name_out) {
+            *installed_name_out = g_steal_pointer(&pack_name);
+        }
+        return true;
+    }
+
+    // Local single file (.lua or .ini)
+    if (!g_file_test(src, G_FILE_TEST_IS_REGULAR)) {
+        if (err && err_size) {
+            snprintf(err, err_size, "addon path not found: %s", src);
+        }
+        return false;
+    }
+    g_autofree char *content = NULL;
+    g_autoptr(GError) gerr = NULL;
+    if (!g_file_get_contents(src, &content, NULL, &gerr)) {
+        if (err && err_size) {
+            snprintf(err, err_size, "%s", gerr ? gerr->message : "failed to read addon file");
+        }
+        return false;
+    }
+    return profile_install_pack_content(p, src, content, workspace_root_or_null, installed_name_out,
+                                        err, err_size);
 }
 
 bool profile_load_file(ProtocolProfile *p, const char *path, char *err, size_t err_size) {

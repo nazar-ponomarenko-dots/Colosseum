@@ -116,7 +116,7 @@ static void add_select_line(UI *u, int y, int x_start, int x_end, bool is_modal)
 static void paint_row(UI *u, Row *r, int x, int y, int w, bool is_modal) {
     Style s = r->style;
     if (s.user) {
-        const int *rgb = themes[u->canvas.theme].rgb;
+        const int *rgb = theme_get(u->canvas.theme)->rgb;
         rect_rgb(&u->canvas, x, y, w, 1, blend(rgb[INK], rgb[TEXT], .08));
         label(&u->canvas, x, y, 1, ACCENT, true, "▌");
     }
@@ -1170,8 +1170,9 @@ static void overlays(UI *u, int x, int base, int width, gint64 now) {
         u->command_items = (Area){x, y + 1, w, MIN(shown, height - 1)};
         u->command_first = start;
         rect(c, x, y, w, height, RAISED);
-        int accent = themes[c->theme].rgb[ACCENT];
-        label_rgb(c, x + 2, y, w - 4, blend(themes[c->theme].rgb[MUTED], accent, ease), true,
+        const int *th_rgb = theme_get(c->theme)->rgb;
+        int accent = th_rgb[ACCENT];
+        label_rgb(c, x + 2, y, w - 4, blend(th_rgb[MUTED], accent, ease), true,
                   n ? "Commands" : "Workspace files");
         int rule_x = x + (n ? 12 : 19);
         int rule_max = MAX(0, x + w - rule_x - 2);
@@ -1182,7 +1183,7 @@ static void overlays(UI *u, int x, int base, int width, gint64 now) {
             if (selected) {
                 rect(c, x, y + i + 1, w, 1, BORDER);
             } else if (u->hover_y == y + i + 1 && u->hover_x >= x && u->hover_x < x + w) {
-                const int *rgb = themes[c->theme].rgb;
+                const int *rgb = theme_get(c->theme)->rgb;
                 rect_rgb(c, x, y + i + 1, w, 1, blend(rgb[RAISED], rgb[ACCENT], .12));
             }
             label(c, x + 1, y + i + 1, 1, ACCENT, true, selected ? "›" : " ");
@@ -1218,7 +1219,7 @@ static void overlays(UI *u, int x, int base, int width, gint64 now) {
         int cur_h = MAX(1, (int)lround(full_h * ease)), y = base - cur_h;
         clip_images_above(u, y, x, w);
         u->notice_area = (Area){x, y, w, cur_h};
-        const int *rgb = themes[c->theme].rgb;
+        const int *rgb = theme_get(c->theme)->rgb;
         rect(c, x, y, w, cur_h, RAISED);
         rect_rgb(c, x, y, 1, cur_h, blend(rgb[BORDER], rgb[ACCENT], ease));
         int shown = MIN((int)lines->len, cur_h - (cur_h == full_h ? 1 : 0));
@@ -1233,7 +1234,7 @@ static void overlays(UI *u, int x, int base, int width, gint64 now) {
 }
 static void paint_composer_text(UI *u, int x, int y, int w, const char *s) {
     Canvas *c = &u->canvas;
-    const int *rgb = themes[c->theme].rgb;
+    const int *rgb = theme_get(c->theme)->rgb;
     int bg_luma = (299 * ((rgb[PANEL] >> 16) & 255) + 587 * ((rgb[PANEL] >> 8) & 255) +
                    114 * (rgb[PANEL] & 255)) /
                   1000;
@@ -1411,7 +1412,7 @@ static int question_dock(UI *u, int x, int top, int bottom, int w, gint64 now) {
     int y = bottom - height;
     u->ask_area = (Area){x, y, w, height};
     rect(c, x, y, w, height, RAISED);
-    const int *rgb = themes[c->theme].rgb;
+    const int *rgb = theme_get(c->theme)->rgb;
     rect_rgb(c, x, y, 1, height, blend(rgb[BORDER], rgb[ACCENT], ease));
     int line = y;
     if (spacious && line < bottom - 1) {
@@ -1924,9 +1925,9 @@ static void modal(UI *u, gint64 now) {
             title = "Reasoning effort";
             hint = "↑↓ or click to select   Enter save   Esc cancel";
         } else {
-            count = theme_count;
+            count = theme_total_count();
             title = "Color theme";
-            hint = "↑↓/hover preview   Click/Enter save   Esc restore";
+            hint = "↑↓/hover preview   Click/Enter save   R reload   Esc restore";
         }
     } else {
         if (!u->rows || u->layout_width != body) {
@@ -1990,7 +1991,7 @@ static void modal(UI *u, gint64 now) {
     g_array_set_size(u->hits, 0);
     g_array_set_size(u->select_lines, 0);
     g_array_set_size(u->visible_images, 0);
-    const int *rgb = themes[c->theme].rgb;
+    const int *rgb = theme_get(c->theme)->rgb;
     rect(c, x, y, w, cur_h, PANEL);
     rect_rgb(c, x, y, 1, cur_h, blend(rgb[BORDER], rgb[ACCENT], ease));
     int rule_w = (int)lround((w - 2) * ease);
@@ -2666,9 +2667,13 @@ static void modal(UI *u, gint64 now) {
                 add_hit(u, x + 1, line, w - 2 - del_w, HIT_MODAL_PICK, i, NULL, !selected, true);
                 label(c, x + 2, line, 1, ACCENT, true, selected ? "›" : " ");
                 if (u->page == THEMES) {
-                    label(c, x + 4, line, bg_x - x - 5, TEXT, selected, themes[i].name);
-                    swatch(c, bg_x, line, themes[i].rgb[INK], hex);
-                    swatch(c, accent_x, line, themes[i].rgb[ACCENT], hex);
+                    const Theme *th = theme_get(i);
+                    g_autofree char *tlabel = theme_is_custom(i)
+                                                  ? g_strdup_printf("%s [custom]", th->name)
+                                                  : g_strdup(th->name);
+                    label(c, x + 4, line, bg_x - x - 5, TEXT, selected, tlabel);
+                    swatch(c, bg_x, line, th->rgb[INK], hex);
+                    swatch(c, accent_x, line, th->rgb[ACCENT], hex);
                 } else if (u->page == EFFORT) {
                     bool active = u->config && u->config->effort &&
                                   g_str_equal(u->config->effort, effort_items[i].id);

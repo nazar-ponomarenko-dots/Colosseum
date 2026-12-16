@@ -23,14 +23,16 @@ typedef enum {
     PACK_VISION = 1u << 4,
     PACK_SUBAGENTS = 1u << 5,
     PACK_SKILLS = 1u << 6,
-    PACK_ALL = 0x7fu
+    PACK_MCP = 1u << 7,
+    PACK_ALL = 0xffu
 } CmdPack;
 
 typedef enum {
     CMD_HANDLER_NONE = 0,
     CMD_HANDLER_EXEC,
     CMD_HANDLER_WEBHOOK,
-    CMD_HANDLER_EXTERNAL
+    CMD_HANDLER_EXTERNAL,
+    CMD_HANDLER_LUA
 } CustomCommandHandler;
 
 typedef enum { THOUGHTS_OFF = 0, THOUGHTS_OPTIONAL, THOUGHTS_REQUIRED } ThoughtsMode;
@@ -137,10 +139,18 @@ bool profile_load_pack_file(ProtocolProfile *p, const char *path, char *err, siz
 // Save an existing custom pack from the profile to disk (path or default packs dir if NULL).
 bool profile_save_pack_file(ProtocolProfile *p, const char *pack_name, const char *path,
                             char *err, size_t err_size);
-// Scan a directory for *.ini pack files and load them (returns number loaded).
+// Scan a directory for *.ini, *.lua, and addon folders (<dir>/pack.lua|pack.ini) and load them.
 int profile_load_packs_dir(ProtocolProfile *p, const char *dir);
 // Load packs from global config packs dir and optional workspace .colosseum/packs dir.
 void profile_load_default_packs(ProtocolProfile *p, const char *workspace_root);
+// Install a pack addon from a local .lua/.ini file, directory, or http(s) URL into global or workspace packs dir.
+bool profile_install_pack_addon(ProtocolProfile *p, const char *source_path_or_url,
+                                const char *workspace_root_or_null, char **installed_name_out,
+                                char *err, size_t err_size);
+// Install a pack addon directly from uploaded filename + file text content (used by WebUI).
+bool profile_install_pack_content(ProtocolProfile *p, const char *filename, const char *content,
+                                  const char *workspace_root_or_null, char **installed_name_out,
+                                  char *err, size_t err_size);
 
 // Load overrides from an INI/GKeyFile profile (e.g. colo.conf).
 bool profile_load_file(ProtocolProfile *p, const char *path, char *err, size_t err_size);

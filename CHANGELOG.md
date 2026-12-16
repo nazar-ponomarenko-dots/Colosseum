@@ -2,6 +2,46 @@
 
 All notable changes to Colosseum (`colo`) are documented in this file.
 
+## [1.4.0] - 2026-12-15
+
+### Added
+
+- **Vesper-Themed Native Windows Setup Installer (`packaging/windows/installer/`):**
+  - Replaced plain NSIS with a custom native Win32 + GDI+ self-extracting installer (`colosseum-v1.4.0-windows-x64-setup.exe`, zero external DLL dependencies, dark title bar, PerMonitorV2 DPI scaling) styled after the standard Vesper Web UI theme.
+  - Supports **Fresh Install**, **In-Place Update / Reinstall** (preserving settings & sessions), and **Uninstall** (both from Setup and Windows Apps & Features `Uninstall.exe`), with User `PATH` enabled by default and automatically cleaned up on uninstall, plus an **"Also remove settings"** toggle (`%LOCALAPPDATA%\colosseum`).
+  - Installs the native dynamically linked Windows binary (`bin/colo.exe`) alongside all runtime libraries (`opentui.dll`, `lua51.dll`, GLib, SQLite, libcurl, json-glib, cmark, `ca-bundle.crt`).
+- **LuaJIT Custom Pack Addons (`src/lua_pack.{h,c}`):**
+  - Embedded **LuaJIT 2.1** runtime enabling drop-in `.lua` pack addons (`packs/<name>.lua` or folder-based `packs/<name>/pack.lua` with `require()` module support) and inline `lua` handlers inside `.ini` packs.
+  - Full `colo.*` host API (`colo.ok`, `colo.err`, `colo.read`, `colo.write`, `colo.exists`, `colo.list_dir`, `colo.exec`, `colo.http`, `colo.json_encode`, `colo.json_decode`, `colo.env`) with per-command timeout/cancellation watchdog and custom pack instructions injected into the agent prompt.
+  - Easy installation via CLI (`colo pack install <file|folder|url> [--workspace]`, `colo pack list`, `colo pack remove <name>`), TUI (`/packs install <path|url>`), and Web UI Packs Studio (drag-and-drop `.lua`/`.ini` uploader, LuaJIT template editor, and inline **Test Lua** runner).
+- **Model Context Protocol (MCP) Support (`src/mcp.{h,c}`):**
+  - Built-in cache-friendly `mcp` pack with `&mcp list | tools <server> [filter] | call <server> <tool> | resources <server> | read <server> <uri> | prompts <server> | prompt <server> <name>` — discovers tool schemas on demand without bloating the system prompt.
+  - Supports both **`stdio`** (native Win32 & POSIX subprocess pipes) and **`Streamable HTTP`** (JSON-RPC 2.0 + SSE responses, `Mcp-Session-Id`, custom headers) configured via standard `mcpServers` JSON (`~/.config/colosseum/mcp.json` and `<workspace>/.colosseum/mcp.json`).
+  - Dedicated **MCP Servers** Web UI view (with live `Test & List Tools` inspector and `mcpServers` JSON importer) and TUI `/mcp` command.
+- **Custom Themes Synced Across Web UI & TUI (`src/themes.{h,c}`):**
+  - Dynamic theme registry loading custom `.json` and `.ini` palettes from `$XDG_CONFIG_HOME/colosseum/themes/` and `<workspace>/.colosseum/themes/` (supporting full 19-token palettes or partial overrides from any base preset).
+  - Interactive **Custom Theme Editor** with live color pickers, live preview, JSON import/export, and delete in Web UI, automatically reflected in TUI `/theme` (with `R` reload and `/theme <id>`).
+- **Live Workspace Directory Switching (Web UI & TUI):**
+  - Added clickable workspace directory switcher modal in Web UI sidebar (`GET /api/fs/list`, `POST /api/workspace`) with folder browser, quick Up/Home/Drives navigation, and direct path entry.
+  - Added `/cd <path>` and `/dir <path>` slash commands in TUI.
+- **Default Model Live Auto-Fetch & Picker (`POST /api/models`):**
+  - Automatically fetches available models when an API key is entered (or when editing an existing provider) in **Providers & Model Routing**, with a searchable themed dropdown picker right inside the **Default Model** input.
+- **Unsaved Changes Guard in Providers & Model Routing:**
+  - Prompts with a themed confirmation dialog (`Stay` / `Discard & Leave` / `Save & Leave`) when navigating away from **Providers & Model Routing** with unsaved edits.
+
+### Changed
+
+- **Compact Collapsible Chat Activity & Nested Thoughts:**
+  - Completed multi-step tool/thought sequences now collapse into a single compact step summary toggle (`N steps · M actions · Ts`), expanding into a clean list of steps with thoughts tucked inside each status block rather than spamming top-level rows.
+  - During live execution, statuses display concisely with action counts when collapsed and expand on click to show live reasoning and tool details.
+- Updated **Default Model** placeholders and provider presets to current-generation models (`claude-opus-5.5`, `gpt-5.2`, `gemini-3.5-pro`, `deepseek-v4.1-flash`).
+
+### Fixed
+
+- Fixed vertical baseline misalignment between sans-serif titles and monospace character counts in Thought headers.
+- Fixed sidebar `Filter...` input right-edge alignment so it sits flush with session cards.
+- Removed the hardcoded `260px` width cap on the topbar model pill so full provider/model names display whenever space is available.
+
 ## [1.3.0] - 2026-12-15
 
 ### Added
@@ -74,6 +114,7 @@ All notable changes to Colosseum (`colo`) are documented in this file.
 
 - Initial release of Colosseum (`colo`): C23 + OpenTUI v0.9.9 coding agent harness, OpenAI-compatible streaming client, SQLite workspace sessions, tools, subagents, compaction, and interactive setup.
 
+[1.4.0]: https://github.com/pka-human/Colosseum/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/pka-human/Colosseum/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/pka-human/Colosseum/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/pka-human/Colosseum/compare/66706d1...v1.1.0

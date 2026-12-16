@@ -443,7 +443,8 @@ void selection_paint(UI *u) {
         return;
     }
     uint16_t *bg = (uint16_t *)(uintptr_t)snap.bg_ptr;
-    int color = blend(themes[c->theme].rgb[INK], themes[c->theme].rgb[ACCENT], .38);
+    const Theme *th = theme_get(c->theme);
+    int color = blend(th->rgb[INK], th->rgb[ACCENT], .38);
     for (int y = 0; y < c->h; y++) {
         int left, right;
         if (span(u, &u->selected, y, &left, &right)) {

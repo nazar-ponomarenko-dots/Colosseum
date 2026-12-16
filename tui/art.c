@@ -109,7 +109,7 @@ void amphitheatre(Canvas *c, int x, int y, int width, int height, double amount,
         int tiers = n < 10 || n >= 28 ? 1 : (n < 13 || n >= 25 ? 2 : 3);
         bay(&p, n, tiers, bays[i].depth < 0 ? 1 : 2);
     }
-    const int *rgb = themes[c->theme].rgb;
+    const int *rgb = theme_get(c->theme)->rgb;
     const int stone[] = {0x28242f, 0x372f43, 0x493d59};
     int pens[] = {rgb[INK], 0, 0, 0};
     for (int i = 0; i < 3; i++) {

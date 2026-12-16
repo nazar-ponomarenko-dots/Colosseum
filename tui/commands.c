@@ -1,4 +1,5 @@
 #include "ui.h"
+#include "mcp.h"
 #include "snapshot.h"
 #include <dirent.h>
 #include <string.h>
@@ -14,7 +15,10 @@ const Command commands[] = {
     {"/model", "Pick main, subagent (explore/work/review) & title models", false},
     {"/models", "Pick main, subagent (explore/work/review) & title models", false},
     {"/effort", "Set reasoning effort (off, low, medium, high)", false},
-    {"/packs", "List, enable, disable, or reload command packs", false},
+    {"/packs", "List, enable, disable, install, or reload command packs", false},
+    {"/mcp", "Manage & test Model Context Protocol (MCP) servers", false},
+    {"/cd", "Change active workspace directory", true},
+    {"/dir", "Change active workspace directory (alias for /cd)", true},
     {"/undo", "Undo last turn & restore modified workspace files", false},
     {"/redo", "Restore workspace files from last /undo", false},
     {"/compact", "Compact conversation context into a new epoch (/compact [new])", false},
@@ -2509,7 +2513,31 @@ void submit(UI *u) {
         } else if (!strcmp(copy, "/effort")) {
             if (config_is_gladius(u->config)) {
                 notice(u, "Reasoning effort is not configurable on Gladius (Arena.ai controls model reasoning).");
-            } else if (arg && *arg) {
+            } else if (!strcmp(copy, "/theme") && arg && *arg) {
+            if (g_ascii_strcasecmp(arg, "reload") == 0) {
+                int custom_n = theme_reload(u->session ? u->session->path : NULL);
+                g_autofree char *m =
+                    g_strdup_printf("Reloaded themes (%d custom theme(s)).", custom_n);
+                notice(u, m);
+            } else {
+                int idx = theme_find(arg);
+                if (idx < 0) {
+                    notice(u, "Theme not found. Use /theme to browse or /theme reload.");
+                } else {
+                    g_autoptr(GError) terr = NULL;
+                    u->canvas.theme = idx;
+                    if (theme_save(idx, &terr)) {
+                        u->saved_theme = idx;
+                        g_autofree char *m =
+                            g_strdup_printf("Theme set to %s", theme_get(idx)->name);
+                        notice(u, m);
+                    } else if (terr) {
+                        notice(u, terr->message);
+                    }
+                    u->dirty = true;
+                }
+            }
+        } else if (arg && *arg) {
                 if (config_set_effort(u->config, arg)) {
                     g_autofree char *ok = g_strdup_printf("Reasoning effort: %s", u->config->effort);
                     save_config_with_notice(u, ok);
@@ -2660,6 +2688,144 @@ void submit(UI *u) {
                                                                     : "Thoughts display hidden");
                 refresh(u);
             }
+        } else if (!strcmp(copy, "/cd") || !strcmp(copy, "/dir")) {
+            if (u->work) {
+                notice(u, "Stop the active turn before changing directory.");
+            } else if (!arg || !*arg) {
+                g_autofree char *msg =
+                    g_strdup_printf("Current workspace: %s\nUsage: /cd <path> (supports ~, .., relative or absolute paths)",
+                                    u->session ? u->session->path : ".");
+                notice(u, msg);
+            } else {
+                char cerr[256] = {0};
+                if (!session_switch_root(u->session, arg, cerr, sizeof cerr)) {
+                    notice(u, cerr[0] ? cerr : "Failed to switch directory");
+                } else {
+                    agent_sync_workspace(u->agent);
+                    theme_reload(u->session->path);
+                    g_free(u->project);
+                    g_autofree char *base = g_path_get_basename(u->session->path);
+                    u->project = g_filename_display_name(base);
+                    g_clear_pointer(&u->workspace_files, g_ptr_array_unref);
+                    u->workspace_files_at = 0;
+                    diff_close(&u->diff);
+                    g_hash_table_remove_all(u->expanded_cmds);
+                    image_cache_clear(u);
+                    g_clear_pointer(&u->redo_entries, g_ptr_array_unref);
+                    g_clear_pointer(&u->redo_prompt, g_free);
+                    u->auto_titled_sid = 0;
+                    open_page(u, CHAT);
+                    refresh(u);
+                    g_autofree char *okm =
+                        g_strdup_printf("Switched workspace to: %s", u->session->path);
+                    notice(u, okm);
+                }
+            }
+        } else if (!strcmp(copy, "/mcp")) {
+            if (!arg || !*arg || g_ascii_strcasecmp(arg, "list") == 0) {
+                g_autoptr(GPtrArray) list = mcp_snapshot_servers();
+                g_autofree char *upath = mcp_user_config_path();
+                g_autoptr(GString) msg = g_string_new("MCP Servers");
+                g_string_append_printf(msg, " (%s)\n", upath);
+                if (!list || !list->len) {
+                    g_string_append(
+                        msg,
+                        "No MCP servers configured.\n"
+                        "Add one: /mcp add <name> stdio <cmd> [args...]  or  /mcp add <name> http <url>\n"
+                        "Or drop mcp.json into global config or .colosseum/mcp.json.");
+                } else {
+                    for (guint i = 0; i < list->len; i++) {
+                        const McpServerInfo *s = list->pdata[i];
+                        g_string_append_printf(
+                            msg, "  %s [%s, %s%s] %s\n", s->name,
+                            s->transport == MCP_TRANSPORT_HTTP ? "http" : "stdio",
+                            s->enabled ? "on" : "off", s->connected ? ", connected" : "",
+                            s->transport == MCP_TRANSPORT_HTTP ? s->url : s->command);
+                    }
+                    g_string_append(
+                        msg,
+                        "Commands: /mcp test <name> | /mcp enable|disable|remove <name> | /mcp reload");
+                }
+                notice(u, msg->str);
+            } else if (g_ascii_strcasecmp(arg, "reload") == 0) {
+                int n = mcp_reload(u->session ? u->session->path : NULL);
+                agent_refresh_system_prompt(u->agent);
+                g_autofree char *m = g_strdup_printf("Reloaded %d MCP server(s).", n);
+                notice(u, m);
+            } else {
+                g_autoptr(GPtrArray) toks = tools_tokenize(arg);
+                const char *verb = (toks && toks->len >= 1) ? toks->pdata[0] : "";
+                const char *sname = (toks && toks->len >= 2) ? toks->pdata[1] : NULL;
+                if (g_ascii_strcasecmp(verb, "test") == 0 && sname) {
+                    const char *kind = "err";
+                    g_autofree char *cmd_arg = g_strdup_printf("tools %s", sname);
+                    g_autofree char *out = mcp_execute_command(
+                        u->session ? u->session->path : ".", cmd_arg, "", &kind);
+                    notice(u, out ? out : "MCP test finished");
+                } else if ((g_ascii_strcasecmp(verb, "enable") == 0 ||
+                            g_ascii_strcasecmp(verb, "disable") == 0) &&
+                           sname) {
+                    bool en = g_ascii_strcasecmp(verb, "enable") == 0;
+                    char merr[256] = {0};
+                    if (mcp_set_enabled(sname, en, merr, sizeof merr)) {
+                        agent_refresh_system_prompt(u->agent);
+                        g_autofree char *m =
+                            g_strdup_printf("MCP server '%s' %s.", sname, en ? "enabled" : "disabled");
+                        notice(u, m);
+                    } else {
+                        notice(u, merr[0] ? merr : "Failed to update MCP server");
+                    }
+                } else if ((g_ascii_strcasecmp(verb, "remove") == 0 ||
+                            g_ascii_strcasecmp(verb, "rm") == 0 ||
+                            g_ascii_strcasecmp(verb, "delete") == 0) &&
+                           sname) {
+                    char merr[256] = {0};
+                    if (mcp_delete_server(sname, merr, sizeof merr)) {
+                        agent_refresh_system_prompt(u->agent);
+                        g_autofree char *m = g_strdup_printf("Removed MCP server '%s'.", sname);
+                        notice(u, m);
+                    } else {
+                        notice(u, merr[0] ? merr : "Failed to remove MCP server");
+                    }
+                } else if (g_ascii_strcasecmp(verb, "add") == 0 && toks && toks->len >= 4) {
+                    const char *tr = toks->pdata[2];
+                    McpServerInfo info = {0};
+                    info.name = g_strdup(sname);
+                    info.enabled = true;
+                    info.args = g_ptr_array_new_with_free_func(g_free);
+                    info.env = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+                    info.headers = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+                    if (g_ascii_strcasecmp(tr, "http") == 0) {
+                        info.transport = MCP_TRANSPORT_HTTP;
+                        info.url = g_strdup(toks->pdata[3]);
+                    } else {
+                        info.transport = MCP_TRANSPORT_STDIO;
+                        info.command = g_strdup(toks->pdata[3]);
+                        for (guint i = 4; i < toks->len; i++) {
+                            g_ptr_array_add(info.args, g_strdup(toks->pdata[i]));
+                        }
+                    }
+                    char merr[256] = {0};
+                    if (mcp_upsert_server(&info, NULL, merr, sizeof merr)) {
+                        agent_refresh_system_prompt(u->agent);
+                        g_autofree char *m =
+                            g_strdup_printf("Added MCP server '%s' (%s).", sname, tr);
+                        notice(u, m);
+                    } else {
+                        notice(u, merr[0] ? merr : "Failed to add MCP server");
+                    }
+                    g_free(info.name);
+                    g_free(info.command);
+                    g_free(info.url);
+                    g_ptr_array_unref(info.args);
+                    g_hash_table_unref(info.env);
+                    g_hash_table_unref(info.headers);
+                } else {
+                    notice(u,
+                           "Usage: /mcp [list | reload | test <name> | enable|disable|remove <name> "
+                           "| add <name> stdio <cmd> [args...] | add <name> http <url>]");
+                }
+            }
         } else if (!strcmp(copy, "/packs")) {
             ProtocolProfile *prof = u->agent ? u->agent->profile : NULL;
             if (!prof) {
@@ -2674,8 +2840,30 @@ void submit(UI *u) {
                 g_auto(GStrv) parts = g_strsplit(arg, " ", 2);
                 const char *verb = parts[0] ? g_strstrip(parts[0]) : "";
                 const char *pname = (parts[0] && parts[1]) ? g_strstrip(parts[1]) : NULL;
-                if (!pname || !*pname) {
-                    notice(u, "Usage: /packs [enable|disable|toggle <name> | reload]");
+                if (g_ascii_strcasecmp(verb, "install") == 0 && pname && *pname) {
+                    g_autoptr(GPtrArray) itoks = tools_tokenize(pname);
+                    const char *src = (itoks && itoks->len >= 1) ? itoks->pdata[0] : pname;
+                    bool ws_scope =
+                        (itoks && itoks->len >= 2 &&
+                         (g_ascii_strcasecmp(itoks->pdata[1], "workspace") == 0 ||
+                          g_str_equal(itoks->pdata[1], "--workspace")));
+                    char ierr[256] = {0};
+                    g_autofree char *installed = NULL;
+                    if (profile_install_pack_addon(prof, src,
+                                                   ws_scope && u->session ? u->session->path : NULL,
+                                                   &installed, ierr, sizeof ierr)) {
+                        agent_refresh_system_prompt(u->agent);
+                        g_autofree char *okm = g_strdup_printf(
+                            "Installed pack addon '%s' (%s).", installed ? installed : "addon",
+                            ws_scope ? "workspace" : "global");
+                        notice(u, okm);
+                    } else {
+                        notice(u, ierr[0] ? ierr : "Failed to install pack addon");
+                    }
+                } else if (!pname || !*pname) {
+                    notice(u,
+                           "Usage: /packs [enable|disable|toggle <name> | install <path|url> "
+                           "[workspace] | reload]");
                 } else {
                     PackInfo *pk = profile_find_pack(prof, pname);
                     if (!pk) {
@@ -2748,6 +2936,30 @@ void submit(UI *u) {
                 refresh(u);
             } else {
                 notice(u, "Session not found. Use /sessions to see available numbers.");
+            }
+        } else if (!strcmp(copy, "/theme") && arg && *arg) {
+            if (g_ascii_strcasecmp(arg, "reload") == 0) {
+                int custom_n = theme_reload(u->session ? u->session->path : NULL);
+                g_autofree char *m =
+                    g_strdup_printf("Reloaded themes (%d custom theme(s)).", custom_n);
+                notice(u, m);
+            } else {
+                int idx = theme_find(arg);
+                if (idx < 0) {
+                    notice(u, "Theme not found. Use /theme to browse or /theme reload.");
+                } else {
+                    g_autoptr(GError) terr = NULL;
+                    u->canvas.theme = idx;
+                    if (theme_save(idx, &terr)) {
+                        u->saved_theme = idx;
+                        g_autofree char *m =
+                            g_strdup_printf("Theme set to %s", theme_get(idx)->name);
+                        notice(u, m);
+                    } else if (terr) {
+                        notice(u, terr->message);
+                    }
+                    u->dirty = true;
+                }
             }
         } else if (arg && *arg) {
             notice(u, "Unexpected argument. Type / to browse commands.");
@@ -2983,7 +3195,7 @@ static void close_pack_commands(UI *u) {
 static void pick(UI *u, int index) {
     int n = 0;
     if (u->page == THEMES) {
-        n = theme_count;
+        n = theme_total_count();
     } else if (u->page == SESSIONS) {
         n = u->sessions ? (int)u->sessions->len : 0;
     } else if (u->page == MODELS) {
@@ -3845,6 +4057,13 @@ static void modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
             notice(u, "Reloaded custom packs from disk.");
             return;
         }
+        return;
+    }
+    if (u->page == THEMES && lkey == 'r') {
+        int cn = theme_reload(u->session ? u->session->path : NULL);
+        pick(u, u->picked);
+        g_autofree char *m = g_strdup_printf("Reloaded themes (%d custom).", cn);
+        notice(u, m);
         return;
     }
     if (code == OT_INPUT_KEY_ENTER) {

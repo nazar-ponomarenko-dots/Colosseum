@@ -1,5 +1,5 @@
 param(
-  [string]$Version = "1.3.0",
+  [string]$Version = "1.4.0",
   [string]$Tag = "",
   [string]$BuildDir = "build-release",
   [switch]$SkipTests,
@@ -108,20 +108,34 @@ Remove-Item -Force -ErrorAction SilentlyContinue $ZipPath
 Compress-Archive -Path $StageDir -DestinationPath $ZipPath -CompressionLevel Optimal
 Write-Host "Created portable archive: $ZipPath"
 
-# Build NSIS Setup Installer if makensis is available
+# Build Native Vesper-Themed Windows Setup Installer (.exe)
 $SetupPath = Join-Path $DistRoot "$StageName-setup.exe"
-$Makensis = Get-Command makensis -ErrorAction SilentlyContinue
-if (-not $NoInstaller -and $Makensis) {
+if (-not $NoInstaller) {
+  Write-Host "Building native Vesper-themed Windows Setup Installer..."
+  $InstBuildDir = Join-Path $BuildPath "installer"
+  New-Item -ItemType Directory -Force -Path $InstBuildDir | Out-Null
+  $InstRes = Join-Path $InstBuildDir "installer.res"
+  $InstStub = Join-Path $InstBuildDir "colosseum-installer-stub.exe"
+  $InstRc = Join-Path $RepoRoot "packaging\windows\installer\installer.rc"
+  $InstSrc = Join-Path $RepoRoot "packaging\windows\installer\installer.c"
+
+  & "$MsysPrefix\bin\windres.exe" $InstRc -O coff -o $InstRes
+  if ($LASTEXITCODE -ne 0) { throw "windres failed for installer.rc" }
+
+  $CcBin = if (Test-Path "$MsysPrefix\bin\cc.exe") { "$MsysPrefix\bin\cc.exe" } else { "$MsysPrefix\bin\gcc.exe" }
+  & $CcBin -O2 -Wall -Wextra -municode -mwindows "-DAPP_VERSION_RAW=$Version" `
+    $InstSrc $InstRes -o $InstStub `
+    "-Wl,-Bstatic" -lz "-Wl,-Bdynamic" `
+    -lgdiplus -ldwmapi -lcomctl32 -lole32 -lshell32 -luuid -ladvapi32 -lgdi32 -luser32
+  if ($LASTEXITCODE -ne 0) { throw "Installer stub compilation failed" }
+
+  # Assemble self-extracting setup.exe = [stub] + [portable zip] + [24-byte COLOSFX1 footer]
   Remove-Item -Force -ErrorAction SilentlyContinue $SetupPath
-  & $Makensis.Source `
-    "-DVERSION=$Version" `
-    "-DSTAGE_DIR=$StageDir" `
-    "-DOUT_FILE=$SetupPath" `
-    (Join-Path $RepoRoot "packaging\windows\colosseum.nsi")
-  if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
-  Write-Host "Created Windows Setup installer: $SetupPath"
-} elseif (-not $NoInstaller) {
-  Write-Warning "makensis not found. Install via MSYS2 pacman (-S mingw-w64-clang-x86_64-nsis) to build the .exe installer."
+  $packProc = Start-Process -FilePath $InstStub -ArgumentList @("--pack-sfx", $ZipPath, $SetupPath) -Wait -PassThru
+  if ($packProc.ExitCode -ne 0 -or -not (Test-Path $SetupPath)) {
+    throw "Installer SFX packing failed (exit $($packProc.ExitCode))"
+  }
+  Write-Host "Created Vesper-themed native Windows Setup installer: $SetupPath ($([math]::Round((Get-Item $SetupPath).Length / 1MB, 2)) MB)"
 }
 
 # Generate SHA256SUMS.txt

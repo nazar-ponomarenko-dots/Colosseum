@@ -19,7 +19,7 @@
           </div>
           <div class="brand-text">
             <span class="brand-name">Colosseum</span>
-            <span class="brand-ver" id="brand-ver">v1.3.0</span>
+            <span class="brand-ver" id="brand-ver">v1.4.0</span>
           </div>
         </div>
         <span class="conn-dot" id="conn-dot" title="Server status"></span>
@@ -39,6 +39,11 @@
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><path d="M3.27 6.96 12 12.01l8.73-5.05M12 22.08V12"/></svg>
           <span>Packs Studio</span>
           <span class="nav-badge" id="badge-packs">0</span>
+        </button>
+        <button class="nav-item" data-view="mcp">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 2v6m0 8v6M4.93 4.93l4.24 4.24m5.66 5.66 4.24 4.24M2 12h6m8 0h6M4.93 19.07l4.24-4.24m5.66-5.66 4.24-4.24"/><circle cx="12" cy="12" r="3"/></svg>
+          <span>MCP Servers</span>
+          <span class="nav-badge" id="badge-mcp">0</span>
         </button>
         <button class="nav-item" data-view="themes">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 0 0 17z" fill="currentColor" stroke="none"/></svg>
@@ -62,10 +67,11 @@
       <div class="session-list" id="session-list"></div>
 
       <div class="sidebar-footer">
-        <div class="workspace-pill" id="workspace-pill" title="Active workspace directory">
+        <button type="button" class="workspace-pill" id="workspace-pill" title="Active workspace directory — click to change">
           <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
           <span id="workspace-path">.</span>
-        </div>
+          <svg class="ws-caret" viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="m7 15 5 5 5-5M7 9l5-5 5 5"/></svg>
+        </button>
         <button class="icon-btn theme-cycle" id="btn-cycle-theme" title="Next theme">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 0 0 17z" fill="var(--accent)" stroke="none"/></svg>
         </button>
@@ -203,11 +209,12 @@
             <div class="page-header">
               <div>
                 <h2>Packs Studio</h2>
-                <p class="page-sub">Enable or disable built-in packs, toggle individual <code>&amp;</code> commands, or add custom packs backed by shell commands, webhooks, or external API handlers.</p>
+                <p class="page-sub">Enable or disable built-in packs, toggle individual <code>&amp;</code> commands, or install LuaJIT / shell / webhook pack addons with custom agent instructions.</p>
               </div>
               <div class="page-actions">
                 <button class="btn-ghost" id="btn-packs-prompt">Preview Prompt</button>
                 <button class="btn-ghost" id="btn-packs-reload">Reload Disk</button>
+                <button class="btn-ghost" id="btn-pack-install">Install Lua / INI Addon</button>
                 <button class="btn-primary" id="btn-pack-create">+ New Custom Pack</button>
               </div>
             </div>
@@ -239,23 +246,46 @@
           </div>
         </section>
 
+        <!-- VIEW: MCP SERVERS -->
+        <section class="view" id="view-mcp">
+          <div class="page-scroll">
+            <div class="page-header">
+              <div>
+                <h2>MCP Servers</h2>
+                <p class="page-sub">Connect Model Context Protocol servers over <code>stdio</code> or <code>Streamable HTTP</code>. The agent discovers and invokes tools on demand via <code>&amp;mcp</code> without bloating your prompt context.</p>
+              </div>
+              <div class="page-actions">
+                <button class="btn-ghost" id="btn-mcp-reload">Reload Disk</button>
+                <button class="btn-ghost" id="btn-mcp-import">Import JSON</button>
+                <button class="btn-primary" id="btn-mcp-add">+ Add MCP Server</button>
+              </div>
+            </div>
+            <div class="packs-paths" id="mcp-paths"></div>
+            <div class="packs-grid" id="mcp-servers-grid"></div>
+          </div>
+        </section>
+
         <!-- VIEW: THEMES GALLERY -->
         <section class="view" id="view-themes">
           <div class="page-scroll">
             <div class="page-header">
               <div>
                 <h2>Themes Gallery</h2>
-                <p class="page-sub">30 curated palettes inspired by OpenCode &amp; Colosseum — synced automatically with the native terminal TUI.</p>
+                <p class="page-sub">Built-in and custom palettes — synced automatically between Web UI and native terminal TUI.</p>
               </div>
               <div class="page-actions">
-                <input type="search" id="theme-search" class="field-input compact" placeholder="Search 30 themes...">
+                <input type="search" id="theme-search" class="field-input compact" placeholder="Search themes...">
                 <div class="seg-control" id="theme-filter">
                   <button class="seg-btn active" data-filter="all">All</button>
                   <button class="seg-btn" data-filter="dark">Dark</button>
                   <button class="seg-btn" data-filter="light">Light</button>
+                  <button class="seg-btn" data-filter="custom">Custom</button>
                 </div>
+                <button class="btn-ghost" id="btn-theme-import">Import JSON</button>
+                <button class="btn-primary" id="btn-theme-create">+ Custom Theme</button>
               </div>
             </div>
+            <div class="packs-paths" id="themes-paths"></div>
             <div class="themes-grid" id="themes-grid"></div>
           </div>
         </section>
@@ -267,6 +297,9 @@
               <div>
                 <h2>Providers &amp; Model Routing</h2>
                 <p class="page-sub">Connect OpenAI, Anthropic, Google Gemini, or any OpenAI-compatible endpoint and route specialized models per role.</p>
+              </div>
+              <div class="page-actions">
+                <span class="unsaved-pill" id="providers-unsaved-badge" hidden>Unsaved changes</span>
               </div>
             </div>
 
@@ -304,7 +337,22 @@
                   </div>
                   <label>Base URL<input class="field-input" id="prov-url" placeholder="https://api.openai.com/v1"></label>
                   <label>API Key<input class="field-input" id="prov-key" type="password" placeholder="sk-... (leave blank to keep existing)"></label>
-                  <label>Default Model<input class="field-input" id="prov-model" placeholder="e.g. claude-sonnet-4.6 or deepseek-v4.1-flash"></label>
+                  <div class="field-block">
+                    <div class="field-hdr">
+                      <span class="field-label">Default Model</span>
+                      <div class="field-hdr-right">
+                        <span class="muted-text" id="prov-models-status"></span>
+                        <button type="button" class="popover-link" id="btn-prov-fetch-models">Fetch models</button>
+                      </div>
+                    </div>
+                    <div class="model-combobox" id="prov-model-combo">
+                      <input class="field-input" id="prov-model" autocomplete="off" placeholder="e.g. claude-opus-5.5 or deepseek-v4.1-flash">
+                      <button type="button" class="combo-toggle" id="btn-prov-model-toggle" title="Show available models" aria-label="Show available models">
+                        <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m6 9 6 6 6-6"/></svg>
+                      </button>
+                      <div class="combo-menu" id="prov-model-menu" hidden></div>
+                    </div>
+                  </div>
                   <div class="form-actions">
                     <button type="submit" class="btn-primary" id="btn-prov-submit">Save &amp; Select Provider</button>
                   </div>
@@ -454,6 +502,198 @@
         <div class="modal-footer">
           <button type="button" class="btn-ghost" id="pack-modal-cancel">Cancel</button>
           <button type="submit" class="btn-primary">Save Pack</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Install LuaJIT / INI Addon Modal -->
+  <div class="modal-backdrop" id="pack-install-modal" hidden>
+    <div class="modal">
+      <div class="modal-hdr">
+        <h3 id="pack-install-title">Install Pack Addon (LuaJIT / INI)</h3>
+        <button class="icon-btn" id="pack-install-close">&times;</button>
+      </div>
+      <form id="pack-install-form" class="modal-body form-stack">
+        <div class="drop-zone" id="pack-drop-zone">
+          <input type="file" id="pack-file-input" accept=".lua,.ini" hidden>
+          <div class="drop-zone-title">Drop a <code>.lua</code> or <code>.ini</code> pack addon here, or <button type="button" class="popover-link" id="btn-pack-browse-file">browse file</button></div>
+          <div class="muted-text">Or paste/edit LuaJIT addon code below, or install from a local path / URL.</div>
+        </div>
+        <div class="form-row">
+          <label>Addon Filename<input class="field-input" id="pi-filename" value="mytools.lua" placeholder="mytools.lua"></label>
+          <label>Scope
+            <select class="field-input" id="pi-scope">
+              <option value="global">Global (~/.config/colosseum/packs)</option>
+              <option value="workspace">Workspace (.colosseum/packs)</option>
+            </select>
+          </label>
+        </div>
+        <label>Install from Local Path / Folder / URL (optional — overrides editor below)
+          <input class="field-input" id="pi-source" placeholder="C:/path/to/addon_folder  or  https://example.com/addon.lua">
+        </label>
+        <div class="field-block">
+          <div class="field-hdr">
+            <span class="field-label">LuaJIT Addon Script / INI Content</span>
+            <button type="button" class="popover-link" id="btn-pi-template">Insert LuaJIT Template</button>
+          </div>
+          <textarea class="field-input mono-textarea" id="pi-content" rows="13" spellcheck="false"></textarea>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn-ghost" id="pack-install-cancel">Cancel</button>
+          <button type="submit" class="btn-primary">Install &amp; Enable Addon</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Workspace Directory Picker Modal -->
+  <div class="modal-backdrop" id="workspace-modal" hidden>
+    <div class="modal">
+      <div class="modal-hdr">
+        <h3>Change Workspace Directory</h3>
+        <button class="icon-btn" id="ws-modal-close">&times;</button>
+      </div>
+      <div class="modal-body form-stack">
+        <form id="ws-path-form" class="ws-path-row">
+          <input class="field-input" id="ws-path-input" placeholder="Enter directory path (e.g. C:/Projects/App or ~/dev)">
+          <button type="submit" class="btn-ghost">Open</button>
+        </form>
+        <div class="ws-nav-bar">
+          <button type="button" class="chip-btn" id="btn-ws-up">&uarr; Up</button>
+          <button type="button" class="chip-btn" id="btn-ws-home">Home</button>
+          <div class="ws-drives" id="ws-drives"></div>
+        </div>
+        <div class="ws-dir-list" id="ws-dir-list"></div>
+        <div class="modal-footer">
+          <span class="muted-text ws-selected-label" id="ws-selected-label"></span>
+          <div style="display:flex;gap:8px;margin-left:auto">
+            <button type="button" class="btn-ghost" id="ws-modal-cancel">Cancel</button>
+            <button type="button" class="btn-primary" id="ws-modal-select">Select Directory</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Unsaved Changes Confirmation Modal -->
+  <div class="modal-backdrop" id="unsaved-modal" hidden>
+    <div class="modal modal-sm">
+      <div class="modal-hdr">
+        <h3>Unsaved Changes</h3>
+        <button class="icon-btn" id="unsaved-close">&times;</button>
+      </div>
+      <div class="modal-body form-stack">
+        <p class="modal-desc" id="unsaved-message">You have unsaved changes in Providers &amp; Model Routing. What would you like to do?</p>
+        <div class="modal-footer">
+          <button type="button" class="btn-ghost" id="btn-unsaved-stay">Stay</button>
+          <button type="button" class="btn-danger" id="btn-unsaved-discard">Discard &amp; Leave</button>
+          <button type="button" class="btn-primary" id="btn-unsaved-save">Save &amp; Leave</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MCP Server Add / Edit Modal -->
+  <div class="modal-backdrop" id="mcp-modal" hidden>
+    <div class="modal">
+      <div class="modal-hdr">
+        <h3 id="mcp-modal-title">Add MCP Server</h3>
+        <button class="icon-btn" id="mcp-modal-close">&times;</button>
+      </div>
+      <form id="mcp-form" class="modal-body form-stack">
+        <div class="form-row">
+          <label>Server Name (slug)<input class="field-input" id="mcp-name" placeholder="filesystem, github, postgres" required pattern="[A-Za-z0-9][A-Za-z0-9_\-]*"></label>
+          <label>Transport
+            <select class="field-input" id="mcp-transport">
+              <option value="stdio">stdio (local command)</option>
+              <option value="http">Streamable HTTP (remote URL)</option>
+            </select>
+          </label>
+        </div>
+        <div class="form-row">
+          <label>Description (optional)<input class="field-input" id="mcp-desc" placeholder="Short summary shown to the agent"></label>
+          <label>Scope
+            <select class="field-input" id="mcp-scope">
+              <option value="global">Global (~/.config/colosseum/mcp.json)</option>
+              <option value="workspace">Workspace (.colosseum/mcp.json)</option>
+            </select>
+          </label>
+        </div>
+        <div id="mcp-stdio-fields" class="form-stack">
+          <label>Command<input class="field-input" id="mcp-cmd" placeholder="npx  or  uvx  or  python"></label>
+          <label>Arguments (one per line)<textarea class="field-input mono-textarea" id="mcp-args" rows="3" placeholder="-y&#10;@modelcontextprotocol/server-filesystem&#10;."></textarea></label>
+          <label>Environment Variables (optional, KEY=VALUE per line)<textarea class="field-input mono-textarea" id="mcp-env" rows="2" placeholder="API_TOKEN=..."></textarea></label>
+        </div>
+        <div id="mcp-http-fields" class="form-stack" hidden>
+          <label>Server URL<input class="field-input" id="mcp-url" placeholder="https://mcp.example.com/mcp"></label>
+          <label>HTTP Headers (optional, Header: Value per line)<textarea class="field-input mono-textarea" id="mcp-headers" rows="3" placeholder="Authorization: Bearer ..."></textarea></label>
+        </div>
+        <label class="check-row"><input type="checkbox" id="mcp-enabled" checked><span>Enabled immediately</span></label>
+        <div class="modal-footer">
+          <button type="button" class="btn-ghost" id="mcp-modal-cancel">Cancel</button>
+          <button type="submit" class="btn-primary">Save MCP Server</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MCP Import JSON Modal -->
+  <div class="modal-backdrop" id="mcp-import-modal" hidden>
+    <div class="modal">
+      <div class="modal-hdr">
+        <h3>Import MCP Servers JSON</h3>
+        <button class="icon-btn" id="mcp-import-close">&times;</button>
+      </div>
+      <form id="mcp-import-form" class="modal-body form-stack">
+        <label>Scope
+          <select class="field-input" id="mcp-import-scope">
+            <option value="global">Global (~/.config/colosseum/mcp.json)</option>
+            <option value="workspace">Workspace (.colosseum/mcp.json)</option>
+          </select>
+        </label>
+        <label>Paste standard <code>mcpServers</code> JSON (compatible with Claude Desktop / Cursor / OpenCode)
+          <textarea class="field-input mono-textarea" id="mcp-import-json" rows="11" spellcheck="false" placeholder='{&#10;  "mcpServers": {&#10;    "filesystem": {&#10;      "command": "npx",&#10;      "args": ["-y", "@modelcontextprotocol/server-filesystem", "."]&#10;    }&#10;  }&#10;}'></textarea>
+        </label>
+        <div class="modal-footer">
+          <button type="button" class="btn-ghost" id="mcp-import-cancel">Cancel</button>
+          <button type="submit" class="btn-primary">Import Servers</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Custom Theme Editor / Import Modal -->
+  <div class="modal-backdrop" id="theme-modal" hidden>
+    <div class="modal">
+      <div class="modal-hdr">
+        <h3 id="theme-modal-title">Create Custom Theme</h3>
+        <button class="icon-btn" id="theme-modal-close">&times;</button>
+      </div>
+      <form id="theme-form" class="modal-body form-stack">
+        <div class="form-row">
+          <label>Theme Name<input class="field-input" id="th-name" placeholder="Midnight Amber" required></label>
+          <label>Scope
+            <select class="field-input" id="th-scope">
+              <option value="global">Global (~/.config/colosseum/themes)</option>
+              <option value="workspace">Workspace (.colosseum/themes)</option>
+            </select>
+          </label>
+        </div>
+        <div class="form-row">
+          <label>Base Preset (copy colors from)
+            <select class="field-input" id="th-base"></select>
+          </label>
+          <label style="justify-content:flex-end">
+            <span class="check-row" style="padding:7px 0"><input type="checkbox" id="th-light"><span>Light theme palette</span></span>
+          </label>
+        </div>
+        <div class="theme-editor-preview" id="th-live-preview"></div>
+        <div class="color-picker-grid" id="th-color-grid"></div>
+        <input type="file" id="theme-import-file" accept=".json" hidden>
+        <div class="modal-footer">
+          <button type="button" class="btn-ghost" id="theme-modal-cancel">Cancel</button>
+          <button type="submit" class="btn-primary">Save &amp; Apply Theme</button>
         </div>
       </form>
     </div>

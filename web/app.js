@@ -6,15 +6,29 @@
     sessions: [],
     activeSession: null,
     themes: [],
+    themesMeta: { themes_dir: "", workspace_themes_dir: "" },
     activeThemeIdx: 0,
     themeFilter: "all",
     themeQuery: "",
     packs: [],
     packsMeta: { packs_dir: "", workspace_packs_dir: "" },
+    mcpServers: [],
+    mcpMeta: { user_path: "", workspace_path: "" },
+    mcpToolsCache: new Map(),
     providers: [],
     models: [],
     recentModels: [],
     modelsForProvider: "",
+    provFormModels: [],
+    provModelsLoading: false,
+    provModelsError: "",
+    provModelFetchTimer: null,
+    provSnapshot: null,
+    routingSnapshot: null,
+    pendingLeaveAction: null,
+    wsBrowsePath: "",
+    wsBrowseParent: "",
+    wsBrowseHome: "",
     liveTools: [],
     streamSay: "",
     streamReasoning: "",
@@ -22,9 +36,12 @@
     sse: null,
     snippetTab: "curl",
     editingPackName: null,
+    editingMcpName: null,
+    editingThemeId: null,
     openKeys: new Set(),
     activityCache: new Map(),
     activityLoading: new Set(),
+    liveStepOpen: false,
     liveThinkOpen: false,
     stick: true,
     busySince: 0,
@@ -212,18 +229,51 @@
     if (cyc) cyc.title = `Theme: ${theme.name} — click for next`;
   }
 
+  const THEME_COLOR_KEYS = [
+    ["ink", "Background"],
+    ["panel", "Panel"],
+    ["raised", "Elevated"],
+    ["border", "Border"],
+    ["muted", "Muted"],
+    ["text", "Text"],
+    ["accent", "Accent"],
+    ["added", "Added / OK"],
+    ["removed", "Removed / Err"],
+    ["comment", "Comment"],
+    ["keyword", "Keyword"],
+    ["function", "Function"],
+    ["string", "String"],
+    ["number", "Number"],
+    ["type", "Type"],
+    ["heading", "Heading"],
+    ["link", "Link"],
+    ["code", "Code"],
+    ["emphasis", "Emphasis"],
+  ];
+
   function renderThemesGallery() {
     const grid = $("themes-grid");
+    const pathsEl = $("themes-paths");
+    if (pathsEl && state.themesMeta) {
+      pathsEl.innerHTML = `
+        <span class="path-tag">Global themes: ${esc(state.themesMeta.themes_dir || "")}</span>
+        <span class="path-tag">Workspace themes: ${esc(state.themesMeta.workspace_themes_dir || "")}</span>`;
+    }
     const q = state.themeQuery.trim().toLowerCase();
     const list = state.themes.filter((t) => {
       if (state.themeFilter === "dark" && t.is_light) return false;
       if (state.themeFilter === "light" && !t.is_light) return false;
+      if (state.themeFilter === "custom" && !t.custom) return false;
       if (q && !t.name.toLowerCase().includes(q) && !t.id.toLowerCase().includes(q)) return false;
       return true;
     });
 
     if (!list.length) {
-      grid.innerHTML = `<div class="card"><p class="muted-text" style="margin:0">No themes match "${esc(state.themeQuery)}".</p></div>`;
+      grid.innerHTML = `<div class="card"><p class="muted-text" style="margin:0">${
+        state.themeFilter === "custom"
+          ? "No custom themes yet. Click <strong>+ Custom Theme</strong> or <strong>Import JSON</strong> to create one (works in both Web UI and TUI)."
+          : `No themes match "${esc(state.themeQuery)}".`
+      }</p></div>`;
       return;
     }
 
@@ -232,31 +282,148 @@
         const c = t.colors;
         const active = t.index === state.activeThemeIdx;
         return `
-          <button type="button" class="theme-card ${active ? "active" : ""}" data-theme-idx="${t.index}">
-            <div class="theme-preview" style="background:${c.ink};color:${c.text}">
-              <div class="tp-lines">
-                <div><span style="color:${c.keyword}">&amp;read</span> <span style="color:${c.string}">src/agent.c</span></div>
-                <div style="color:${c.muted}">§out 128 lines &middot; 92% cache</div>
+          <div class="theme-card-wrap">
+            <button type="button" class="theme-card ${active ? "active" : ""}" data-theme-idx="${t.index}">
+              <div class="theme-preview" style="background:${c.ink};color:${c.text}">
+                <div class="tp-lines">
+                  <div><span style="color:${c.keyword}">&amp;read</span> <span style="color:${c.string}">src/agent.c</span></div>
+                  <div style="color:${c.muted}">§out 128 lines &middot; 92% cache</div>
+                </div>
+                <div class="tp-swatches">
+                  <span class="tp-swatch" style="background:${c.panel}"></span>
+                  <span class="tp-swatch" style="background:${c.raised}"></span>
+                  <span class="tp-swatch" style="background:${c.accent}"></span>
+                  <span class="tp-swatch" style="background:${c.added}"></span>
+                  <span class="tp-swatch" style="background:${c.removed}"></span>
+                </div>
               </div>
-              <div class="tp-swatches">
-                <span class="tp-swatch" style="background:${c.panel}"></span>
-                <span class="tp-swatch" style="background:${c.raised}"></span>
-                <span class="tp-swatch" style="background:${c.accent}"></span>
-                <span class="tp-swatch" style="background:${c.added}"></span>
-                <span class="tp-swatch" style="background:${c.removed}"></span>
+              <div class="theme-card-foot">
+                <span class="theme-card-name">${esc(t.name)}${t.custom ? ` <span class="pack-kind custom">custom</span>` : ""}</span>
+                <span class="theme-mode-tag ${active ? "active" : ""}">${active ? "active" : t.is_light ? "light" : "dark"}</span>
               </div>
+            </button>
+            <div class="theme-card-acts">
+              ${t.custom ? `<button type="button" class="chip-btn th-edit-btn" data-tid="${esc(t.id)}">Edit</button>` : `<button type="button" class="chip-btn th-clone-btn" data-tid="${esc(t.id)}">Customize</button>`}
+              <button type="button" class="chip-btn th-export-btn" data-tid="${esc(t.id)}">Export</button>
+              ${t.custom ? `<button type="button" class="chip-btn th-del-btn" data-tid="${esc(t.id)}" style="color:var(--removed)">Delete</button>` : ""}
             </div>
-            <div class="theme-card-foot">
-              <span class="theme-card-name">${esc(t.name)}</span>
-              <span class="theme-mode-tag ${active ? "active" : ""}">${active ? "active" : t.is_light ? "light" : "dark"}</span>
-            </div>
-          </button>`;
+          </div>`;
       })
       .join("");
 
     grid.querySelectorAll(".theme-card").forEach((btn) => {
       btn.addEventListener("click", () => selectTheme(Number(btn.dataset.themeIdx)));
     });
+    grid.querySelectorAll(".th-edit-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const th = state.themes.find((x) => x.id === btn.dataset.tid);
+        if (th) openThemeModal(th, false);
+      });
+    });
+    grid.querySelectorAll(".th-clone-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const th = state.themes.find((x) => x.id === btn.dataset.tid);
+        if (th) openThemeModal(th, true);
+      });
+    });
+    grid.querySelectorAll(".th-export-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        window.open(`/api/themes/${encodeURIComponent(btn.dataset.tid)}/export`, "_blank");
+      });
+    });
+    grid.querySelectorAll(".th-del-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (!confirm(`Delete custom theme '${btn.dataset.tid}'?`)) return;
+        try {
+          const res = await api(`/api/themes/${encodeURIComponent(btn.dataset.tid)}`, { method: "DELETE" });
+          state.themes = res.themes || [];
+          state.activeThemeIdx = res.active || 0;
+          $("badge-themes").textContent = String(state.themes.length);
+          if (res.theme) applyTheme(res.theme);
+          renderThemesGallery();
+          toast(`Deleted theme '${btn.dataset.tid}'`);
+        } catch (e) {
+          toast(e.message, "err");
+        }
+      });
+    });
+  }
+
+  function updateThemeEditorPreview() {
+    const prev = $("th-live-preview");
+    if (!prev) return;
+    const vals = {};
+    document.querySelectorAll("#th-color-grid .color-field").forEach((f) => {
+      vals[f.dataset.key] = f.querySelector(".color-field-hex").value.trim() || "#000000";
+    });
+    prev.style.background = vals.ink || "#101010";
+    prev.style.color = vals.text || "#ffffff";
+    prev.style.borderColor = vals.border || "#2c2c2c";
+    prev.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;padding:6px 8px;border-radius:4px;background:${esc(vals.panel)}">
+        <span style="color:${esc(vals.heading)};font-weight:600">Colosseum</span>
+        <span style="color:${esc(vals.accent)}">active · 94% cache</span>
+      </div>
+      <div style="padding:6px 8px;border-radius:4px;background:${esc(vals.raised)}">
+        <span style="color:${esc(vals.keyword)}">&amp;edit</span> <span style="color:${esc(vals.string)}">src/themes.c</span>
+        <div style="color:${esc(vals.added)}">+ added custom theme support</div>
+        <div style="color:${esc(vals.removed)}">- hardcoded palette limit</div>
+        <div style="color:${esc(vals.muted)}">/* Works in both Web UI &amp; native TUI */</div>
+      </div>`;
+  }
+
+  function fillThemeEditorColors(colors) {
+    const grid = $("th-color-grid");
+    grid.innerHTML = THEME_COLOR_KEYS.map(([key, label]) => {
+      const hex = (colors && colors[key]) || "#101010";
+      return `
+        <div class="color-field" data-key="${key}">
+          <input type="color" value="${esc(hex)}" aria-label="${esc(label)}">
+          <div class="color-field-meta">
+            <span class="color-field-name">${esc(label)}</span>
+            <input type="text" class="color-field-hex" value="${esc(hex)}" maxlength="7" spellcheck="false">
+          </div>
+        </div>`;
+    }).join("");
+    grid.querySelectorAll(".color-field").forEach((f) => {
+      const picker = f.querySelector('input[type="color"]');
+      const hexInp = f.querySelector(".color-field-hex");
+      picker.addEventListener("input", () => {
+        hexInp.value = picker.value;
+        updateThemeEditorPreview();
+      });
+      hexInp.addEventListener("input", () => {
+        const v = hexInp.value.trim();
+        if (/^#[0-9a-fA-F]{6}$/.test(v)) picker.value = v;
+        updateThemeEditorPreview();
+      });
+    });
+    updateThemeEditorPreview();
+  }
+
+  function openThemeModal(baseTheme = null, asClone = false) {
+    const baseSel = $("th-base");
+    baseSel.innerHTML = state.themes
+      .map((t) => `<option value="${esc(t.id)}">${esc(t.name)}${t.custom ? " (custom)" : ""}</option>`)
+      .join("");
+    const src = baseTheme || state.themes[state.activeThemeIdx] || state.themes[0];
+    state.editingThemeId = baseTheme && baseTheme.custom && !asClone ? baseTheme.id : null;
+    $("theme-modal-title").textContent = state.editingThemeId
+      ? `Edit Custom Theme: ${baseTheme.name}`
+      : "Create Custom Theme";
+    $("th-name").value = state.editingThemeId
+      ? baseTheme.name
+      : asClone && baseTheme
+      ? `${baseTheme.name} Custom`
+      : "";
+    $("th-light").checked = !!(src && src.is_light);
+    $("th-scope").value =
+      baseTheme && baseTheme.source_path && baseTheme.source_path.includes(".colosseum")
+        ? "workspace"
+        : "global";
+    if (src) baseSel.value = src.id;
+    fillThemeEditorColors((src && src.colors) || {});
+    $("theme-modal").hidden = false;
   }
 
   async function selectTheme(idx) {
@@ -279,16 +446,29 @@
     if (bd) bd.hidden = !open;
   }
 
-  function switchView(name) {
+  function switchViewNow(name) {
     state.view = name;
     document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
     document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${name}`));
     setSidebarOpen(false);
     if (name === "chat") $("composer-input").focus();
     if (name === "packs") loadPacks();
+    if (name === "mcp") loadMcpServers();
     if (name === "themes") renderThemesGallery();
     if (name === "providers") loadProviders();
     if (name === "backend") renderBackendView();
+  }
+
+  function switchView(name, opts = {}) {
+    if (name === state.view) {
+      setSidebarOpen(false);
+      return;
+    }
+    if (!opts.force && state.view === "providers" && getProvidersDirtyInfo().any) {
+      confirmLeaveProviders(() => switchViewNow(name));
+      return;
+    }
+    switchViewNow(name);
   }
 
   function renderSessionsList() {
@@ -341,12 +521,14 @@
           }
           return;
         }
-        try {
-          await loadSession(sid);
-          switchView("chat");
-        } catch (e) {
-          toast(e.message, "err");
-        }
+        confirmLeaveProviders(async () => {
+          try {
+            await loadSession(sid);
+            switchViewNow("chat");
+          } catch (e) {
+            toast(e.message, "err");
+          }
+        });
       });
     });
   }
@@ -549,7 +731,7 @@
     return out.join(", ");
   }
 
-  // Port of tui/chat.c chat_project(): groups raw session events into messages + terminal status blocks.
+  // Groups raw session events into messages + terminal status blocks, nesting thoughts under statuses.
   function projectChat(events) {
     const entries = [];
     let group = null;
@@ -557,23 +739,41 @@
     for (let first = 0; first < events.length; ) {
       const head = events[first];
       let end = first;
+      const turnThoughts = [];
+      let hasWorkInTurn = false;
+
       while (end < events.length && events[end].turn === head.turn) {
         const e = events[end];
-        if (
-          e.kind === "say" ||
-          e.kind === "user" ||
-          e.kind === "partial" ||
-          e.kind === "compact" ||
-          e.kind === "thoughts" ||
-          e.kind === "reasoning"
-        ) {
-          entries.push({ type: "message", event: e });
-          group = null;
+        if (e.kind === "status" || e.kind === "out" || e.kind === "err") {
+          hasWorkInTurn = true;
         }
         end++;
       }
 
+      for (let i = first; i < end; i++) {
+        const e = events[i];
+        if (e.kind === "thoughts" || e.kind === "reasoning") {
+          if (e.body && e.body.trim()) {
+            if (hasWorkInTurn) {
+              turnThoughts.push(e);
+            } else {
+              entries.push({ type: "message", event: e });
+              group = null;
+            }
+          }
+        } else if (
+          e.kind === "say" ||
+          e.kind === "user" ||
+          e.kind === "partial" ||
+          e.kind === "compact"
+        ) {
+          entries.push({ type: "message", event: e });
+          group = null;
+        }
+      }
+
       let timedTurn = 0;
+      let attachedThoughts = false;
       for (let i = first; i < end; i++) {
         const e = events[i];
         const isStatus = e.kind === "status";
@@ -592,13 +792,24 @@
             status: isStatus ? e.body : "",
             explicitStatus: isStatus,
             events: [],
+            thoughts: [],
             turns: [],
             elapsedMs: 0,
+            actionCount: 0,
+            errorCount: 0,
             hasError: false,
           };
           entries.push(group);
         }
+        if (!attachedThoughts && turnThoughts.length) {
+          group.thoughts.push(...turnThoughts);
+          attachedThoughts = true;
+        }
         group.events.push(e);
+        if (e.kind === "out" || e.kind === "err") {
+          group.actionCount++;
+          if (e.kind === "err") group.errorCount++;
+        }
         if (!isStatus && !group.turns.includes(e.turn)) {
           group.turns.push(e.turn);
         }
@@ -607,6 +818,11 @@
           timedTurn = e.turn;
         }
         if (protoErr) group = null;
+      }
+      if (!attachedThoughts && turnThoughts.length) {
+        for (const th of turnThoughts) {
+          entries.push({ type: "message", event: th });
+        }
       }
       first = end;
     }
@@ -833,9 +1049,10 @@
     );
     if (!missing.length) return;
     missing.forEach((t) => state.activityLoading.add(`${sid}:${t}`));
-    const bodyEl = blockEl && blockEl.querySelector(".sb-body");
-    if (bodyEl) {
-      bodyEl.innerHTML = `<div class="sb-loading"><span class="spinner" aria-hidden="true"></span><span>Loading command details…</span></div>`;
+    const detailEl =
+      blockEl && (blockEl.querySelector(".sb-details") || blockEl.querySelector(".sb-body"));
+    if (detailEl) {
+      detailEl.innerHTML = `<div class="sb-loading"><span class="spinner" aria-hidden="true"></span><span>Loading command details…</span></div>`;
     }
     try {
       const res = await api(`/api/sessions/${sid}/activity?turns=${missing.join(",")}`);
@@ -849,13 +1066,13 @@
         }
       }
     } catch (e) {
-      if (bodyEl) bodyEl.innerHTML = `<div class="act-note is-err">${esc(e.message)}</div>`;
+      if (detailEl) detailEl.innerHTML = `<div class="act-note is-err">${esc(e.message)}</div>`;
       return;
     } finally {
       missing.forEach((t) => state.activityLoading.delete(`${sid}:${t}`));
     }
-    if (bodyEl && state.activeSession && state.activeSession.id === sid) {
-      bodyEl.innerHTML = renderActivityDetails(sid, turns, []);
+    if (detailEl && state.activeSession && state.activeSession.id === sid) {
+      detailEl.innerHTML = renderActivityDetails(sid, turns, []);
     }
   }
 
@@ -881,19 +1098,33 @@
       </details>`;
   }
 
-  function renderStatusBlock(sid, entry) {
+  function renderStatusBlock(sid, entry, compactLive = false) {
     const open = state.openKeys.has(entry.key);
     const dots =
       entry.explicitStatus && !/(\.\.\.|…)$/.test(entry.label) ? "..." : "";
     const dur = fmtDuration(entry.elapsedMs);
     const metaParts = [];
-    if (entry.counts) metaParts.push(entry.counts);
-    if (dur) metaParts.push(dur);
+    if (compactLive) {
+      if (entry.actionCount > 0) {
+        metaParts.push(`${entry.actionCount} action${entry.actionCount === 1 ? "" : "s"}`);
+      }
+      if (entry.errorCount > 0) {
+        metaParts.push(`${entry.errorCount} error${entry.errorCount === 1 ? "" : "s"}`);
+      }
+      if (dur) metaParts.push(dur);
+    } else {
+      if (entry.counts) metaParts.push(entry.counts);
+      else if (entry.actionCount > 0) {
+        metaParts.push(`${entry.actionCount} action${entry.actionCount === 1 ? "" : "s"}`);
+      }
+      if (dur) metaParts.push(dur);
+    }
     const metaHtml = metaParts.length
       ? `<span class="sb-meta${entry.hasError ? " err" : ""}">${esc(metaParts.join(" · "))}</span>`
       : "";
     const hasTurns = entry.turns.length > 0;
-    if (!hasTurns) {
+    const hasThoughts = entry.thoughts && entry.thoughts.length > 0;
+    if (!hasTurns && !hasThoughts) {
       return `
         <div class="status-block static">
           <div class="sb-head">
@@ -903,7 +1134,10 @@
           </div>
         </div>`;
     }
-    const bodyHtml = open ? renderActivityDetails(sid, entry.turns, entry.events) : "";
+    const thoughtsHtml = hasThoughts
+      ? `<div class="sb-thoughts-group">${entry.thoughts.map(renderThoughtRow).join("")}</div>`
+      : "";
+    const detailsHtml = open && hasTurns ? renderActivityDetails(sid, entry.turns, entry.events) : "";
     return `
       <details class="status-block${entry.hasError ? " has-err" : ""}" data-key="${entry.key}" data-turns="${entry.turns.join(",")}"${open ? " open" : ""}>
         <summary class="sb-head">
@@ -911,7 +1145,58 @@
           <span class="sb-label">${esc(entry.label + dots)}</span>
           ${metaHtml}
         </summary>
-        <div class="sb-body">${bodyHtml}</div>
+        <div class="sb-body">${thoughtsHtml}<div class="sb-details">${detailsHtml}</div></div>
+      </details>`;
+  }
+
+  function renderWorkSegment(sid, seg, isLiveTail) {
+    if (!seg.items.length) return "";
+    // During active execution, show concise statuses with action counts directly (thoughts hidden under statuses).
+    if (isLiveTail) {
+      const inner = seg.items
+        .map((it) => (it.kind === "status" ? renderStatusBlock(sid, it.entry, true) : it.html))
+        .join("");
+      return `<div class="work-rail live">${inner}</div>`;
+    }
+    // Single orphan thought (no statuses/actions): keep as one clean collapsed row.
+    if (seg.items.length === 1 && seg.items[0].kind === "thought") {
+      return `<div class="work-rail">${seg.items[0].html}</div>`;
+    }
+    // Completed work sequence -> collapse the entire wall behind a single clean step-list toggle!
+    const statusItems = seg.items.filter((it) => it.kind === "status");
+    const stepCount = statusItems.length;
+    let totalActions = 0;
+    let totalErrors = 0;
+    let totalMs = 0;
+    for (const it of statusItems) {
+      totalActions += it.entry.actionCount || 0;
+      totalErrors += it.entry.errorCount || 0;
+      totalMs += it.entry.elapsedMs || 0;
+    }
+    const summaryKey = `ws-${seg.firstKey}`;
+    const open = state.openKeys.has(summaryKey);
+    const title =
+      stepCount > 1
+        ? `${stepCount} steps`
+        : stepCount === 1
+        ? statusItems[0].entry.label
+        : `${seg.items.length} activity items`;
+    const metaParts = [];
+    if (totalActions > 0) metaParts.push(`${totalActions} action${totalActions === 1 ? "" : "s"}`);
+    if (totalErrors > 0) metaParts.push(`${totalErrors} error${totalErrors === 1 ? "" : "s"}`);
+    const dur = fmtDuration(totalMs);
+    if (dur) metaParts.push(dur);
+    const inner = seg.items
+      .map((it) => (it.kind === "status" ? renderStatusBlock(sid, it.entry, false) : it.html))
+      .join("");
+    return `
+      <details class="work-summary${totalErrors > 0 ? " has-err" : ""}" data-key="${summaryKey}"${open ? " open" : ""}>
+        <summary class="work-summary-head">
+          <span class="sb-chev" aria-hidden="true"></span>
+          <span class="work-summary-title">${esc(title)}</span>
+          ${metaParts.length ? `<span class="work-summary-meta${totalErrors > 0 ? " err" : ""}">${esc(metaParts.join(" · "))}</span>` : ""}
+        </summary>
+        <div class="work-summary-body">${inner}</div>
       </details>`;
   }
 
@@ -921,30 +1206,35 @@
     const events = (sess && sess.events) || [];
     const hero = $("welcome-hero");
     const box = $("chat-messages");
+    const busy = !!(state.status && state.status.busy);
 
     const hasContent =
       events.length > 0 || state.streamSay || state.streamReasoning || state.liveTools.length > 0;
     hero.hidden = hasContent;
 
     const entries = projectChat(events);
-    let html = "";
-    let railItems = [];
-    const flushRail = () => {
-      if (railItems.length) {
-        html += `<div class="work-rail">${railItems.join("")}</div>`;
-        railItems = [];
+    const blocks = [];
+    let curSeg = null;
+    const flushSeg = () => {
+      if (curSeg && curSeg.items.length) {
+        blocks.push({ type: "rail", seg: curSeg });
       }
+      curSeg = null;
+    };
+    const pushRailItem = (key, item) => {
+      if (!curSeg) curSeg = { firstKey: key, items: [] };
+      curSeg.items.push(item);
     };
 
     for (const entry of entries) {
       if (entry.type === "status") {
-        railItems.push(renderStatusBlock(sid, entry));
+        pushRailItem(entry.key, { kind: "status", entry });
         continue;
       }
       const e = entry.event;
       if (e.kind === "reasoning" || e.kind === "thoughts") {
         if (e.body && e.body.trim()) {
-          railItems.push(renderThoughtRow(e));
+          pushRailItem(`th-${e.id}`, { kind: "thought", html: renderThoughtRow(e) });
         }
         continue;
       }
@@ -952,38 +1242,43 @@
         const body = e.body || "";
         const sp = body.indexOf(" ");
         const txt = sp >= 0 ? body.slice(sp + 1) : body;
-        railItems.push(
-          `<div class="status-block static"><div class="sb-head"><span class="sb-dot">◌</span><span class="sb-label">${esc(txt)} <span class="muted-text">(incomplete)</span></span></div></div>`
-        );
+        pushRailItem(`pt-${e.id}`, {
+          kind: "other",
+          html: `<div class="status-block static"><div class="sb-head"><span class="sb-dot">◌</span><span class="sb-label">${esc(txt)} <span class="muted-text">(incomplete)</span></span></div></div>`,
+        });
         continue;
       }
       if (e.kind === "ask") {
         const nl = (e.body || "").indexOf("\n");
         const q = (nl >= 0 ? e.body.slice(0, nl) : e.body || "").replace(/ \[multi\]$/, "");
-        railItems.push(
-          `<div class="ask-line"><span class="ask-q">? ${esc(q)}</span>${e.answer ? `<span class="ask-a">↳ ${esc(e.answer)}</span>` : ""}</div>`
-        );
+        pushRailItem(`ask-${e.id}`, {
+          kind: "other",
+          html: `<div class="ask-line"><span class="ask-q">? ${esc(q)}</span>${e.answer ? `<span class="ask-a">↳ ${esc(e.answer)}</span>` : ""}</div>`,
+        });
         continue;
       }
 
-      flushRail();
+      flushSeg();
       if (e.kind === "user") {
-        html += `
+        blocks.push({
+          type: "html",
+          html: `
           <article class="msg-user" data-raw="${esc(e.body)}">
             <div class="msg-body">${renderMarkdown(e.body)}</div>
             <div class="msg-hover-bar">
               <span class="msg-turn-tag">#${e.turn}</span>
               <button type="button" class="tiny-copy-btn" data-copy-msg title="Copy message">Copy</button>
             </div>
-          </article>`;
+          </article>`,
+        });
       } else if (e.kind === "compact") {
         const nl = (e.body || "").indexOf("\n");
         const first = nl >= 0 ? e.body.slice(0, nl) : e.body || "Context compacted";
         const rest = nl >= 0 ? e.body.slice(nl + 1).trim() : "";
-        html += `<div class="divider-line"><span>${esc(first)}</span></div>`;
+        let ch = `<div class="divider-line"><span>${esc(first)}</span></div>`;
         if (rest) {
           const ck = `cp-${e.id}`;
-          html += `
+          ch += `
             <details class="think" data-key="${ck}"${state.openKeys.has(ck) ? " open" : ""}>
               <summary class="think-head">
                 <span class="think-icon" aria-hidden="true">⟳</span>
@@ -994,10 +1289,13 @@
               <div class="think-body-wrap"><div class="think-body">${esc(rest)}</div></div>
             </details>`;
         }
+        blocks.push({ type: "html", html: ch });
       } else if (e.kind === "say") {
         if (e.body && e.body.trim()) {
           const cycle = e.cycle_ms ? `Cycle · ${fmtDuration(e.cycle_ms)}` : e.elapsed_ms ? fmtDuration(e.elapsed_ms) : "";
-          html += `
+          blocks.push({
+            type: "html",
+            html: `
             <article class="msg-agent" data-raw="${esc(e.body)}">
               <span class="agent-dot" aria-hidden="true">●</span>
               <div class="msg-agent-inner">
@@ -1007,11 +1305,20 @@
                   <button type="button" class="tiny-copy-btn" data-copy-msg title="Copy reply">Copy</button>
                 </div>
               </div>
-            </article>`;
+            </article>`,
+          });
         }
       }
     }
-    flushRail();
+    flushSeg();
+
+    const html = blocks
+      .map((blk, i) => {
+        if (blk.type === "html") return blk.html;
+        const isLiveTail = busy && i === blocks.length - 1;
+        return renderWorkSegment(sid, blk.seg, isLiveTail);
+      })
+      .join("");
 
     box.innerHTML = html;
 
@@ -1066,52 +1373,69 @@
     }
     el.hidden = false;
 
-    // Fast path: only live reasoning grew -> update text in place so ticker scrolls smoothly!
-    const sig = `${state.streamReasoning ? 1 : 0}|${state.liveThinkOpen ? 1 : 0}|${liveSignature()}|${state.streamSay.length}`;
-    const win = el.querySelector(".think-window");
-    if (el.dataset.sig === sig && win) {
-      win.textContent = state.streamReasoning;
-      const meta = el.querySelector(".think-live .think-meta");
-      if (meta) meta.textContent = `${fmtChars(state.streamReasoning.length)} chars`;
-      if (!state.liveThinkOpen) {
-        win.scrollTop = win.scrollHeight;
+    const actCount = state.liveTools.length;
+    const lbl = (state.status && state.status.live_status) || (state.streamReasoning ? "Thinking" : "Working");
+    const dots = /(\.\.\.|…)$/.test(lbl) ? "" : "...";
+    const metaLabel =
+      actCount > 0
+        ? `${actCount} action${actCount === 1 ? "" : "s"}`
+        : state.streamReasoning
+        ? `${fmtChars(state.streamReasoning.length)} chars`
+        : "";
+
+    // Fast path: only live reasoning grew -> update counters/ticker in place without re-rendering DOM.
+    const sig = `${state.streamReasoning ? 1 : 0}|${state.liveStepOpen ? 1 : 0}|${state.liveThinkOpen ? 1 : 0}|${liveSignature()}|${state.streamSay.length}`;
+    if (el.dataset.sig === sig) {
+      const stepMeta = el.querySelector(".live-step-meta");
+      if (stepMeta) stepMeta.textContent = metaLabel;
+      const win = el.querySelector(".think-window");
+      if (win) {
+        win.textContent = state.streamReasoning;
+        const meta = el.querySelector(".think-live .think-meta");
+        if (meta) meta.textContent = `${fmtChars(state.streamReasoning.length)} chars`;
+        if (!state.liveThinkOpen) win.scrollTop = win.scrollHeight;
       }
       scrollChatBottom();
       return;
     }
     el.dataset.sig = sig;
 
-    let rail = "";
-    if (state.streamReasoning) {
-      rail += `
-        <div class="think think-live${state.liveThinkOpen ? " open" : ""}">
-          <button type="button" class="think-head" data-live-think>
-            <span class="think-icon spin" aria-hidden="true">✻</span>
-            <span class="think-title shimmer">Thinking</span>
-            <span class="think-meta">${fmtChars(state.streamReasoning.length)} chars</span>
-            <span class="think-mode-hint">${state.liveThinkOpen ? "fold" : "expand"}</span>
-            <span class="chev" aria-hidden="true"></span>
-          </button>
-          <div class="think-window">${esc(state.streamReasoning)}</div>
-        </div>`;
-    }
-    if (state.liveTools.length) {
-      rail += `<div class="live-tools">${state.liveTools.map(liveToolRowHtml).join("")}</div>`;
-    }
-    if (busy && !state.streamReasoning && !state.liveTools.length) {
-      const lbl = (state.status && state.status.live_status) || "Working";
-      const dots = /(\.\.\.|…)$/.test(lbl) ? "" : "...";
-      rail += `
-        <div class="status-block live">
-          <div class="sb-head">
-            <span class="spinner accent" aria-hidden="true"></span>
-            <span class="sb-label shimmer">${esc(lbl + dots)}</span>
-          </div>
-        </div>`;
+    const canExpand = !!(state.streamReasoning || state.liveTools.length);
+    let bodyHtml = "";
+    if (state.liveStepOpen && canExpand) {
+      if (state.streamReasoning) {
+        bodyHtml += `
+          <div class="think think-live${state.liveThinkOpen ? " open" : ""}">
+            <button type="button" class="think-head" data-live-think>
+              <span class="think-icon spin" aria-hidden="true">✻</span>
+              <span class="think-title shimmer">Thinking</span>
+              <span class="think-meta">${fmtChars(state.streamReasoning.length)} chars</span>
+              <span class="think-mode-hint">${state.liveThinkOpen ? "fold" : "expand"}</span>
+              <span class="chev" aria-hidden="true"></span>
+            </button>
+            <div class="think-window">${esc(state.streamReasoning)}</div>
+          </div>`;
+      }
+      if (state.liveTools.length) {
+        bodyHtml += `<div class="live-tools">${state.liveTools.map(liveToolRowHtml).join("")}</div>`;
+      }
     }
 
     let html = "";
-    if (rail) html += `<div class="work-rail live">${rail}</div>`;
+    if (busy || canExpand) {
+      html += `
+        <div class="work-rail live">
+          <div class="live-step${state.liveStepOpen && canExpand ? " open" : ""}">
+            <button type="button" class="live-step-toggle" data-live-step${canExpand ? "" : " disabled"}>
+              <span class="spinner accent" aria-hidden="true"></span>
+              <span class="sb-label shimmer">${esc(lbl + dots)}</span>
+              <span class="sb-meta live-step-meta">${esc(metaLabel)}</span>
+              ${canExpand ? `<span class="chev" aria-hidden="true"></span>` : ""}
+            </button>
+            ${bodyHtml ? `<div class="live-step-body">${bodyHtml}</div>` : ""}
+          </div>
+        </div>`;
+    }
     if (state.streamSay) {
       html += `
         <article class="msg-agent streaming">
@@ -1226,6 +1550,12 @@
         navigator.clipboard.writeText(body ? body.textContent : "");
         copyThink.textContent = "Copied";
         setTimeout(() => (copyThink.textContent = "Copy"), 1400);
+        return;
+      }
+      if (ev.target.closest("[data-live-step]")) {
+        state.liveStepOpen = !state.liveStepOpen;
+        $("live-region").dataset.sig = "";
+        renderLiveRegion();
         return;
       }
       if (ev.target.closest("[data-live-think]")) {
@@ -1441,7 +1771,23 @@
     });
 
     document.querySelectorAll(".edit-pack-btn").forEach((b) => {
-      b.addEventListener("click", () => openPackModal(state.packs.find((x) => x.name === b.dataset.pack)));
+      b.addEventListener("click", async () => {
+        const pk = state.packs.find((x) => x.name === b.dataset.pack);
+        if (!pk) return;
+        if (pk.source_path && pk.source_path.endsWith(".lua")) {
+          try {
+            const src = await api(`/api/packs/${encodeURIComponent(pk.name)}/source`);
+            openPackInstallModal({
+              title: `Edit LuaJIT Addon: ${pk.name}`,
+              filename: `${pk.name}.lua`,
+              content: src.content || "",
+              scope: pk.source_path.includes(".colosseum") ? "workspace" : "global",
+            });
+            return;
+          } catch (_) {}
+        }
+        openPackModal(pk);
+      });
     });
     document.querySelectorAll(".del-pack-btn").forEach((b) => {
       b.addEventListener("click", async () => {
@@ -1466,9 +1812,63 @@
     $("prompt-meta").textContent = `${(res.chars || 0).toLocaleString()} chars · ~${(res.approx_tokens || 0).toLocaleString()} tokens`;
   }
 
+  const LUA_ADDON_TEMPLATE = `-- Colosseum LuaJIT Pack Addon
+-- Available globals:
+--   ctx  = { command, pack, arg, body, root }
+--   colo = { ok(msg), err(msg), read(path), write(path, data), exists(path),
+--            list_dir(path), exec(cmd), http(method, url, body, headers),
+--            json_encode(tbl), json_decode(str), env(name) }
+
+return {
+  name = "mytools",
+  description = "Custom LuaJIT tools for this agent",
+  enabled = true,
+  instructions = "Use &hello <name> when asked for a custom greeting, or &count_lines <path> to count lines quickly.",
+  commands = {
+    hello = {
+      signature = "&hello <name>",
+      description = "Return a friendly greeting from LuaJIT.",
+      header = true,
+      body = false,
+      run = function(ctx)
+        if ctx.arg == "" then
+          return colo.err("missing <name> argument")
+        end
+        return colo.ok("Hello, " .. ctx.arg .. "! Workspace: " .. ctx.root)
+      end
+    },
+    count_lines = {
+      signature = "&count_lines <path>",
+      description = "Count lines in a workspace file using LuaJIT.",
+      header = true,
+      body = false,
+      run = function(ctx)
+        if ctx.arg == "" then return colo.err("missing <path>") end
+        local text, err = colo.read(ctx.arg)
+        if not text then return colo.err(err or "failed to read file") end
+        local lines = 0
+        for _ in text:gmatch("[^\\n]+") do lines = lines + 1 end
+        return colo.ok(ctx.arg .. ": " .. tostring(lines) .. " non-empty lines (" .. tostring(#text) .. " bytes)")
+      end
+    }
+  }
+}
+`;
+
+  function openPackInstallModal(opts = {}) {
+    $("pack-install-title").textContent = opts.title || "Install Pack Addon (LuaJIT / INI)";
+    $("pi-filename").value = opts.filename || "mytools.lua";
+    $("pi-scope").value = opts.scope || "global";
+    $("pi-source").value = "";
+    $("pi-content").value = opts.content !== undefined ? opts.content : LUA_ADDON_TEMPLATE;
+    $("pack-install-modal").hidden = false;
+  }
+
   function addCmdEditorRow(cmd = {}) {
     const row = document.createElement("div");
     row.className = "cmd-editor-row";
+    const h = cmd.handler || "lua";
+    const isLua = h === "lua";
     row.innerHTML = `
       <div class="form-row">
         <label>Command Name (no &amp;)<input class="field-input cmd-name" value="${esc(cmd.name || "")}" placeholder="lookup_ticket" required></label>
@@ -1478,20 +1878,65 @@
       <div class="form-row">
         <label>Handler Type
           <select class="field-input cmd-handler">
-            <option value="exec" ${cmd.handler === "exec" ? "selected" : ""}>exec (shell command)</option>
-            <option value="webhook" ${cmd.handler === "webhook" ? "selected" : ""}>webhook (HTTP POST JSON)</option>
-            <option value="external" ${!cmd.handler || cmd.handler === "external" ? "selected" : ""}>external (SSE + /api/tool-calls)</option>
+            <option value="lua" ${h === "lua" ? "selected" : ""}>lua (LuaJIT script)</option>
+            <option value="exec" ${h === "exec" ? "selected" : ""}>exec (shell command)</option>
+            <option value="webhook" ${h === "webhook" ? "selected" : ""}>webhook (HTTP POST JSON)</option>
+            <option value="external" ${h === "external" ? "selected" : ""}>external (SSE + /api/tool-calls)</option>
           </select>
         </label>
-        <label>Target (shell command or URL)<input class="field-input cmd-target" value="${esc(cmd.target || "")}" placeholder="echo $COLO_ARG  OR  http://127.0.0.1:9000/hook"></label>
+        <label>Timeout (sec)<input type="number" class="field-input cmd-timeout" value="${esc(cmd.timeout || 30)}" min="1" max="600"></label>
       </div>
+      <label><span class="cmd-target-lbl">${isLua ? "LuaJIT Script (receives global ctx &amp; colo)" : "Target (shell command or URL)"}</span>
+        <textarea class="field-input mono-textarea cmd-target" rows="${isLua ? 4 : 1}" spellcheck="false" placeholder="${isLua ? 'if ctx.arg == "" then return colo.err("missing arg") end\nreturn colo.ok("Got: " .. ctx.arg)' : 'echo $COLO_ARG  OR  http://127.0.0.1:9000/hook'}">${esc(cmd.target || "")}</textarea>
+      </label>
+      <div class="lua-test-out" hidden></div>
       <div class="section-row">
         <div style="display:flex;gap:14px">
           <label class="check-row"><input type="checkbox" class="cmd-hdr" ${cmd.takes_header !== false ? "checked" : ""}><span>Takes header args</span></label>
           <label class="check-row"><input type="checkbox" class="cmd-body" ${cmd.takes_body ? "checked" : ""}><span>Takes multiline body</span></label>
         </div>
-        <button type="button" class="chip-btn rm-cmd-row" style="color:var(--removed)">Remove</button>
+        <div style="display:flex;gap:6px">
+          <button type="button" class="chip-btn test-lua-btn" ${isLua ? "" : "hidden"}>Test Lua</button>
+          <button type="button" class="chip-btn rm-cmd-row" style="color:var(--removed)">Remove</button>
+        </div>
       </div>`;
+    const hSel = row.querySelector(".cmd-handler");
+    const tArea = row.querySelector(".cmd-target");
+    const tLbl = row.querySelector(".cmd-target-lbl");
+    const testBtn = row.querySelector(".test-lua-btn");
+    const testOut = row.querySelector(".lua-test-out");
+    hSel.addEventListener("change", () => {
+      const luaNow = hSel.value === "lua";
+      tLbl.textContent = luaNow ? "LuaJIT Script (receives global ctx & colo)" : "Target (shell command or URL)";
+      tArea.rows = luaNow ? 4 : 1;
+      tArea.placeholder = luaNow
+        ? 'if ctx.arg == "" then return colo.err("missing arg") end\nreturn colo.ok("Got: " .. ctx.arg)'
+        : "echo $COLO_ARG  OR  http://127.0.0.1:9000/hook";
+      testBtn.hidden = !luaNow;
+      if (!luaNow) testOut.hidden = true;
+    });
+    testBtn.addEventListener("click", async () => {
+      const code = tArea.value.trim();
+      const cname = row.querySelector(".cmd-name").value.trim() || "test";
+      if (!code) return toast("Enter LuaJIT code first", "err");
+      testBtn.disabled = true;
+      testOut.hidden = false;
+      testOut.className = "lua-test-out";
+      testOut.textContent = "Running in LuaJIT...";
+      try {
+        const res = await api("/api/packs/test", {
+          method: "POST",
+          body: { command: cname, lua_code: code, argument: "sample", body: "" },
+        });
+        testOut.className = `lua-test-out ${res.ok ? "" : "err"}`;
+        testOut.textContent = `[§${res.kind}] ${res.output}`;
+      } catch (e) {
+        testOut.className = "lua-test-out err";
+        testOut.textContent = e.message;
+      } finally {
+        testBtn.disabled = false;
+      }
+    });
     row.querySelector(".rm-cmd-row").addEventListener("click", () => row.remove());
     $("pk-commands-list").appendChild(row);
   }
@@ -1510,9 +1955,265 @@
     if (cmds.length) {
       cmds.forEach(addCmdEditorRow);
     } else {
-      addCmdEditorRow({ name: "ping_service", signature: "&ping_service <name>", description: "Check service status", handler: "exec", target: "echo \"Service $COLO_ARG is OK\"", takes_header: true, takes_body: false });
+      addCmdEditorRow({
+        name: "hello",
+        signature: "&hello <name>",
+        description: "Return a custom greeting using LuaJIT",
+        handler: "lua",
+        target: 'if ctx.arg == "" then return colo.err("missing name") end\nreturn colo.ok("Hello, " .. ctx.arg .. " from " .. ctx.root)',
+        takes_header: true,
+        takes_body: false,
+      });
     }
     $("pack-modal").hidden = false;
+  }
+
+  // ---------- MCP Servers ----------
+
+  async function loadMcpServers() {
+    try {
+      const res = await api("/api/mcp");
+      state.mcpServers = res.servers || [];
+      state.mcpMeta = { user_path: res.user_path || "", workspace_path: res.workspace_path || "" };
+      const enabledN = state.mcpServers.filter((s) => s.enabled).length;
+      const badge = $("badge-mcp");
+      if (badge) badge.textContent = `${enabledN}/${state.mcpServers.length}`;
+      const paths = $("mcp-paths");
+      if (paths) {
+        paths.innerHTML = `
+          <span class="path-tag">Global mcp.json: ${esc(state.mcpMeta.user_path)}</span>
+          <span class="path-tag">Workspace mcp.json: ${esc(state.mcpMeta.workspace_path)}</span>`;
+      }
+      renderMcpServers();
+    } catch (e) {
+      toast(e.message, "err");
+    }
+  }
+
+  function renderMcpServers() {
+    const grid = $("mcp-servers-grid");
+    if (!grid) return;
+    if (!state.mcpServers.length) {
+      grid.innerHTML = `<div class="card"><p class="muted-text" style="margin:0">No MCP servers configured yet. Click <strong>+ Add MCP Server</strong> or <strong>Import JSON</strong> to connect any <code>stdio</code> or <code>Streamable HTTP</code> MCP server. The agent invokes them via <code>&amp;mcp</code>.</p></div>`;
+      return;
+    }
+    grid.innerHTML = state.mcpServers
+      .map((s) => {
+        const endpoint =
+          s.transport === "http"
+            ? s.url
+            : `${s.command}${s.args && s.args.length ? " " + s.args.join(" ") : ""}`;
+        const cached = state.mcpToolsCache.get(s.name);
+        let toolsHtml = "";
+        if (cached) {
+          if (cached.error) {
+            toolsHtml = `<div class="lua-test-out err">${esc(cached.error)}</div>`;
+          } else {
+            const tlist = cached.tools || [];
+            toolsHtml = `<div class="mcp-tools-box">${
+              tlist.length
+                ? tlist
+                    .map(
+                      (t) => `
+                  <div class="mcp-tool-item">
+                    <div class="mcp-tool-head">
+                      <span class="mcp-tool-name">${esc(t.name)}</span>
+                      <span class="mcp-tool-schema" title="${esc(t.schema)}">${esc(t.schema)}</span>
+                    </div>
+                    ${t.description ? `<div class="mcp-tool-desc">${esc(t.description)}</div>` : ""}
+                  </div>`
+                    )
+                    .join("")
+                : `<span class="muted-text">Connected — server exposes 0 tools.</span>`
+            }</div>`;
+          }
+        }
+        return `
+          <div class="pack-card ${s.enabled ? "enabled" : "disabled"}">
+            <div class="pack-card-hdr">
+              <div class="pack-title-row">
+                <span class="pack-name">${esc(s.name)}</span>
+                <span class="pack-kind custom">${esc(s.transport)}</span>
+                <span class="pack-kind">${esc(s.scope || "global")}</span>
+                ${s.connected ? `<span class="tool-badge ok">connected</span>` : ""}
+              </div>
+              <label class="switch" title="Enable or disable ${esc(s.name)}">
+                <input type="checkbox" class="mcp-toggle" data-mcp="${esc(s.name)}" ${s.enabled ? "checked" : ""}>
+                <span class="slider"></span>
+              </label>
+            </div>
+            ${s.description ? `<p class="pack-desc">${esc(s.description)}</p>` : ""}
+            <div class="provider-url" title="${esc(endpoint)}">${esc(endpoint)}</div>
+            ${toolsHtml}
+            <div class="pack-card-foot">
+              <button type="button" class="chip-btn mcp-test-btn" data-mcp="${esc(s.name)}">Test &amp; List Tools</button>
+              <div style="display:flex;gap:6px">
+                <button type="button" class="chip-btn mcp-edit-btn" data-mcp="${esc(s.name)}">Edit</button>
+                <button type="button" class="chip-btn mcp-del-btn" data-mcp="${esc(s.name)}" style="color:var(--removed)">Delete</button>
+              </div>
+            </div>
+          </div>`;
+      })
+      .join("");
+
+    grid.querySelectorAll(".mcp-toggle").forEach((inp) => {
+      inp.addEventListener("change", async () => {
+        try {
+          await api(`/api/mcp/${encodeURIComponent(inp.dataset.mcp)}`, {
+            method: "PATCH",
+            body: { enabled: inp.checked },
+          });
+          await loadMcpServers();
+          toast(`MCP server '${inp.dataset.mcp}' ${inp.checked ? "enabled" : "disabled"}`);
+        } catch (e) {
+          toast(e.message, "err");
+          await loadMcpServers();
+        }
+      });
+    });
+    grid.querySelectorAll(".mcp-test-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const name = btn.dataset.mcp;
+        btn.disabled = true;
+        btn.textContent = "Connecting...";
+        try {
+          const res = await api(`/api/mcp/${encodeURIComponent(name)}/test`, { method: "POST" });
+          if (res.ok) {
+            state.mcpToolsCache.set(name, { tools: res.tools || [] });
+            toast(`${name}: discovered ${(res.tools || []).length} tool(s)`);
+          } else {
+            state.mcpToolsCache.set(name, { error: res.error || "Connection failed" });
+            toast(res.error || "Connection failed", "err");
+          }
+          await loadMcpServers();
+        } catch (e) {
+          state.mcpToolsCache.set(name, { error: e.message });
+          renderMcpServers();
+          toast(e.message, "err");
+        }
+      });
+    });
+    grid.querySelectorAll(".mcp-edit-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const s = state.mcpServers.find((x) => x.name === btn.dataset.mcp);
+        if (s) openMcpModal(s);
+      });
+    });
+    grid.querySelectorAll(".mcp-del-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (!confirm(`Delete MCP server '${btn.dataset.mcp}'?`)) return;
+        try {
+          await api(`/api/mcp/${encodeURIComponent(btn.dataset.mcp)}`, { method: "DELETE" });
+          state.mcpToolsCache.delete(btn.dataset.mcp);
+          await loadMcpServers();
+          toast(`Deleted MCP server '${btn.dataset.mcp}'`);
+        } catch (e) {
+          toast(e.message, "err");
+        }
+      });
+    });
+  }
+
+  function syncMcpTransportFields() {
+    const isHttp = $("mcp-transport").value === "http";
+    $("mcp-stdio-fields").hidden = isHttp;
+    $("mcp-http-fields").hidden = !isHttp;
+  }
+
+  function openMcpModal(existing = null) {
+    state.editingMcpName = existing ? existing.name : null;
+    $("mcp-modal-title").textContent = existing ? `Edit MCP Server: ${existing.name}` : "Add MCP Server";
+    $("mcp-name").value = existing ? existing.name : "";
+    $("mcp-name").readOnly = !!existing;
+    $("mcp-transport").value = existing ? existing.transport || "stdio" : "stdio";
+    $("mcp-desc").value = existing ? existing.description || "" : "";
+    $("mcp-scope").value = existing ? existing.scope || "global" : "global";
+    $("mcp-cmd").value = existing ? existing.command || "" : "";
+    $("mcp-args").value = existing && existing.args ? existing.args.join("\n") : "";
+    $("mcp-env").value =
+      existing && existing.env
+        ? Object.entries(existing.env)
+            .map(([k, v]) => `${k}=${v}`)
+            .join("\n")
+        : "";
+    $("mcp-url").value = existing ? existing.url || "" : "";
+    $("mcp-headers").value =
+      existing && existing.headers
+        ? Object.entries(existing.headers)
+            .map(([k, v]) => `${k}: ${v}`)
+            .join("\n")
+        : "";
+    $("mcp-enabled").checked = existing ? !!existing.enabled : true;
+    syncMcpTransportFields();
+    $("mcp-modal").hidden = false;
+  }
+
+  // ---------- Workspace Directory Picker ----------
+
+  async function browseWorkspaceDir(path = "") {
+    const listEl = $("ws-dir-list");
+    listEl.innerHTML = `<div class="session-empty">Loading directories...</div>`;
+    try {
+      const q = path ? `?path=${encodeURIComponent(path)}` : "";
+      const res = await api(`/api/fs/list${q}`);
+      state.wsBrowsePath = res.path || "";
+      state.wsBrowseParent = res.parent || "";
+      state.wsBrowseHome = res.home || "";
+      $("ws-path-input").value = state.wsBrowsePath;
+      $("ws-selected-label").textContent = state.wsBrowsePath;
+      $("ws-selected-label").title = state.wsBrowsePath;
+      $("btn-ws-up").disabled = !state.wsBrowseParent;
+
+      const drivesEl = $("ws-drives");
+      drivesEl.innerHTML = (res.drives || [])
+        .map((d) => `<button type="button" class="chip-btn ws-drv-btn" data-path="${esc(d)}">${esc(d)}</button>`)
+        .join("");
+      drivesEl.querySelectorAll(".ws-drv-btn").forEach((b) => {
+        b.addEventListener("click", () => browseWorkspaceDir(b.dataset.path));
+      });
+
+      const dirs = res.dirs || [];
+      if (!dirs.length) {
+        listEl.innerHTML = `<div class="session-empty">No subdirectories here — click Select Directory to use this folder.</div>`;
+      } else {
+        listEl.innerHTML = dirs
+          .map(
+            (d) => `
+            <button type="button" class="ws-dir-row" data-path="${esc(d.path)}">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+              <span>${esc(d.name)}</span>
+            </button>`
+          )
+          .join("");
+        listEl.querySelectorAll(".ws-dir-row").forEach((b) => {
+          b.addEventListener("click", () => browseWorkspaceDir(b.dataset.path));
+        });
+      }
+    } catch (e) {
+      listEl.innerHTML = `<div class="session-empty" style="color:var(--removed)">${esc(e.message)}</div>`;
+    }
+  }
+
+  function openWorkspaceModal() {
+    $("workspace-modal").hidden = false;
+    browseWorkspaceDir((state.status && state.status.root) || "");
+  }
+
+  async function applyWorkspaceSwitch(targetPath) {
+    const clean = String(targetPath || "").trim();
+    if (!clean) return;
+    try {
+      await api("/api/workspace", { method: "POST", body: { path: clean } });
+      $("workspace-modal").hidden = true;
+      state.activityCache.clear();
+      state.openKeys.clear();
+      state.mcpToolsCache.clear();
+      await refreshAll();
+      switchViewNow("chat");
+      toast(`Workspace switched to ${shortPath(clean, 44)}`);
+    } catch (e) {
+      toast(e.message, "err");
+    }
   }
 
   // ---------- Providers & Models ----------
@@ -1521,6 +2222,170 @@
     if (!p) return "";
     if (p.kind === "gladius" && !p.base_url) return "managed local gladius";
     return (p.base_url || "").replace(/^https?:\/\//, "").replace(/\/+$/, "");
+  }
+
+  function captureProviderFormState() {
+    return JSON.stringify({
+      id: $("prov-id").value.trim(),
+      name: $("prov-name").value.trim(),
+      kind: $("prov-kind").value,
+      url: $("prov-url").value.trim(),
+      key: $("prov-key").value.trim(),
+      model: $("prov-model").value.trim(),
+    });
+  }
+
+  function captureRoutingFormState() {
+    return JSON.stringify({
+      main: $("slot-main").value.trim(),
+      explore: $("slot-explore").value.trim(),
+      work: $("slot-work").value.trim(),
+      review: $("slot-review").value.trim(),
+      title: $("slot-title").value.trim(),
+      effort: $("cfg-effort").value,
+      show_thoughts: $("cfg-show-thoughts").checked,
+      thoughts_proto: $("cfg-thoughts-proto").checked,
+      auto_title: $("cfg-auto-title").checked,
+    });
+  }
+
+  function getProvidersDirtyInfo() {
+    const provDirty = state.provSnapshot !== null && captureProviderFormState() !== state.provSnapshot;
+    const routingDirty =
+      state.routingSnapshot !== null && captureRoutingFormState() !== state.routingSnapshot;
+    return { provDirty, routingDirty, any: provDirty || routingDirty };
+  }
+
+  function syncProvidersUnsavedUI() {
+    const badge = $("providers-unsaved-badge");
+    if (badge) badge.hidden = !getProvidersDirtyInfo().any;
+  }
+
+  function confirmLeaveProviders(proceedFn) {
+    if (state.view !== "providers" || !getProvidersDirtyInfo().any) {
+      proceedFn();
+      return;
+    }
+    const info = getProvidersDirtyInfo();
+    const parts = [];
+    if (info.provDirty) parts.push("Provider form");
+    if (info.routingDirty) parts.push("Per-Role Model Routing & Settings");
+    $("unsaved-message").textContent = `You have unsaved changes in ${parts.join(" and ")}. Save before leaving, or discard your changes?`;
+    state.pendingLeaveAction = proceedFn;
+    $("unsaved-modal").hidden = false;
+  }
+
+  function renderProvModelMenu() {
+    const menu = $("prov-model-menu");
+    if (!menu) return;
+    const q = ($("prov-model").value || "").trim().toLowerCase();
+    const pool = [...new Set([...state.provFormModels, ...state.models, ...state.recentModels].filter(Boolean))];
+    const filtered = pool.filter((id) => !q || id.toLowerCase().includes(q)).slice(0, 60);
+    if (state.provModelsLoading && !filtered.length) {
+      menu.innerHTML = `<div class="popover-empty">Loading models from provider...</div>`;
+      return;
+    }
+    if (!filtered.length) {
+      const msg = state.provModelsError
+        ? `Could not fetch models: ${esc(state.provModelsError)}`
+        : "Enter your API key (and Base URL) to load models, or type any model ID.";
+      menu.innerHTML = `<div class="popover-empty">${msg}</div>`;
+      return;
+    }
+    const cur = $("prov-model").value.trim();
+    menu.innerHTML = filtered
+      .map(
+        (id) =>
+          `<button type="button" class="pop-model ${id === cur ? "active" : ""}" data-mid="${esc(id)}"><span class="pop-model-id">${esc(id)}</span>${id === cur ? `<span class="pop-model-check">✓</span>` : ""}</button>`
+      )
+      .join("");
+    menu.querySelectorAll(".pop-model").forEach((btn) => {
+      btn.addEventListener("mousedown", (e) => {
+        // Use mousedown so blur doesn't close menu before click fires
+        e.preventDefault();
+        $("prov-model").value = btn.dataset.mid;
+        $("prov-model-menu").hidden = true;
+        syncProvidersUnsavedUI();
+      });
+    });
+  }
+
+  function canAutoFetchProvModels() {
+    const kind = $("prov-kind").value;
+    if (kind === "gladius") return true;
+    const url = $("prov-url").value.trim();
+    if (!url || !/^https?:\/\//i.test(url)) return false;
+    const key = $("prov-key").value.trim();
+    if (key.length >= 6) return true;
+    const editId = $("prov-id").value.trim();
+    const existing = editId && state.providers.find((x) => x.id === editId);
+    if (existing && existing.has_key) return true;
+    if (/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?/i.test(url)) return true;
+    return false;
+  }
+
+  async function fetchModelsForProviderForm(silent = false) {
+    const kind = $("prov-kind").value;
+    const url = $("prov-url").value.trim();
+    const key = $("prov-key").value.trim();
+    const id = $("prov-id").value.trim();
+    if (kind !== "gladius" && !url) {
+      if (!silent) toast("Enter a Base URL first", "err");
+      return;
+    }
+    state.provModelsLoading = true;
+    state.provModelsError = "";
+    const st = $("prov-models-status");
+    if (st) st.textContent = "Loading...";
+    if (!$("prov-model-menu").hidden) renderProvModelMenu();
+    try {
+      const res = await api("/api/models", {
+        method: "POST",
+        body: {
+          id: id || undefined,
+          kind,
+          base_url: url,
+          api_key: key || undefined,
+        },
+      });
+      if (!res.ok) {
+        state.provFormModels = [];
+        state.provModelsError = res.error || "Failed to fetch models";
+        if (st) st.textContent = "";
+        if (!silent) toast(state.provModelsError, "err");
+      } else {
+        const ids = (res.models || []).map((m) => m.id).filter(Boolean);
+        state.provFormModels = [...new Set(ids)];
+        state.provModelsError = "";
+        if (st) {
+          st.textContent = state.provFormModels.length
+            ? `${state.provFormModels.length} model${state.provFormModels.length === 1 ? "" : "s"}`
+            : "0 models";
+        }
+        // Also refresh routing datalist when helpful
+        const dl = $("models-datalist");
+        if (dl && state.provFormModels.length) {
+          const merged = [...new Set([...state.provFormModels, ...state.models, ...state.recentModels])];
+          dl.innerHTML = merged.map((mid) => `<option value="${esc(mid)}"></option>`).join("");
+        }
+        if (!silent) toast(`Loaded ${state.provFormModels.length} models`);
+      }
+    } catch (err) {
+      state.provModelsError = err.message;
+      if (st) st.textContent = "";
+      if (!silent) toast(err.message, "err");
+    } finally {
+      state.provModelsLoading = false;
+      renderProvModelMenu();
+    }
+  }
+
+  function scheduleProvModelFetch() {
+    clearTimeout(state.provModelFetchTimer);
+    if (!canAutoFetchProvModels()) return;
+    state.provModelFetchTimer = setTimeout(() => {
+      fetchModelsForProviderForm(true);
+    }, 500);
   }
 
   function resetProviderForm() {
@@ -1533,14 +2398,32 @@
     $("prov-form-title").textContent = "Add Provider";
     $("btn-prov-submit").textContent = "Save & Select Provider";
     $("btn-prov-cancel-edit").hidden = true;
+    state.provFormModels = [];
+    state.provModelsError = "";
+    if ($("prov-models-status")) $("prov-models-status").textContent = "";
+    if ($("prov-model-menu")) $("prov-model-menu").hidden = true;
     syncProviderKindPlaceholder();
+    state.provSnapshot = captureProviderFormState();
+    syncProvidersUnsavedUI();
   }
 
   function syncProviderKindPlaceholder() {
-    const isGladius = $("prov-kind").value === "gladius";
+    const kind = $("prov-kind").value;
+    const isGladius = kind === "gladius";
     $("prov-url").placeholder = isGladius
       ? "Optional — blank uses managed local gladius serve"
+      : kind === "anthropic"
+      ? "https://api.anthropic.com/v1"
+      : kind === "google"
+      ? "https://generativelanguage.googleapis.com/v1beta"
       : "https://api.openai.com/v1";
+    $("prov-model").placeholder = isGladius
+      ? "e.g. frontier"
+      : kind === "anthropic"
+      ? "e.g. claude-opus-5.5"
+      : kind === "google"
+      ? "e.g. gemini-3.5-pro"
+      : "e.g. claude-opus-5.5 or deepseek-v4.1-flash";
   }
 
   function editProviderInForm(p) {
@@ -1555,7 +2438,12 @@
     $("btn-prov-submit").textContent = "Update Provider";
     $("btn-prov-cancel-edit").hidden = false;
     syncProviderKindPlaceholder();
+    state.provSnapshot = captureProviderFormState();
+    syncProvidersUnsavedUI();
     $("prov-name").focus();
+    if (p.has_key || p.kind === "gladius" || /^https?:\/\/(127\.0\.0\.1|localhost)/i.test(p.base_url || "")) {
+      fetchModelsForProviderForm(true);
+    }
   }
 
   async function selectProviderById(pid) {
@@ -1764,6 +2652,16 @@
       $("cfg-thoughts-proto").checked = !!state.status.thoughts_protocol;
       $("cfg-auto-title").checked = !!state.status.auto_title;
     }
+    if (state.provSnapshot === null) {
+      state.provSnapshot = captureProviderFormState();
+    }
+    state.routingSnapshot = captureRoutingFormState();
+    syncProvidersUnsavedUI();
+    // Auto-fetch models for the active provider when entering Providers view if key is set!
+    const activeProv = state.providers.find((x) => x.active);
+    if (activeProv && (activeProv.has_key || activeProv.kind === "gladius") && state.modelsForProvider !== activeProv.id) {
+      fetchModelsForActive(true);
+    }
   }
 
   // ---------- Backend Hub ----------
@@ -1960,11 +2858,15 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     await refreshStatus();
     const [themesRes, sessRes] = await Promise.all([api("/api/themes"), api("/api/sessions")]);
     state.themes = themesRes.themes || [];
+    state.themesMeta = {
+      themes_dir: themesRes.themes_dir || "",
+      workspace_themes_dir: themesRes.workspace_themes_dir || "",
+    };
     state.activeThemeIdx = themesRes.active || 0;
     $("badge-themes").textContent = String(state.themes.length);
     if (state.themes[state.activeThemeIdx]) applyTheme(state.themes[state.activeThemeIdx]);
     state.sessions = sessRes.sessions || [];
-    await Promise.all([loadPacks(), loadProviders()]);
+    await Promise.all([loadPacks(), loadMcpServers(), loadProviders()]);
     await loadSession(sessRes.active_id || (state.sessions[0] && state.sessions[0].id) || 1);
   }
 
@@ -2043,11 +2945,18 @@ webhook = http://127.0.0.1:9000/ops/notify`,
         await loadSession(state.activeSession.id);
       }
     });
+    es.addEventListener("workspace", async () => {
+      state.activityCache.clear();
+      state.openKeys.clear();
+      state.mcpToolsCache.clear();
+      await refreshAll();
+    });
     es.addEventListener("done", async (e) => {
       const d = JSON.parse(e.data);
       state.streamSay = "";
       state.streamReasoning = "";
       state.liveTools = [];
+      state.liveStepOpen = false;
       updateBusyUI(false);
       if (d.error) toast(d.error, "err");
       await refreshStatus();
@@ -2113,15 +3022,38 @@ webhook = http://127.0.0.1:9000/ops/notify`,
 
     $("session-search").addEventListener("input", renderSessionsList);
 
-    $("btn-new-session").addEventListener("click", async () => {
-      try {
-        const s = await api("/api/sessions", { method: "POST" });
-        await loadSession(s.id);
-        switchView("chat");
-        toast(`Started session #${s.id}`);
-      } catch (e) {
-        toast(e.message, "err");
-      }
+    $("btn-new-session").addEventListener("click", () => {
+      confirmLeaveProviders(async () => {
+        try {
+          const s = await api("/api/sessions", { method: "POST" });
+          await loadSession(s.id);
+          switchViewNow("chat");
+          toast(`Started session #${s.id}`);
+        } catch (e) {
+          toast(e.message, "err");
+        }
+      });
+    });
+
+    // Workspace directory switcher
+    $("workspace-pill").addEventListener("click", openWorkspaceModal);
+    $("ws-modal-close").addEventListener("click", () => ($("workspace-modal").hidden = true));
+    $("ws-modal-cancel").addEventListener("click", () => ($("workspace-modal").hidden = true));
+    $("workspace-modal").addEventListener("click", (e) => {
+      if (e.target === $("workspace-modal")) $("workspace-modal").hidden = true;
+    });
+    $("ws-path-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      browseWorkspaceDir($("ws-path-input").value.trim());
+    });
+    $("btn-ws-up").addEventListener("click", () => {
+      if (state.wsBrowseParent) browseWorkspaceDir(state.wsBrowseParent);
+    });
+    $("btn-ws-home").addEventListener("click", () => {
+      if (state.wsBrowseHome) browseWorkspaceDir(state.wsBrowseHome);
+    });
+    $("ws-modal-select").addEventListener("click", () => {
+      applyWorkspaceSwitch($("ws-path-input").value.trim() || state.wsBrowsePath);
     });
 
     $("topbar-effort").addEventListener("change", async (e) => {
@@ -2254,6 +3186,62 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       await loadPacks();
       toast("Reloaded packs from disk");
     });
+    $("btn-pack-install").addEventListener("click", () => openPackInstallModal());
+    $("pack-install-close").addEventListener("click", () => ($("pack-install-modal").hidden = true));
+    $("pack-install-cancel").addEventListener("click", () => ($("pack-install-modal").hidden = true));
+    $("pack-install-modal").addEventListener("click", (e) => {
+      if (e.target === $("pack-install-modal")) $("pack-install-modal").hidden = true;
+    });
+    $("btn-pi-template").addEventListener("click", () => {
+      $("pi-content").value = LUA_ADDON_TEMPLATE;
+      if (!$("pi-filename").value.trim()) $("pi-filename").value = "mytools.lua";
+    });
+    const handlePackFile = (file) => {
+      if (!file) return;
+      $("pi-filename").value = file.name;
+      const reader = new FileReader();
+      reader.onload = () => {
+        $("pi-content").value = String(reader.result || "");
+        toast(`Loaded ${file.name}`);
+      };
+      reader.readAsText(file);
+    };
+    $("btn-pack-browse-file").addEventListener("click", () => $("pack-file-input").click());
+    $("pack-file-input").addEventListener("change", (e) => {
+      handlePackFile(e.target.files && e.target.files[0]);
+      e.target.value = "";
+    });
+    const dz = $("pack-drop-zone");
+    dz.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      dz.classList.add("dragover");
+    });
+    dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
+    dz.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dz.classList.remove("dragover");
+      handlePackFile(e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]);
+    });
+    $("pack-install-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const source = $("pi-source").value.trim();
+      const content = $("pi-content").value;
+      const filename = $("pi-filename").value.trim() || "addon.lua";
+      const scope = $("pi-scope").value;
+      try {
+        const res = await api("/api/packs/install", {
+          method: "POST",
+          body: source ? { source, scope } : { filename, content, scope },
+        });
+        $("pack-install-modal").hidden = true;
+        await loadPacks();
+        if (!$("prompt-preview-card").hidden) await loadPromptPreview();
+        toast(`Installed pack addon '${res.name || filename}'`);
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+
     $("btn-pack-create").addEventListener("click", () => openPackModal(null));
     $("pack-modal-close").addEventListener("click", () => ($("pack-modal").hidden = true));
     $("pack-modal-cancel").addEventListener("click", () => ($("pack-modal").hidden = true));
@@ -2263,7 +3251,19 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
         closeProviderPopover();
-        if (!$("pack-modal").hidden) $("pack-modal").hidden = true;
+        if ($("prov-model-menu")) $("prov-model-menu").hidden = true;
+        for (const mid of [
+          "pack-modal",
+          "pack-install-modal",
+          "workspace-modal",
+          "unsaved-modal",
+          "mcp-modal",
+          "mcp-import-modal",
+          "theme-modal",
+        ]) {
+          const el = $(mid);
+          if (el && !el.hidden) el.hidden = true;
+        }
         if ($("sidebar").classList.contains("open")) setSidebarOpen(false);
       }
     });
@@ -2277,6 +3277,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
         description: row.querySelector(".cmd-desc").value.trim(),
         handler: row.querySelector(".cmd-handler").value,
         target: row.querySelector(".cmd-target").value.trim(),
+        timeout: Number(row.querySelector(".cmd-timeout").value) || 30,
         takes_header: row.querySelector(".cmd-hdr").checked,
         takes_body: row.querySelector(".cmd-body").checked,
         enabled: true,
@@ -2303,7 +3304,89 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       }
     });
 
-    // Themes search & filter
+    // MCP Servers controls
+    $("btn-mcp-reload").addEventListener("click", async () => {
+      await api("/api/mcp/reload", { method: "POST" });
+      state.mcpToolsCache.clear();
+      await loadMcpServers();
+      toast("Reloaded MCP servers from disk");
+    });
+    $("btn-mcp-add").addEventListener("click", () => openMcpModal(null));
+    $("mcp-transport").addEventListener("change", syncMcpTransportFields);
+    $("mcp-modal-close").addEventListener("click", () => ($("mcp-modal").hidden = true));
+    $("mcp-modal-cancel").addEventListener("click", () => ($("mcp-modal").hidden = true));
+    $("mcp-modal").addEventListener("click", (e) => {
+      if (e.target === $("mcp-modal")) $("mcp-modal").hidden = true;
+    });
+    $("mcp-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const transport = $("mcp-transport").value;
+      const args = $("mcp-args")
+        .value.split("\n")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const env = {};
+      $("mcp-env")
+        .value.split("\n")
+        .forEach((ln) => {
+          const eq = ln.indexOf("=");
+          if (eq > 0) env[ln.slice(0, eq).trim()] = ln.slice(eq + 1).trim();
+        });
+      const headers = {};
+      $("mcp-headers")
+        .value.split("\n")
+        .forEach((ln) => {
+          const co = ln.indexOf(":");
+          if (co > 0) headers[ln.slice(0, co).trim()] = ln.slice(co + 1).trim();
+        });
+      try {
+        await api("/api/mcp", {
+          method: "POST",
+          body: {
+            name: $("mcp-name").value.trim(),
+            transport,
+            description: $("mcp-desc").value.trim(),
+            scope: $("mcp-scope").value,
+            command: $("mcp-cmd").value.trim(),
+            args,
+            env,
+            url: $("mcp-url").value.trim(),
+            headers,
+            enabled: $("mcp-enabled").checked,
+          },
+        });
+        $("mcp-modal").hidden = true;
+        await loadMcpServers();
+        toast("MCP server saved");
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+    $("btn-mcp-import").addEventListener("click", () => {
+      $("mcp-import-json").value = "";
+      $("mcp-import-modal").hidden = false;
+    });
+    $("mcp-import-close").addEventListener("click", () => ($("mcp-import-modal").hidden = true));
+    $("mcp-import-cancel").addEventListener("click", () => ($("mcp-import-modal").hidden = true));
+    $("mcp-import-modal").addEventListener("click", (e) => {
+      if (e.target === $("mcp-import-modal")) $("mcp-import-modal").hidden = true;
+    });
+    $("mcp-import-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const res = await api("/api/mcp/import", {
+          method: "POST",
+          body: { json: $("mcp-import-json").value, scope: $("mcp-import-scope").value },
+        });
+        $("mcp-import-modal").hidden = true;
+        await loadMcpServers();
+        toast(`Imported ${res.imported || 0} MCP server(s)`);
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+
+    // Themes search, filter & custom theme editor/importer
     $("theme-search").addEventListener("input", (e) => {
       state.themeQuery = e.target.value;
       renderThemesGallery();
@@ -2315,16 +3398,145 @@ webhook = http://127.0.0.1:9000/ops/notify`,
         renderThemesGallery();
       });
     });
+    $("btn-theme-create").addEventListener("click", () => openThemeModal(null, false));
+    $("btn-theme-import").addEventListener("click", () => $("theme-import-file").click());
+    $("theme-import-file").addEventListener("change", (e) => {
+      const f = e.target.files && e.target.files[0];
+      e.target.value = "";
+      if (!f) return;
+      const reader = new FileReader();
+      reader.onload = async () => {
+        try {
+          const res = await api("/api/themes", {
+            method: "POST",
+            body: { raw_json: String(reader.result || ""), select: true },
+          });
+          state.themes = res.themes || [];
+          state.activeThemeIdx = res.active || 0;
+          $("badge-themes").textContent = String(state.themes.length);
+          if (res.theme) applyTheme(res.theme);
+          renderThemesGallery();
+          toast(`Imported theme '${(res.theme && res.theme.name) || f.name}'`);
+        } catch (err) {
+          toast(err.message, "err");
+        }
+      };
+      reader.readAsText(f);
+    });
+    $("theme-modal-close").addEventListener("click", () => ($("theme-modal").hidden = true));
+    $("theme-modal-cancel").addEventListener("click", () => ($("theme-modal").hidden = true));
+    $("theme-modal").addEventListener("click", (e) => {
+      if (e.target === $("theme-modal")) $("theme-modal").hidden = true;
+    });
+    $("th-base").addEventListener("change", () => {
+      const base = state.themes.find((x) => x.id === $("th-base").value);
+      if (base) {
+        $("th-light").checked = !!base.is_light;
+        fillThemeEditorColors(base.colors || {});
+      }
+    });
+    $("theme-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const colors = {};
+      document.querySelectorAll("#th-color-grid .color-field").forEach((f) => {
+        colors[f.dataset.key] = f.querySelector(".color-field-hex").value.trim();
+      });
+      try {
+        const res = await api("/api/themes", {
+          method: "POST",
+          body: {
+            id: state.editingThemeId || undefined,
+            name: $("th-name").value.trim(),
+            is_light: $("th-light").checked,
+            scope: $("th-scope").value,
+            colors,
+            select: true,
+          },
+        });
+        $("theme-modal").hidden = true;
+        state.themes = res.themes || [];
+        state.activeThemeIdx = res.active || 0;
+        $("badge-themes").textContent = String(state.themes.length);
+        if (res.theme) applyTheme(res.theme);
+        renderThemesGallery();
+        toast(`Saved & applied custom theme '${(res.theme && res.theme.name) || ""}'`);
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
 
-    // Providers presets & forms
+    // Providers presets, auto model fetch, combobox & unsaved changes guard
     const presets = {
-      openai: { name: "OpenAI", kind: "openai", url: "https://api.openai.com/v1", model: "gpt-4.1" },
-      anthropic: { name: "Anthropic", kind: "anthropic", url: "https://api.anthropic.com/v1", model: "claude-sonnet-4-5" },
-      google: { name: "Google Gemini", kind: "google", url: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-2.5-pro" },
-      local: { name: "Ollama Local", kind: "openai", url: "http://127.0.0.1:11434/v1", model: "qwen2.5-coder" },
+      openai: { name: "OpenAI", kind: "openai", url: "https://api.openai.com/v1", model: "gpt-5.2" },
+      anthropic: { name: "Anthropic", kind: "anthropic", url: "https://api.anthropic.com/v1", model: "claude-opus-5.5" },
+      google: { name: "Google Gemini", kind: "google", url: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-3.5-pro" },
+      local: { name: "Ollama Local", kind: "openai", url: "http://127.0.0.1:11434/v1", model: "qwen3-coder" },
       gladius: { name: "Gladius", kind: "gladius", url: "", model: "frontier" },
     };
-    $("prov-kind").addEventListener("change", syncProviderKindPlaceholder);
+    $("prov-kind").addEventListener("change", () => {
+      syncProviderKindPlaceholder();
+      syncProvidersUnsavedUI();
+      scheduleProvModelFetch();
+    });
+    $("prov-key").addEventListener("input", () => {
+      syncProvidersUnsavedUI();
+      scheduleProvModelFetch();
+    });
+    $("prov-url").addEventListener("input", () => {
+      syncProvidersUnsavedUI();
+      scheduleProvModelFetch();
+    });
+    ["prov-name", "prov-model"].forEach((id) => {
+      $(id).addEventListener("input", () => {
+        syncProvidersUnsavedUI();
+        if (id === "prov-model") {
+          $("prov-model-menu").hidden = false;
+          renderProvModelMenu();
+        }
+      });
+    });
+    $("prov-model").addEventListener("focus", () => {
+      if (state.provFormModels.length || state.models.length) {
+        $("prov-model-menu").hidden = false;
+        renderProvModelMenu();
+      } else if (canAutoFetchProvModels() && !state.provModelsLoading) {
+        $("prov-model-menu").hidden = false;
+        fetchModelsForProviderForm(true);
+      }
+    });
+    $("prov-model").addEventListener("blur", () => {
+      setTimeout(() => {
+        if ($("prov-model-menu")) $("prov-model-menu").hidden = true;
+      }, 150);
+    });
+    $("btn-prov-model-toggle").addEventListener("click", (e) => {
+      e.preventDefault();
+      const menu = $("prov-model-menu");
+      if (!menu.hidden) {
+        menu.hidden = true;
+        return;
+      }
+      menu.hidden = false;
+      renderProvModelMenu();
+      if (!state.provFormModels.length && canAutoFetchProvModels() && !state.provModelsLoading) {
+        fetchModelsForProviderForm(true);
+      }
+      $("prov-model").focus();
+    });
+    $("btn-prov-fetch-models").addEventListener("click", async () => {
+      await fetchModelsForProviderForm(false);
+      $("prov-model-menu").hidden = false;
+      renderProvModelMenu();
+      $("prov-model").focus();
+    });
+    document.addEventListener("click", (e) => {
+      const combo = $("prov-model-combo");
+      const menu = $("prov-model-menu");
+      if (combo && menu && !menu.hidden && !combo.contains(e.target)) {
+        menu.hidden = true;
+      }
+    });
+
     $("btn-prov-cancel-edit").addEventListener("click", resetProviderForm);
     document.querySelectorAll("[data-preset]").forEach((b) => {
       b.addEventListener("click", () => {
@@ -2338,33 +3550,62 @@ webhook = http://127.0.0.1:9000/ops/notify`,
         $("btn-prov-submit").textContent = "Save & Select Provider";
         $("btn-prov-cancel-edit").hidden = true;
         syncProviderKindPlaceholder();
+        syncProvidersUnsavedUI();
+        scheduleProvModelFetch();
       });
     });
+
+    async function saveProviderForm() {
+      const kind = $("prov-kind").value;
+      const url = $("prov-url").value.trim();
+      if (kind !== "gladius" && !url) {
+        toast("Base URL is required", "err");
+        $("prov-url").focus();
+        return false;
+      }
+      await api("/api/providers", {
+        method: "POST",
+        body: {
+          id: $("prov-id").value.trim() || undefined,
+          name: $("prov-name").value.trim(),
+          kind,
+          base_url: url,
+          api_key: $("prov-key").value.trim(),
+          model: $("prov-model").value.trim(),
+        },
+      });
+      resetProviderForm();
+      await Promise.all([refreshStatus(), loadProviders(), loadPacks()]);
+      toast("Provider saved and selected");
+      return true;
+    }
+
+    async function saveRoutingForm() {
+      await api("/api/config", {
+        method: "PATCH",
+        body: {
+          model: $("slot-main").value.trim(),
+          model_explore: $("slot-explore").value.trim() || "inherit",
+          model_work: $("slot-work").value.trim() || "inherit",
+          model_review: $("slot-review").value.trim() || "inherit",
+          model_title: $("slot-title").value.trim() || "inherit",
+          effort: $("cfg-effort").value,
+          show_thoughts: $("cfg-show-thoughts").checked,
+          thoughts_protocol: $("cfg-thoughts-proto").checked,
+          auto_title: $("cfg-auto-title").checked,
+        },
+      });
+      await refreshStatus();
+      state.routingSnapshot = captureRoutingFormState();
+      syncProvidersUnsavedUI();
+      toast("Model routing & settings saved");
+      return true;
+    }
 
     $("provider-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       try {
-        const kind = $("prov-kind").value;
-        const url = $("prov-url").value.trim();
-        if (kind !== "gladius" && !url) {
-          toast("Base URL is required", "err");
-          $("prov-url").focus();
-          return;
-        }
-        await api("/api/providers", {
-          method: "POST",
-          body: {
-            id: $("prov-id").value.trim() || undefined,
-            name: $("prov-name").value.trim(),
-            kind,
-            base_url: url,
-            api_key: $("prov-key").value.trim(),
-            model: $("prov-model").value.trim(),
-          },
-        });
-        resetProviderForm();
-        await Promise.all([refreshStatus(), loadProviders(), loadPacks()]);
-        toast("Provider saved and selected");
+        await saveProviderForm();
       } catch (err) {
         toast(err.message, "err");
       }
@@ -2372,27 +3613,74 @@ webhook = http://127.0.0.1:9000/ops/notify`,
 
     $("btn-fetch-models").addEventListener("click", () => fetchModelsForActive(false));
 
+    ["slot-main", "slot-explore", "slot-work", "slot-review", "slot-title"].forEach((id) => {
+      $(id).addEventListener("input", syncProvidersUnsavedUI);
+    });
+    ["cfg-effort", "cfg-show-thoughts", "cfg-thoughts-proto", "cfg-auto-title"].forEach((id) => {
+      $(id).addEventListener("change", syncProvidersUnsavedUI);
+    });
+
     $("routing-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       try {
-        await api("/api/config", {
-          method: "PATCH",
-          body: {
-            model: $("slot-main").value.trim(),
-            model_explore: $("slot-explore").value.trim() || "inherit",
-            model_work: $("slot-work").value.trim() || "inherit",
-            model_review: $("slot-review").value.trim() || "inherit",
-            model_title: $("slot-title").value.trim() || "inherit",
-            effort: $("cfg-effort").value,
-            show_thoughts: $("cfg-show-thoughts").checked,
-            thoughts_protocol: $("cfg-thoughts-proto").checked,
-            auto_title: $("cfg-auto-title").checked,
-          },
-        });
-        await refreshStatus();
-        toast("Model routing & settings saved");
+        await saveRoutingForm();
       } catch (err) {
         toast(err.message, "err");
+      }
+    });
+
+    // Unsaved changes confirmation modal buttons
+    const closeUnsavedModal = () => {
+      $("unsaved-modal").hidden = true;
+      state.pendingLeaveAction = null;
+    };
+    $("unsaved-close").addEventListener("click", closeUnsavedModal);
+    $("btn-unsaved-stay").addEventListener("click", closeUnsavedModal);
+    $("unsaved-modal").addEventListener("click", (e) => {
+      if (e.target === $("unsaved-modal")) closeUnsavedModal();
+    });
+    $("btn-unsaved-discard").addEventListener("click", () => {
+      const next = state.pendingLeaveAction;
+      $("unsaved-modal").hidden = true;
+      state.pendingLeaveAction = null;
+      resetProviderForm();
+      if (state.status) {
+        $("slot-main").value = state.status.model || "";
+        $("slot-explore").value = state.status.model_explore || "";
+        $("slot-work").value = state.status.model_work || "";
+        $("slot-review").value = state.status.model_review || "";
+        $("slot-title").value = state.status.model_title || "";
+        $("cfg-effort").value = state.status.effort || "low";
+        $("cfg-show-thoughts").checked = !!state.status.show_thoughts;
+        $("cfg-thoughts-proto").checked = !!state.status.thoughts_protocol;
+        $("cfg-auto-title").checked = !!state.status.auto_title;
+      }
+      state.routingSnapshot = captureRoutingFormState();
+      syncProvidersUnsavedUI();
+      if (next) next();
+    });
+    $("btn-unsaved-save").addEventListener("click", async () => {
+      const next = state.pendingLeaveAction;
+      const info = getProvidersDirtyInfo();
+      $("unsaved-modal").hidden = true;
+      state.pendingLeaveAction = null;
+      try {
+        if (info.provDirty) {
+          const ok = await saveProviderForm();
+          if (!ok) return;
+        }
+        if (info.routingDirty) {
+          await saveRoutingForm();
+        }
+        if (next) next();
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+    window.addEventListener("beforeunload", (e) => {
+      if (state.view === "providers" && getProvidersDirtyInfo().any) {
+        e.preventDefault();
+        e.returnValue = "";
       }
     });
 

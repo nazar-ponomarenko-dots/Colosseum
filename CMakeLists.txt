@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(Colosseum VERSION 1.3.0 LANGUAGES C)
+project(Colosseum VERSION 1.4.0 LANGUAGES C)
 set(CMAKE_C_STANDARD 23)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
@@ -22,6 +22,7 @@ pkg_check_modules(GLIB REQUIRED IMPORTED_TARGET glib-2.0>=2.72)
 pkg_check_modules(SQLITE REQUIRED IMPORTED_TARGET sqlite3)
 pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl)
 pkg_check_modules(JSON_GLIB REQUIRED IMPORTED_TARGET json-glib-1.0)
+pkg_check_modules(LUAJIT REQUIRED IMPORTED_TARGET luajit)
 
 set(WEB_ASSETS_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/web_assets.h")
 add_custom_command(
@@ -41,6 +42,8 @@ add_custom_command(
 add_library(arena_core
   src/config.c
   src/profile.c
+  src/lua_pack.c
+  src/mcp.c
   src/prompt.c
   src/protocol.c
   src/workspace.c
@@ -58,7 +61,8 @@ target_link_libraries(arena_core PUBLIC
   PkgConfig::GLIB
   PkgConfig::SQLITE
   PkgConfig::CURL
-  PkgConfig::JSON_GLIB)
+  PkgConfig::JSON_GLIB
+  PkgConfig::LUAJIT)
 if(WIN32)
   target_link_libraries(arena_core PUBLIC bcrypt ws2_32 shell32)
 endif()

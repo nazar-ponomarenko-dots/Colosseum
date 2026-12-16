@@ -1,0 +1,1877 @@
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#define COBJMACROS
+#define CINTERFACE
+
+#include <windows.h>
+#include <commctrl.h>
+#include <dwmapi.h>
+#include <objbase.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <shobjidl.h>
+#include <tlhelp32.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+#include <zlib.h>
+
+#define COLO_STR2(x) #x
+#define COLO_STR(x) COLO_STR2(x)
+#ifdef APP_VERSION_RAW
+#define APP_VERSION COLO_STR(APP_VERSION_RAW)
+#endif
+#ifndef APP_VERSION
+#define APP_VERSION "1.4.0"
+#endif
+
+#define APP_WNAME L"Colosseum"
+#define UNINST_REG_KEY L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Colosseum"
+#define SFX_MAGIC "COLOSFX1"
+#define WM_APP_PROGRESS (WM_APP + 1)
+#define WM_APP_FINISHED (WM_APP + 2)
+
+// ---------- Minimal Flat C GDI+ Declarations (no C++ runtime required) ----------
+
+typedef int GpStatus;
+typedef uint32_t ARGB;
+typedef void GpGraphics;
+typedef void GpBrush;
+typedef void GpSolidFill;
+typedef void GpPen;
+typedef void GpPath;
+
+typedef struct {
+    UINT32 GdiplusVersion;
+    void *DebugEventCallback;
+    BOOL SuppressBackgroundThread;
+    BOOL SuppressExternalCodecs;
+} GdiplusStartupInput;
+
+extern GpStatus __stdcall GdiplusStartup(ULONG_PTR *token, const GdiplusStartupInput *input,
+                                         void *output);
+extern void __stdcall GdiplusShutdown(ULONG_PTR token);
+extern GpStatus __stdcall GdipCreateFromHDC(HDC hdc, GpGraphics **graphics);
+extern GpStatus __stdcall GdipDeleteGraphics(GpGraphics *graphics);
+extern GpStatus __stdcall GdipSetSmoothingMode(GpGraphics *graphics, int smoothingMode);
+extern GpStatus __stdcall GdipCreateSolidFill(ARGB color, GpSolidFill **brush);
+extern GpStatus __stdcall GdipDeleteBrush(GpBrush *brush);
+extern GpStatus __stdcall GdipCreatePen1(ARGB color, float width, int unit, GpPen **pen);
+extern GpStatus __stdcall GdipDeletePen(GpPen *pen);
+extern GpStatus __stdcall GdipCreatePath(int fillMode, GpPath **path);
+extern GpStatus __stdcall GdipDeletePath(GpPath *path);
+extern GpStatus __stdcall GdipAddPathArc(GpPath *path, float x, float y, float w, float h,
+                                         float startAngle, float sweepAngle);
+extern GpStatus __stdcall GdipAddPathLine(GpPath *path, float x1, float y1, float x2, float y2);
+extern GpStatus __stdcall GdipAddPathEllipse(GpPath *path, float x, float y, float w, float h);
+extern GpStatus __stdcall GdipClosePathFigure(GpPath *path);
+extern GpStatus __stdcall GdipStartPathFigure(GpPath *path);
+extern GpStatus __stdcall GdipFillPath(GpGraphics *graphics, GpBrush *brush, GpPath *path);
+extern GpStatus __stdcall GdipDrawPath(GpGraphics *graphics, GpPen *pen, GpPath *path);
+extern GpStatus __stdcall GdipFillEllipse(GpGraphics *graphics, GpBrush *brush, float x, float y,
+                                          float w, float h);
+extern GpStatus __stdcall GdipDrawLine(GpGraphics *graphics, GpPen *pen, float x1, float y1,
+                                       float x2, float y2);
+
+static inline ARGB argb(uint8_t a, uint32_t rgb) {
+    return ((ARGB)a << 24) | (rgb & 0x00FFFFFFu);
+}
+
+static inline COLORREF rgb_to_cr(uint32_t rgb) {
+    return RGB((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
+}
+
+// ---------- Vesper Theme Tokens (exact match to web/styles.css) ----------
+
+#define V_INK        0x101010u
+#define V_PANEL      0x161616u
+#define V_RAISED     0x1F1F1Fu
+#define V_BORDER     0x2A2A2Au
+#define V_HAIRLINE   0x232323u
+#define V_MUTED      0x7E7E7Eu
+#define V_TEXT_SOFT  0xC6C6C6u
+#define V_TEXT       0xFFFFFFu
+#define V_ACCENT     0xFFC799u
+#define V_ADDED      0x99FFE4u
+#define V_REMOVED    0xFF8080u
+#define V_DANGER_BG  0x261717u
+#define V_DANGER_HOV 0x351E1Eu
+#define V_DANGER_BD  0x4A2626u
+
+// ---------- SFX Trailer & ZIP Structures ----------
+
+#pragma pack(push, 1)
+typedef struct {
+    char magic[8];
+    uint64_t payload_offset;
+    uint64_t payload_size;
+} SfxFooter;
+
+typedef struct {
+    uint32_t sig; // 0x06054b50
+    uint16_t disk_num;
+    uint16_t cd_disk;
+    uint16_t disk_entries;
+    uint16_t total_entries;
+    uint32_t cd_size;
+    uint32_t cd_offset;
+    uint16_t comment_len;
+} ZipEocd;
+
+typedef struct {
+    uint32_t sig; // 0x02014b50
+    uint16_t ver_made;
+    uint16_t ver_need;
+    uint16_t flags;
+    uint16_t method;
+    uint16_t mod_time;
+    uint16_t mod_date;
+    uint32_t crc32;
+    uint32_t comp_size;
+    uint32_t uncomp_size;
+    uint16_t name_len;
+    uint16_t extra_len;
+    uint16_t comment_len;
+    uint16_t disk_start;
+    uint16_t int_attr;
+    uint32_t ext_attr;
+    uint32_t local_offset;
+} ZipCentralHdr;
+
+typedef struct {
+    uint32_t sig; // 0x04034b50
+    uint16_t ver_need;
+    uint16_t flags;
+    uint16_t method;
+    uint16_t mod_time;
+    uint16_t mod_date;
+    uint32_t crc32;
+    uint32_t comp_size;
+    uint32_t uncomp_size;
+    uint16_t name_len;
+    uint16_t extra_len;
+} ZipLocalHdr;
+#pragma pack(pop)
+
+// ---------- Application State ----------
+
+typedef enum {
+    SCREEN_INSTALL = 0,
+    SCREEN_MANAGE,
+    SCREEN_UNINSTALL,
+    SCREEN_PROGRESS,
+    SCREEN_DONE
+} ScreenMode;
+
+typedef enum {
+    OP_NONE = 0,
+    OP_INSTALL,
+    OP_UPDATE,
+    OP_UNINSTALL
+} OperationKind;
+
+typedef enum {
+    HIT_NONE = 0,
+    HIT_BROWSE,
+    HIT_TOGGLE_PATH,
+    HIT_TOGGLE_STARTMENU,
+    HIT_TOGGLE_DESKTOP,
+    HIT_TOGGLE_REMOVE_SETTINGS,
+    HIT_TOGGLE_LAUNCH,
+    HIT_BTN_CANCEL,
+    HIT_BTN_PRIMARY,
+    HIT_BTN_UNINSTALL,
+    HIT_BTN_FINISH
+} HitId;
+
+typedef struct {
+    HitId id;
+    RECT rc;
+} HitRegion;
+
+typedef struct {
+    HWND hwnd;
+    int dpi;
+    int win_w;
+    int win_h;
+    ScreenMode screen;
+    OperationKind active_op;
+    bool has_payload;
+    uint64_t payload_offset;
+    uint64_t payload_size;
+    wchar_t exe_path[MAX_PATH];
+
+    bool already_installed;
+    wchar_t installed_ver[64];
+    wchar_t app_ver[64];
+    wchar_t install_dir[MAX_PATH];
+    wchar_t settings_dir[MAX_PATH];
+    wchar_t roaming_settings_dir[MAX_PATH];
+
+    // Options
+    bool opt_path;
+    bool opt_startmenu;
+    bool opt_desktop;
+    bool opt_remove_settings;
+    bool opt_launch_webui;
+    bool self_delete;
+
+    // Progress & result (guarded by cs)
+    CRITICAL_SECTION cs;
+    int progress_pct;
+    wchar_t progress_text[256];
+    bool op_ok;
+    wchar_t op_error[512];
+
+    // UI hit regions & hover
+    HitRegion hits[16];
+    int hit_count;
+    HitId hover_hit;
+
+    // Fonts
+    HFONT f_title;
+    HFONT f_sub;
+    HFONT f_h2;
+    HFONT f_body;
+    HFONT f_body_bold;
+    HFONT f_small;
+    HFONT f_mono;
+    HFONT f_mono_sm;
+} AppState;
+
+static AppState g_app;
+
+static int S(int dip) {
+    return MulDiv(dip, g_app.dpi, 96);
+}
+
+static void utf8_to_wide(const char *s, wchar_t *out, int cap) {
+    if (!s || !*s) {
+        out[0] = L'\0';
+        return;
+    }
+    MultiByteToWideChar(CP_UTF8, 0, s, -1, out, cap);
+}
+
+// ---------- Filesystem & System Helpers ----------
+
+static bool dir_exists(const wchar_t *path) {
+    DWORD a = GetFileAttributesW(path);
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+static bool file_exists(const wchar_t *path) {
+    DWORD a = GetFileAttributesW(path);
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+static bool ensure_dir_recursive(const wchar_t *dir) {
+    if (!dir || !*dir) return false;
+    if (dir_exists(dir)) return true;
+    wchar_t buf[MAX_PATH];
+    wcsncpy(buf, dir, MAX_PATH - 1);
+    buf[MAX_PATH - 1] = L'\0';
+    for (wchar_t *p = buf; *p; p++) {
+        if (*p == L'/') *p = L'\\';
+    }
+    size_t len = wcslen(buf);
+    while (len > 3 && buf[len - 1] == L'\\') {
+        buf[--len] = L'\0';
+    }
+    for (wchar_t *p = buf + 3; *p; p++) {
+        if (*p == L'\\') {
+            *p = L'\0';
+            CreateDirectoryW(buf, NULL);
+            *p = L'\\';
+        }
+    }
+    return CreateDirectoryW(buf, NULL) || GetLastError() == ERROR_ALREADY_EXISTS;
+}
+
+static bool remove_dir_recursive(const wchar_t *dir) {
+    if (!dir || !*dir || !dir_exists(dir)) return true;
+    wchar_t pattern[MAX_PATH];
+    _snwprintf(pattern, MAX_PATH, L"%ls\\*", dir);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pattern, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) {
+                continue;
+            }
+            wchar_t child[MAX_PATH];
+            _snwprintf(child, MAX_PATH, L"%ls\\%ls", dir, fd.cFileName);
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                remove_dir_recursive(child);
+            } else {
+                SetFileAttributesW(child, FILE_ATTRIBUTE_NORMAL);
+                DeleteFileW(child);
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    SetFileAttributesW(dir, FILE_ATTRIBUTE_NORMAL);
+    return RemoveDirectoryW(dir) != 0;
+}
+
+static uint64_t calc_dir_size_kb(const wchar_t *dir) {
+    uint64_t total = 0;
+    wchar_t pattern[MAX_PATH];
+    _snwprintf(pattern, MAX_PATH, L"%ls\\*", dir);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pattern, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            wchar_t child[MAX_PATH];
+            _snwprintf(child, MAX_PATH, L"%ls\\%ls", dir, fd.cFileName);
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                total += calc_dir_size_kb(child) * 1024ULL;
+            } else {
+                total += ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    return total / 1024ULL;
+}
+
+static void stop_running_colo_in_dir(const wchar_t *inst_dir) {
+    if (!inst_dir || !*inst_dir) return;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    PROCESSENTRY32W pe = {.dwSize = sizeof pe};
+    size_t dlen = wcslen(inst_dir);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, L"colo.exe") != 0) continue;
+            HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE |
+                                          SYNCHRONIZE,
+                                      FALSE, pe.th32ProcessID);
+            if (!proc) continue;
+            wchar_t img[MAX_PATH];
+            DWORD sz = MAX_PATH;
+            if (QueryFullProcessImageNameW(proc, 0, img, &sz)) {
+                if (_wcsnicmp(img, inst_dir, dlen) == 0 &&
+                    (img[dlen] == L'\\' || img[dlen] == L'/' || img[dlen] == L'\0')) {
+                    TerminateProcess(proc, 0);
+                    WaitForSingleObject(proc, 1500);
+                }
+            }
+            CloseHandle(proc);
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+}
+
+// ---------- User PATH Registry Helpers (Zero PowerShell Popups) ----------
+
+static void trim_trailing_slash(wchar_t *s) {
+    size_t n = wcslen(s);
+    while (n > 3 && (s[n - 1] == L'\\' || s[n - 1] == L'/')) {
+        s[--n] = L'\0';
+    }
+}
+
+static bool user_path_modify(const wchar_t *target_dir, bool add) {
+    HKEY hk = NULL;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Environment", 0, NULL, 0, KEY_READ | KEY_WRITE, NULL,
+                        &hk, NULL) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD type = REG_EXPAND_SZ, bytes = 0;
+    wchar_t *existing = NULL;
+    if (RegQueryValueExW(hk, L"Path", NULL, &type, NULL, &bytes) == ERROR_SUCCESS && bytes > 0) {
+        existing = (wchar_t *)calloc(bytes / sizeof(wchar_t) + 4, sizeof(wchar_t));
+        if (existing) {
+            RegQueryValueExW(hk, L"Path", NULL, &type, (LPBYTE)existing, &bytes);
+        }
+    } else {
+        type = REG_EXPAND_SZ;
+    }
+
+    wchar_t norm_target[MAX_PATH];
+    wcsncpy(norm_target, target_dir, MAX_PATH - 1);
+    norm_target[MAX_PATH - 1] = L'\0';
+    trim_trailing_slash(norm_target);
+
+    size_t out_cap = (existing ? wcslen(existing) : 0) + wcslen(norm_target) + 64;
+    wchar_t *out = (wchar_t *)calloc(out_cap, sizeof(wchar_t));
+    bool already = false;
+    if (existing) {
+        wchar_t *ctx = NULL;
+        for (wchar_t *tok = wcstok(existing, L";", &ctx); tok; tok = wcstok(NULL, L";", &ctx)) {
+            while (*tok == L' ') tok++;
+            if (!*tok) continue;
+            wchar_t cmp[MAX_PATH];
+            wcsncpy(cmp, tok, MAX_PATH - 1);
+            cmp[MAX_PATH - 1] = L'\0';
+            trim_trailing_slash(cmp);
+            if (_wcsicmp(cmp, norm_target) == 0) {
+                already = true;
+                if (!add) continue; // Remove entry on uninstall!
+            }
+            if (out[0]) wcscat(out, L";");
+            wcscat(out, tok);
+        }
+    }
+    if (add && !already) {
+        if (out[0]) wcscat(out, L";");
+        wcscat(out, norm_target);
+    }
+
+    DWORD write_type = (type == REG_SZ || type == REG_EXPAND_SZ) ? type : REG_EXPAND_SZ;
+    LONG rc = RegSetValueExW(hk, L"Path", 0, write_type, (const BYTE *)out,
+                             (DWORD)((wcslen(out) + 1) * sizeof(wchar_t)));
+    RegCloseKey(hk);
+    free(existing);
+    free(out);
+
+    if (rc == ERROR_SUCCESS) {
+        DWORD_PTR res = 0;
+        SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"Environment",
+                            SMTO_ABORTIFHUNG, 1500, &res);
+        return true;
+    }
+    return false;
+}
+
+// ---------- COM Shortcut Creator ----------
+
+static bool create_shortcut(const wchar_t *lnk_path, const wchar_t *target_exe,
+                            const wchar_t *args, const wchar_t *desc, const wchar_t *icon_path) {
+    IShellLinkW *psl = NULL;
+    HRESULT hr = CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &IID_IShellLinkW,
+                                  (void **)&psl);
+    if (FAILED(hr) || !psl) return false;
+    IShellLinkW_SetPath(psl, target_exe);
+    if (args && *args) IShellLinkW_SetArguments(psl, args);
+    if (desc && *desc) IShellLinkW_SetDescription(psl, desc);
+    if (icon_path && *icon_path) IShellLinkW_SetIconLocation(psl, icon_path, 0);
+
+    IPersistFile *ppf = NULL;
+    hr = IShellLinkW_QueryInterface(psl, &IID_IPersistFile, (void **)&ppf);
+    bool ok = false;
+    if (SUCCEEDED(hr) && ppf) {
+        ok = SUCCEEDED(IPersistFile_Save(ppf, lnk_path, TRUE));
+        IPersistFile_Release(ppf);
+    }
+    IShellLinkW_Release(psl);
+    return ok;
+}
+
+static void get_startmenu_dir(wchar_t *out, int cap) {
+    wchar_t programs[MAX_PATH] = {0};
+    SHGetFolderPathW(NULL, CSIDL_PROGRAMS, NULL, 0, programs);
+    _snwprintf(out, cap, L"%ls\\Colosseum", programs);
+}
+
+static void get_desktop_shortcut_path(wchar_t *out, int cap) {
+    wchar_t desktop[MAX_PATH] = {0};
+    SHGetFolderPathW(NULL, CSIDL_DESKTOPDIRECTORY, NULL, 0, desktop);
+    _snwprintf(out, cap, L"%ls\\Colosseum Web UI.lnk", desktop);
+}
+
+// ---------- SFX Payload Detection & ZIP Extraction ----------
+
+static bool detect_sfx_payload(AppState *st) {
+    HANDLE hf = CreateFileW(st->exe_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                            FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER fsz = {0};
+    if (!GetFileSizeEx(hf, &fsz) || fsz.QuadPart < (LONGLONG)sizeof(SfxFooter)) {
+        CloseHandle(hf);
+        return false;
+    }
+    LARGE_INTEGER pos = {.QuadPart = fsz.QuadPart - (LONGLONG)sizeof(SfxFooter)};
+    SetFilePointerEx(hf, pos, NULL, FILE_BEGIN);
+    SfxFooter foot = {0};
+    DWORD got = 0;
+    bool ok = ReadFile(hf, &foot, sizeof foot, &got, NULL) && got == sizeof foot &&
+              memcmp(foot.magic, SFX_MAGIC, 8) == 0 &&
+              foot.payload_offset < (uint64_t)fsz.QuadPart &&
+              foot.payload_size > 22 &&
+              foot.payload_offset + foot.payload_size + sizeof(SfxFooter) <= (uint64_t)fsz.QuadPart;
+    CloseHandle(hf);
+    if (ok) {
+        st->has_payload = true;
+        st->payload_offset = foot.payload_offset;
+        st->payload_size = foot.payload_size;
+    }
+    return ok;
+}
+
+static void set_progress(int pct, const wchar_t *msg) {
+    EnterCriticalSection(&g_app.cs);
+    g_app.progress_pct = pct;
+    if (msg) {
+        wcsncpy(g_app.progress_text, msg, 255);
+        g_app.progress_text[255] = L'\0';
+    }
+    LeaveCriticalSection(&g_app.cs);
+    if (g_app.hwnd) {
+        PostMessageW(g_app.hwnd, WM_APP_PROGRESS, (WPARAM)pct, 0);
+    }
+}
+
+static bool extract_payload_zip(const wchar_t *dest_dir, wchar_t *err, int err_cap) {
+    HANDLE hf = CreateFileW(g_app.exe_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                            FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) {
+        wcsncpy(err, L"Could not open installer executable to read payload.", err_cap);
+        return false;
+    }
+
+    uint64_t base = g_app.payload_offset;
+    uint64_t zsize = g_app.payload_size;
+
+    // Locate EOCD in last 64KB of payload
+    DWORD tail_len = (DWORD)(zsize < 65560 ? zsize : 65560);
+    uint8_t *tail = (uint8_t *)malloc(tail_len);
+    if (!tail) {
+        CloseHandle(hf);
+        wcsncpy(err, L"Out of memory reading payload.", err_cap);
+        return false;
+    }
+    LARGE_INTEGER seek_pos = {.QuadPart = (LONGLONG)(base + zsize - tail_len)};
+    SetFilePointerEx(hf, seek_pos, NULL, FILE_BEGIN);
+    DWORD got = 0;
+    if (!ReadFile(hf, tail, tail_len, &got, NULL) || got != tail_len) {
+        free(tail);
+        CloseHandle(hf);
+        wcsncpy(err, L"Failed to read ZIP directory.", err_cap);
+        return false;
+    }
+
+    int eocd_pos = -1;
+    for (int i = (int)tail_len - (int)sizeof(ZipEocd); i >= 0; i--) {
+        uint32_t sig = 0;
+        memcpy(&sig, tail + i, 4);
+        if (sig == 0x06054b50u) {
+            eocd_pos = i;
+            break;
+        }
+    }
+    if (eocd_pos < 0) {
+        free(tail);
+        CloseHandle(hf);
+        wcsncpy(err, L"Corrupt installer payload (ZIP EOCD not found).", err_cap);
+        return false;
+    }
+    ZipEocd eocd;
+    memcpy(&eocd, tail + eocd_pos, sizeof eocd);
+    free(tail);
+
+    uint8_t *cd = (uint8_t *)malloc(eocd.cd_size);
+    if (!cd) {
+        CloseHandle(hf);
+        wcsncpy(err, L"Out of memory loading ZIP central directory.", err_cap);
+        return false;
+    }
+    seek_pos.QuadPart = (LONGLONG)(base + eocd.cd_offset);
+    SetFilePointerEx(hf, seek_pos, NULL, FILE_BEGIN);
+    if (!ReadFile(hf, cd, eocd.cd_size, &got, NULL) || got != eocd.cd_size) {
+        free(cd);
+        CloseHandle(hf);
+        wcsncpy(err, L"Failed to read ZIP central directory.", err_cap);
+        return false;
+    }
+
+    // Detect if all entries share a single top-level wrapper folder (e.g. "colosseum-v1.4.0-windows-x64/")
+    char common_prefix[256] = {0};
+    bool has_common = true;
+    size_t pos = 0;
+    for (uint16_t i = 0; i < eocd.total_entries && pos + sizeof(ZipCentralHdr) <= eocd.cd_size;
+         i++) {
+        ZipCentralHdr ch;
+        memcpy(&ch, cd + pos, sizeof ch);
+        if (ch.sig != 0x02014b50u) break;
+        const char *name = (const char *)(cd + pos + sizeof ch);
+        const char *slash = memchr(name, '/', ch.name_len);
+        if (!slash) {
+            slash = memchr(name, '\\', ch.name_len);
+        }
+        if (!slash) {
+            has_common = false;
+            break;
+        }
+        size_t plen = (size_t)(slash - name) + 1;
+        if (plen >= sizeof common_prefix) {
+            has_common = false;
+            break;
+        }
+        if (i == 0) {
+            memcpy(common_prefix, name, plen);
+            common_prefix[plen] = '\0';
+        } else if (strncmp(common_prefix, name, plen) != 0 || common_prefix[plen] != '\0') {
+            has_common = false;
+            break;
+        }
+        pos += sizeof ch + ch.name_len + ch.extra_len + ch.comment_len;
+    }
+    size_t strip_len = has_common ? strlen(common_prefix) : 0;
+
+    if (!ensure_dir_recursive(dest_dir)) {
+        free(cd);
+        CloseHandle(hf);
+        wcsncpy(err, L"Failed to create installation directory.", err_cap);
+        return false;
+    }
+
+    pos = 0;
+    bool ok = true;
+    for (uint16_t i = 0; i < eocd.total_entries && pos + sizeof(ZipCentralHdr) <= eocd.cd_size;
+         i++) {
+        ZipCentralHdr ch;
+        memcpy(&ch, cd + pos, sizeof ch);
+        if (ch.sig != 0x02014b50u) break;
+
+        char rel_utf8[512] = {0};
+        size_t nlen = ch.name_len < sizeof(rel_utf8) - 1 ? ch.name_len : sizeof(rel_utf8) - 1;
+        memcpy(rel_utf8, cd + pos + sizeof ch, nlen);
+        rel_utf8[nlen] = '\0';
+        pos += sizeof ch + ch.name_len + ch.extra_len + ch.comment_len;
+
+        const char *rel = rel_utf8;
+        if (strip_len > 0 && strncmp(rel, common_prefix, strip_len) == 0) {
+            rel += strip_len;
+        }
+        if (!*rel) continue;
+        // Guard against path traversal
+        if (strstr(rel, "..")) continue;
+
+        wchar_t wrel[MAX_PATH];
+        utf8_to_wide(rel, wrel, MAX_PATH);
+        for (wchar_t *p = wrel; *p; p++) {
+            if (*p == L'/') *p = L'\\';
+        }
+
+        size_t wlen = wcslen(wrel);
+        bool is_dir = (wlen > 0 && wrel[wlen - 1] == L'\\');
+        wchar_t out_path[MAX_PATH];
+        _snwprintf(out_path, MAX_PATH, L"%ls\\%ls", dest_dir, wrel);
+
+        int pct = 8 + (int)(((uint64_t)(i + 1) * 76) / (eocd.total_entries ? eocd.total_entries : 1));
+        wchar_t msg[256];
+        _snwprintf(msg, 256, L"Extracting %ls...", wrel);
+        set_progress(pct, msg);
+
+        if (is_dir) {
+            ensure_dir_recursive(out_path);
+            continue;
+        }
+
+        // Ensure parent directory exists
+        wchar_t parent[MAX_PATH];
+        wcsncpy(parent, out_path, MAX_PATH - 1);
+        parent[MAX_PATH - 1] = L'\0';
+        wchar_t *bs = wcsrchr(parent, L'\\');
+        if (bs) {
+            *bs = L'\0';
+            ensure_dir_recursive(parent);
+        }
+
+        // Read local file header to find exact data start
+        LARGE_INTEGER lpos = {.QuadPart = (LONGLONG)(base + ch.local_offset)};
+        SetFilePointerEx(hf, lpos, NULL, FILE_BEGIN);
+        ZipLocalHdr lh;
+        if (!ReadFile(hf, &lh, sizeof lh, &got, NULL) || got != sizeof lh ||
+            lh.sig != 0x04034b50u) {
+            wcsncpy(err, L"Corrupt ZIP entry header.", err_cap);
+            ok = false;
+            break;
+        }
+        LARGE_INTEGER dpos = {.QuadPart = (LONGLONG)(base + ch.local_offset + sizeof lh +
+                                                     lh.name_len + lh.extra_len)};
+        SetFilePointerEx(hf, dpos, NULL, FILE_BEGIN);
+
+        uint8_t *comp = ch.comp_size ? (uint8_t *)malloc(ch.comp_size) : NULL;
+        if (ch.comp_size && (!comp || !ReadFile(hf, comp, ch.comp_size, &got, NULL) ||
+                             got != ch.comp_size)) {
+            free(comp);
+            wcsncpy(err, L"Failed to read compressed file data.", err_cap);
+            ok = false;
+            break;
+        }
+
+        HANDLE outf = CreateFileW(out_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                                  FILE_ATTRIBUTE_NORMAL, NULL);
+        if (outf == INVALID_HANDLE_VALUE) {
+            free(comp);
+            _snwprintf(err, err_cap, L"Could not write %ls (close running Colosseum instances).",
+                       wrel);
+            ok = false;
+            break;
+        }
+
+        if (ch.method == 0) {
+            DWORD written = 0;
+            if (ch.comp_size > 0 &&
+                (!WriteFile(outf, comp, ch.comp_size, &written, NULL) || written != ch.comp_size)) {
+                ok = false;
+                wcsncpy(err, L"Failed to write extracted file.", err_cap);
+            }
+        } else if (ch.method == 8) {
+            z_stream zs = {0};
+            if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) {
+                ok = false;
+                wcsncpy(err, L"zlib inflateInit2 failed.", err_cap);
+            } else {
+                zs.next_in = comp;
+                zs.avail_in = ch.comp_size;
+                uint8_t out_chunk[32768];
+                int zrc = Z_OK;
+                while (zrc == Z_OK) {
+                    zs.next_out = out_chunk;
+                    zs.avail_out = sizeof out_chunk;
+                    zrc = inflate(&zs, Z_NO_FLUSH);
+                    DWORD have = sizeof(out_chunk) - zs.avail_out;
+                    if (have > 0) {
+                        DWORD written = 0;
+                        if (!WriteFile(outf, out_chunk, have, &written, NULL) || written != have) {
+                            ok = false;
+                            wcsncpy(err, L"Disk write error while extracting.", err_cap);
+                            break;
+                        }
+                    }
+                    if (zrc != Z_OK && zrc != Z_STREAM_END) {
+                        ok = false;
+                        wcsncpy(err, L"Decompression error in payload.", err_cap);
+                        break;
+                    }
+                }
+                inflateEnd(&zs);
+            }
+        } else {
+            ok = false;
+            wcsncpy(err, L"Unsupported ZIP compression method.", err_cap);
+        }
+
+        CloseHandle(outf);
+        free(comp);
+        if (!ok) break;
+    }
+
+    free(cd);
+    CloseHandle(hf);
+    return ok;
+}
+
+static bool write_uninstaller_stub(const wchar_t *dest_dir) {
+    if (!g_app.has_payload || g_app.payload_offset == 0) return false;
+    wchar_t uninst_path[MAX_PATH];
+    _snwprintf(uninst_path, MAX_PATH, L"%ls\\Uninstall.exe", dest_dir);
+
+    HANDLE src = CreateFileW(g_app.exe_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                             FILE_ATTRIBUTE_NORMAL, NULL);
+    if (src == INVALID_HANDLE_VALUE) return false;
+    HANDLE dst = CreateFileW(uninst_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                             FILE_ATTRIBUTE_NORMAL, NULL);
+    if (dst == INVALID_HANDLE_VALUE) {
+        CloseHandle(src);
+        return false;
+    }
+    uint64_t rem = g_app.payload_offset;
+    uint8_t buf[32768];
+    bool ok = true;
+    while (rem > 0) {
+        DWORD to_read = (DWORD)(rem < sizeof buf ? rem : sizeof buf);
+        DWORD got = 0, written = 0;
+        if (!ReadFile(src, buf, to_read, &got, NULL) || got == 0 ||
+            !WriteFile(dst, buf, got, &written, NULL) || written != got) {
+            ok = false;
+            break;
+        }
+        rem -= got;
+    }
+    CloseHandle(dst);
+    CloseHandle(src);
+    return ok;
+}
+
+static void register_uninstall_entry(const wchar_t *dest_dir) {
+    HKEY hk = NULL;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, UNINST_REG_KEY, 0, NULL, 0, KEY_WRITE, NULL, &hk,
+                        NULL) != ERROR_SUCCESS) {
+        return;
+    }
+    wchar_t disp_name[128], disp_icon[MAX_PATH], uninst_cmd[MAX_PATH + 32];
+    _snwprintf(disp_name, 128, L"Colosseum %ls", g_app.app_ver);
+    _snwprintf(disp_icon, MAX_PATH, L"%ls\\bin\\colo.exe,0", dest_dir);
+    _snwprintf(uninst_cmd, MAX_PATH + 32, L"\"%ls\\Uninstall.exe\" --uninstall", dest_dir);
+
+    RegSetValueExW(hk, L"DisplayName", 0, REG_SZ, (const BYTE *)disp_name,
+                   (DWORD)((wcslen(disp_name) + 1) * sizeof(wchar_t)));
+    RegSetValueExW(hk, L"DisplayVersion", 0, REG_SZ, (const BYTE *)g_app.app_ver,
+                   (DWORD)((wcslen(g_app.app_ver) + 1) * sizeof(wchar_t)));
+    const wchar_t *pub = L"Colosseum";
+    RegSetValueExW(hk, L"Publisher", 0, REG_SZ, (const BYTE *)pub,
+                   (DWORD)((wcslen(pub) + 1) * sizeof(wchar_t)));
+    RegSetValueExW(hk, L"DisplayIcon", 0, REG_SZ, (const BYTE *)disp_icon,
+                   (DWORD)((wcslen(disp_icon) + 1) * sizeof(wchar_t)));
+    RegSetValueExW(hk, L"InstallLocation", 0, REG_SZ, (const BYTE *)dest_dir,
+                   (DWORD)((wcslen(dest_dir) + 1) * sizeof(wchar_t)));
+    RegSetValueExW(hk, L"UninstallString", 0, REG_SZ, (const BYTE *)uninst_cmd,
+                   (DWORD)((wcslen(uninst_cmd) + 1) * sizeof(wchar_t)));
+    const wchar_t *url = L"https://github.com/pka-human/Colosseum";
+    RegSetValueExW(hk, L"URLInfoAbout", 0, REG_SZ, (const BYTE *)url,
+                   (DWORD)((wcslen(url) + 1) * sizeof(wchar_t)));
+    DWORD one = 1;
+    RegSetValueExW(hk, L"NoModify", 0, REG_DWORD, (const BYTE *)&one, sizeof one);
+    RegSetValueExW(hk, L"NoRepair", 0, REG_DWORD, (const BYTE *)&one, sizeof one);
+    DWORD size_kb = (DWORD)calc_dir_size_kb(dest_dir);
+    RegSetValueExW(hk, L"EstimatedSize", 0, REG_DWORD, (const BYTE *)&size_kb, sizeof size_kb);
+    RegCloseKey(hk);
+}
+
+// ---------- Install / Update / Uninstall Execution ----------
+
+static bool run_install_or_update(wchar_t *err, int err_cap) {
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    set_progress(4, L"Checking running Colosseum processes...");
+    stop_running_colo_in_dir(g_app.install_dir);
+
+    if (!extract_payload_zip(g_app.install_dir, err, err_cap)) {
+        CoUninitialize();
+        return false;
+    }
+
+    set_progress(86, L"Installing uninstaller...");
+    write_uninstaller_stub(g_app.install_dir);
+
+    set_progress(90, L"Registering in Windows Apps & Features...");
+    register_uninstall_entry(g_app.install_dir);
+
+    wchar_t bin_dir[MAX_PATH];
+    _snwprintf(bin_dir, MAX_PATH, L"%ls\\bin", g_app.install_dir);
+    if (g_app.opt_path) {
+        set_progress(93, L"Adding Colosseum bin directory to User PATH...");
+        user_path_modify(bin_dir, true);
+    }
+
+    wchar_t colo_exe[MAX_PATH], uninst_exe[MAX_PATH];
+    _snwprintf(colo_exe, MAX_PATH, L"%ls\\bin\\colo.exe", g_app.install_dir);
+    _snwprintf(uninst_exe, MAX_PATH, L"%ls\\Uninstall.exe", g_app.install_dir);
+
+    if (g_app.opt_startmenu) {
+        set_progress(96, L"Creating Start Menu shortcuts...");
+        wchar_t sm_dir[MAX_PATH], lnk[MAX_PATH];
+        get_startmenu_dir(sm_dir, MAX_PATH);
+        ensure_dir_recursive(sm_dir);
+        _snwprintf(lnk, MAX_PATH, L"%ls\\Colosseum.lnk", sm_dir);
+        create_shortcut(lnk, colo_exe, L"", L"Colosseum Terminal TUI", colo_exe);
+        _snwprintf(lnk, MAX_PATH, L"%ls\\Colosseum Web UI.lnk", sm_dir);
+        create_shortcut(lnk, colo_exe, L"serve --open", L"Launch Colosseum Web UI", colo_exe);
+        _snwprintf(lnk, MAX_PATH, L"%ls\\Uninstall Colosseum.lnk", sm_dir);
+        create_shortcut(lnk, uninst_exe, L"--uninstall", L"Uninstall Colosseum", uninst_exe);
+    }
+
+    if (g_app.opt_desktop) {
+        set_progress(98, L"Creating Desktop shortcut...");
+        wchar_t dlnk[MAX_PATH];
+        get_desktop_shortcut_path(dlnk, MAX_PATH);
+        create_shortcut(dlnk, colo_exe, L"serve --open", L"Launch Colosseum Web UI", colo_exe);
+    }
+
+    set_progress(100, L"Done.");
+    CoUninitialize();
+    return true;
+}
+
+static bool run_uninstall(wchar_t *err, int err_cap) {
+    (void)err;
+    (void)err_cap;
+    set_progress(10, L"Stopping running Colosseum processes...");
+    stop_running_colo_in_dir(g_app.install_dir);
+
+    set_progress(28, L"Removing Colosseum from User PATH...");
+    wchar_t bin_dir[MAX_PATH];
+    _snwprintf(bin_dir, MAX_PATH, L"%ls\\bin", g_app.install_dir);
+    user_path_modify(bin_dir, false);
+    user_path_modify(g_app.install_dir, false);
+
+    set_progress(45, L"Removing Start Menu and Desktop shortcuts...");
+    wchar_t sm_dir[MAX_PATH], dlnk[MAX_PATH];
+    get_startmenu_dir(sm_dir, MAX_PATH);
+    remove_dir_recursive(sm_dir);
+    get_desktop_shortcut_path(dlnk, MAX_PATH);
+    DeleteFileW(dlnk);
+
+    set_progress(68, L"Removing Colosseum installation files...");
+    remove_dir_recursive(g_app.install_dir);
+
+    set_progress(82, L"Cleaning up registry entries...");
+    RegDeleteKeyW(HKEY_CURRENT_USER, UNINST_REG_KEY);
+
+    if (g_app.opt_remove_settings) {
+        set_progress(92, L"Removing user settings and session data...");
+        if (g_app.settings_dir[0]) remove_dir_recursive(g_app.settings_dir);
+        if (g_app.roaming_settings_dir[0]) remove_dir_recursive(g_app.roaming_settings_dir);
+    }
+
+    set_progress(100, L"Uninstall complete.");
+    return true;
+}
+
+static DWORD WINAPI worker_thread_fn(LPVOID param) {
+    (void)param;
+    wchar_t err[512] = {0};
+    bool ok = false;
+    if (g_app.active_op == OP_UNINSTALL) {
+        ok = run_uninstall(err, 512);
+    } else {
+        ok = run_install_or_update(err, 512);
+    }
+    EnterCriticalSection(&g_app.cs);
+    g_app.op_ok = ok;
+    wcsncpy(g_app.op_error, err, 511);
+    g_app.op_error[511] = L'\0';
+    LeaveCriticalSection(&g_app.cs);
+    PostMessageW(g_app.hwnd, WM_APP_FINISHED, ok ? 1 : 0, 0);
+    return 0;
+}
+
+// ---------- Existing Installation Detection ----------
+
+static void detect_existing_install(AppState *st, const wchar_t *override_dir) {
+    wchar_t local_app[MAX_PATH] = {0}, roaming_app[MAX_PATH] = {0};
+    SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, local_app);
+    SHGetFolderPathW(NULL, CSIDL_APPDATA, NULL, 0, roaming_app);
+    _snwprintf(st->settings_dir, MAX_PATH, L"%ls\\colosseum", local_app);
+    _snwprintf(st->roaming_settings_dir, MAX_PATH, L"%ls\\colosseum", roaming_app);
+    _snwprintf(st->install_dir, MAX_PATH, L"%ls\\Programs\\Colosseum", local_app);
+
+    HKEY hk = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, UNINST_REG_KEY, 0, KEY_READ, &hk) == ERROR_SUCCESS) {
+        wchar_t loc[MAX_PATH] = {0}, ver[64] = {0};
+        DWORD sz = sizeof loc;
+        if (RegQueryValueExW(hk, L"InstallLocation", NULL, NULL, (LPBYTE)loc, &sz) ==
+                ERROR_SUCCESS &&
+            loc[0]) {
+            trim_trailing_slash(loc);
+            wcsncpy(st->install_dir, loc, MAX_PATH - 1);
+        }
+        sz = sizeof ver;
+        if (RegQueryValueExW(hk, L"DisplayVersion", NULL, NULL, (LPBYTE)ver, &sz) ==
+                ERROR_SUCCESS &&
+            ver[0]) {
+            wcsncpy(st->installed_ver, ver, 63);
+        }
+        RegCloseKey(hk);
+    }
+
+    if (override_dir && *override_dir) {
+        wcsncpy(st->install_dir, override_dir, MAX_PATH - 1);
+        trim_trailing_slash(st->install_dir);
+    }
+
+    wchar_t colo_exe[MAX_PATH];
+    _snwprintf(colo_exe, MAX_PATH, L"%ls\\bin\\colo.exe", st->install_dir);
+    if (file_exists(colo_exe) || st->installed_ver[0]) {
+        st->already_installed = true;
+        if (!st->installed_ver[0]) {
+            wcsncpy(st->installed_ver, L"installed", 63);
+        }
+    }
+
+    // Default toggle states (PATH ON by default, Start Menu ON, Desktop based on existing)
+    st->opt_path = true;
+    st->opt_startmenu = true;
+    wchar_t dlnk[MAX_PATH];
+    get_desktop_shortcut_path(dlnk, MAX_PATH);
+    st->opt_desktop = file_exists(dlnk);
+    st->opt_remove_settings = false;
+    st->opt_launch_webui = true;
+}
+
+// ---------- Vesper GDI+ Drawing Primitives ----------
+
+static void add_round_rect(GpPath *path, float x, float y, float w, float h, float r) {
+    float d = r * 2.0f;
+    if (d > w) d = w;
+    if (d > h) d = h;
+    GdipAddPathArc(path, x, y, d, d, 180.0f, 90.0f);
+    GdipAddPathArc(path, x + w - d, y, d, d, 270.0f, 90.0f);
+    GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0f, 90.0f);
+    GdipAddPathArc(path, x, y + h - d, d, d, 90.0f, 90.0f);
+    GdipClosePathFigure(path);
+}
+
+static void draw_round_box(GpGraphics *g, RECT rc, float radius, ARGB fill_col, ARGB border_col,
+                           float border_w) {
+    GpPath *p = NULL;
+    GdipCreatePath(0, &p);
+    add_round_rect(p, (float)rc.left, (float)rc.top, (float)(rc.right - rc.left),
+                   (float)(rc.bottom - rc.top), radius);
+    if ((fill_col >> 24) > 0) {
+        GpSolidFill *br = NULL;
+        GdipCreateSolidFill(fill_col, &br);
+        GdipFillPath(g, br, p);
+        GdipDeleteBrush(br);
+    }
+    if ((border_col >> 24) > 0 && border_w > 0.0f) {
+        GpPen *pen = NULL;
+        GdipCreatePen1(border_col, border_w, 2 /*UnitPixel*/, &pen);
+        GdipDrawPath(g, pen, p);
+        GdipDeletePen(pen);
+    }
+    GdipDeletePath(p);
+}
+
+// Anti-aliased Colosseum Emblem matching web/mark.svg (amphitheatre C-ring + oval arena).
+static void draw_colosseum_mark(GpGraphics *g, float x, float y, float sz, ARGB color) {
+    GpPath *p = NULL;
+    GdipCreatePath(0 /*FillModeAlternate = evenodd*/, &p);
+    float s = sz / 100.0f;
+    // Outer C-shaped stadium ring (gap on right: -49 deg to +49 deg)
+    GdipStartPathFigure(p);
+    GdipAddPathArc(p, x + 2.0f * s, y + 10.0f * s, 96.0f * s, 80.0f * s, 49.0f, 262.0f);
+    GdipAddPathArc(p, x + 11.5f * s, y + 19.5f * s, 77.0f * s, 61.0f * s, 311.0f, -262.0f);
+    GdipClosePathFigure(p);
+    // Inner arena oval ring (even-odd cutout)
+    GdipStartPathFigure(p);
+    GdipAddPathEllipse(p, x + 17.5f * s, y + 25.0f * s, 65.0f * s, 50.0f * s);
+    GdipStartPathFigure(p);
+    GdipAddPathEllipse(p, x + 27.5f * s, y + 35.0f * s, 45.0f * s, 30.0f * s);
+
+    GpSolidFill *br = NULL;
+    GdipCreateSolidFill(color, &br);
+    GdipFillPath(g, br, p);
+    GdipDeleteBrush(br);
+    GdipDeletePath(p);
+}
+
+static void add_hit(HitId id, RECT rc) {
+    if (g_app.hit_count < 16) {
+        g_app.hits[g_app.hit_count++] = (HitRegion){.id = id, .rc = rc};
+    }
+}
+
+static void draw_text_rc(HDC hdc, HFONT font, uint32_t col, RECT rc, const wchar_t *txt,
+                         UINT fmt) {
+    HFONT old = (HFONT)SelectObject(hdc, font);
+    SetTextColor(hdc, rgb_to_cr(col));
+    SetBkMode(hdc, TRANSPARENT);
+    DrawTextW(hdc, txt, -1, &rc, fmt | DT_NOPREFIX);
+    SelectObject(hdc, old);
+}
+
+static void draw_toggle_row(HDC hdc, GpGraphics *g, HitId id, int x, int y, int w, bool on,
+                            bool danger, const wchar_t *title, const wchar_t *sub) {
+    int h = S(sub && *sub ? 44 : 30);
+    RECT rc = {x, y, x + w, y + h};
+    add_hit(id, rc);
+    bool hov = (g_app.hover_hit == id);
+    if (hov) {
+        draw_round_box(g, rc, (float)S(6), argb(255, V_RAISED), 0, 0);
+    }
+
+    // Vesper pill switch on right side (matching web/styles.css .switch)
+    int sw_w = S(36), sw_h = S(20);
+    int sw_x = x + w - sw_w - S(8);
+    int sw_y = y + (h - sw_h) / 2;
+    RECT sw_rc = {sw_x, sw_y, sw_x + sw_w, sw_y + sw_h};
+    uint32_t track_col = on ? (danger ? V_REMOVED : 0xD2D2D2u) : 0x2C2C2Cu;
+    draw_round_box(g, sw_rc, (float)(sw_h / 2), argb(255, track_col), 0, 0);
+
+    int knob = S(14);
+    int kx = on ? (sw_x + sw_w - knob - S(3)) : (sw_x + S(3));
+    int ky = sw_y + (sw_h - knob) / 2;
+    GpSolidFill *kbr = NULL;
+    GdipCreateSolidFill(argb(255, on ? V_INK : 0xA8A8A8u), &kbr);
+    GdipFillEllipse(g, kbr, (float)kx, (float)ky, (float)knob, (float)knob);
+    GdipDeleteBrush(kbr);
+
+    RECT trc = {x + S(8), y + S(5), sw_x - S(10), y + S(23)};
+    draw_text_rc(hdc, g_app.f_body, on && danger ? V_REMOVED : V_TEXT, trc, title,
+                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    if (sub && *sub) {
+        RECT src = {x + S(8), y + S(22), sw_x - S(10), y + h - S(4)};
+        draw_text_rc(hdc, g_app.f_small, V_MUTED, src, sub,
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+}
+
+typedef enum { BTN_PRIMARY, BTN_GHOST, BTN_DANGER } BtnStyle;
+
+static void draw_button(HDC hdc, GpGraphics *g, HitId id, RECT rc, BtnStyle style,
+                        const wchar_t *label) {
+    add_hit(id, rc);
+    bool hov = (g_app.hover_hit == id);
+    ARGB bg = 0, bd = 0;
+    uint32_t fg = V_TEXT;
+    if (style == BTN_PRIMARY) {
+        bg = argb(255, hov ? 0xE6E6E6u : V_TEXT);
+        fg = V_INK;
+    } else if (style == BTN_DANGER) {
+        bg = argb(255, hov ? V_DANGER_HOV : V_DANGER_BG);
+        bd = argb(255, V_DANGER_BD);
+        fg = V_REMOVED;
+    } else {
+        bg = argb(255, hov ? V_RAISED : V_PANEL);
+        bd = argb(255, V_BORDER);
+        fg = hov ? V_TEXT : V_TEXT_SOFT;
+    }
+    draw_round_box(g, rc, (float)S(6), bg, bd, bd ? 1.0f : 0.0f);
+    draw_text_rc(hdc, style == BTN_PRIMARY ? g_app.f_body_bold : g_app.f_body, fg, rc, label,
+                 DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
+static void draw_header(HDC hdc, GpGraphics *g, int pad, int cw, const wchar_t *title,
+                        const wchar_t *badge, uint32_t badge_col, const wchar_t *subtitle) {
+    draw_colosseum_mark(g, (float)pad, (float)S(22), (float)S(34), argb(235, V_TEXT));
+    RECT trc = {pad + S(44), S(20), pad + cw - S(140), S(44)};
+    draw_text_rc(hdc, g_app.f_title, V_TEXT, trc, title, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    if (badge && *badge) {
+        RECT mrc = {0, 0, S(220), S(24)};
+        HFONT old = (HFONT)SelectObject(hdc, g_app.f_mono_sm);
+        DrawTextW(hdc, badge, -1, &mrc, DT_CALCRECT | DT_SINGLELINE);
+        SelectObject(hdc, old);
+        int bw = (mrc.right - mrc.left) + S(16);
+        int bh = S(22);
+        RECT brc = {pad + cw - bw, S(24), pad + cw, S(24) + bh};
+        draw_round_box(g, brc, (float)S(4), argb(255, V_PANEL), argb(255, V_BORDER), 1.0f);
+        draw_text_rc(hdc, g_app.f_mono_sm, badge_col, brc, badge,
+                     DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    RECT ssrc = {pad + S(44), S(45), pad + cw, S(64)};
+    draw_text_rc(hdc, g_app.f_sub, V_MUTED, ssrc, subtitle,
+                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    GpPen *sep = NULL;
+    GdipCreatePen1(argb(255, V_HAIRLINE), 1.0f, 2, &sep);
+    GdipDrawLine(g, sep, (float)pad, (float)S(74), (float)(pad + cw), (float)S(74));
+    GdipDeletePen(sep);
+}
+
+static void paint_ui(HDC hdc, int w, int h) {
+    g_app.hit_count = 0;
+
+    // Fill background with Vesper --ink (#101010)
+    RECT full = {0, 0, w, h};
+    HBRUSH bgbr = CreateSolidBrush(rgb_to_cr(V_INK));
+    FillRect(hdc, &full, bgbr);
+    DeleteObject(bgbr);
+
+    GpGraphics *g = NULL;
+    GdipCreateFromHDC(hdc, &g);
+    GdipSetSmoothingMode(g, 4 /*SmoothingModeAntiAlias*/);
+
+    int pad = S(24);
+    int cw = w - pad * 2;
+
+    if (g_app.screen == SCREEN_INSTALL) {
+        wchar_t ver_badge[48];
+        _snwprintf(ver_badge, 48, L"v%ls", g_app.app_ver);
+        draw_header(hdc, g, pad, cw, L"Colosseum", ver_badge, V_ACCENT,
+                    L"Native C23 AI Coding Agent Harness  ·  Terminal TUI & Local Web UI");
+
+        // Card 1: Install Location
+        RECT c1 = {pad, S(90), pad + cw, S(178)};
+        draw_round_box(g, c1, (float)S(8), argb(255, V_PANEL), argb(255, V_HAIRLINE), 1.0f);
+        RECT l1 = {pad + S(14), S(100), pad + cw - S(14), S(120)};
+        draw_text_rc(hdc, g_app.f_h2, V_TEXT_SOFT, l1, L"Install Location",
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        int bw = S(86);
+        RECT path_rc = {pad + S(14), S(128), pad + cw - S(14) - bw - S(8), S(162)};
+        draw_round_box(g, path_rc, (float)S(6), argb(255, V_INK), argb(255, V_BORDER), 1.0f);
+        RECT path_txt = {path_rc.left + S(10), path_rc.top, path_rc.right - S(10), path_rc.bottom};
+        draw_text_rc(hdc, g_app.f_mono, V_TEXT, path_txt, g_app.install_dir,
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS);
+        RECT br_rc = {path_rc.right + S(8), S(128), pad + cw - S(14), S(162)};
+        draw_button(hdc, g, HIT_BROWSE, br_rc, BTN_GHOST, L"Browse...");
+
+        // Card 2: Options
+        RECT c2 = {pad, S(192), pad + cw, S(374)};
+        draw_round_box(g, c2, (float)S(8), argb(255, V_PANEL), argb(255, V_HAIRLINE), 1.0f);
+        RECT l2 = {pad + S(14), S(202), pad + cw - S(14), S(222)};
+        draw_text_rc(hdc, g_app.f_h2, V_TEXT_SOFT, l2, L"Installation Options",
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        draw_toggle_row(hdc, g, HIT_TOGGLE_PATH, pad + S(8), S(226), cw - S(16), g_app.opt_path,
+                        false, L"Add colo to User PATH",
+                        L"Run 'colo' from any terminal (automatically removed on uninstall)");
+        draw_toggle_row(hdc, g, HIT_TOGGLE_STARTMENU, pad + S(8), S(274), cw - S(16),
+                        g_app.opt_startmenu, false, L"Create Start Menu shortcuts",
+                        L"Colosseum Terminal, Colosseum Web UI, and Uninstall");
+        draw_toggle_row(hdc, g, HIT_TOGGLE_DESKTOP, pad + S(8), S(322), cw - S(16),
+                        g_app.opt_desktop, false, L"Create Desktop shortcut",
+                        L"Quick launch shortcut for Colosseum Web UI");
+
+        // Footer note + buttons
+        RECT note = {pad, S(388), pad + cw, S(408)};
+        draw_text_rc(hdc, g_app.f_small, V_MUTED, note,
+                     L"Installs native dynamic Windows binary + runtime DLLs per-user (no admin required).",
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        int btn_y = h - S(58), btn_h = S(36);
+        RECT b_pri = {pad + cw - S(156), btn_y, pad + cw, btn_y + btn_h};
+        RECT b_can = {b_pri.left - S(96), btn_y, b_pri.left - S(10), btn_y + btn_h};
+        draw_button(hdc, g, HIT_BTN_CANCEL, b_can, BTN_GHOST, L"Cancel");
+        draw_button(hdc, g, HIT_BTN_PRIMARY, b_pri, BTN_PRIMARY, L"Install Colosseum");
+    } else if (g_app.screen == SCREEN_MANAGE) {
+        bool same_ver = (_wcsicmp(g_app.installed_ver, g_app.app_ver) == 0);
+        wchar_t badge[96];
+        if (same_ver) {
+            _snwprintf(badge, 96, L"v%ls installed", g_app.app_ver);
+        } else {
+            _snwprintf(badge, 96, L"v%ls -> v%ls", g_app.installed_ver, g_app.app_ver);
+        }
+        draw_header(hdc, g, pad, cw, L"Colosseum", badge, same_ver ? V_ADDED : V_ACCENT,
+                    g_app.install_dir);
+
+        // Card 1: Update / Reinstall
+        RECT c1 = {pad, S(88), pad + cw, S(284)};
+        draw_round_box(g, c1, (float)S(8), argb(255, V_PANEL), argb(255, V_HAIRLINE), 1.0f);
+        RECT l1 = {pad + S(14), S(98), pad + cw - S(14), S(118)};
+        draw_text_rc(hdc, g_app.f_h2, V_TEXT, l1,
+                     same_ver ? L"Repair / Reinstall" : L"Update Installation",
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        RECT s1 = {pad + S(14), S(118), pad + cw - S(14), S(136)};
+        draw_text_rc(hdc, g_app.f_small, V_MUTED, s1,
+                     L"Updates native binaries & runtime libraries while preserving your settings and sessions.",
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        draw_toggle_row(hdc, g, HIT_TOGGLE_PATH, pad + S(8), S(140), cw - S(16), g_app.opt_path,
+                        false, L"Add colo to User PATH",
+                        L"Keep 'colo' available from any terminal");
+        draw_toggle_row(hdc, g, HIT_TOGGLE_STARTMENU, pad + S(8), S(188), cw - S(16),
+                        g_app.opt_startmenu, false, L"Update Start Menu shortcuts",
+                        L"Colosseum Terminal, Colosseum Web UI, and Uninstall");
+        draw_toggle_row(hdc, g, HIT_TOGGLE_DESKTOP, pad + S(8), S(236), cw - S(16),
+                        g_app.opt_desktop, false, L"Create Desktop shortcut",
+                        L"Quick launch shortcut for Colosseum Web UI");
+
+        // Card 2: Uninstall
+        RECT c2 = {pad, S(298), pad + cw, S(408)};
+        draw_round_box(g, c2, (float)S(8), argb(255, V_PANEL), argb(255, V_DANGER_BD), 1.0f);
+        RECT l2 = {pad + S(14), S(308), pad + cw - S(14), S(328)};
+        draw_text_rc(hdc, g_app.f_h2, V_REMOVED, l2, L"Uninstall Colosseum",
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        RECT s2 = {pad + S(14), S(328), pad + cw - S(14), S(346)};
+        draw_text_rc(hdc, g_app.f_small, V_MUTED, s2,
+                     L"Removes installed binaries, shortcuts, and automatically cleans up User PATH.",
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        draw_toggle_row(hdc, g, HIT_TOGGLE_REMOVE_SETTINGS, pad + S(8), S(352), cw - S(16),
+                        g_app.opt_remove_settings, true, L"Also remove settings",
+                        L"Delete config, providers, themes, custom packs, MCP & sessions (%LOCALAPPDATA%\\colosseum)");
+
+        // Footer buttons
+        int btn_y = h - S(58), btn_h = S(36);
+        RECT b_un = {pad, btn_y, pad + S(116), btn_y + btn_h};
+        wchar_t pri_lbl[64];
+        if (same_ver) {
+            _snwprintf(pri_lbl, 64, L"Reinstall v%ls", g_app.app_ver);
+        } else {
+            _snwprintf(pri_lbl, 64, L"Update to v%ls", g_app.app_ver);
+        }
+        RECT b_pri = {pad + cw - S(156), btn_y, pad + cw, btn_y + btn_h};
+        RECT b_can = {b_pri.left - S(94), btn_y, b_pri.left - S(10), btn_y + btn_h};
+        draw_button(hdc, g, HIT_BTN_UNINSTALL, b_un, BTN_DANGER, L"Uninstall");
+        draw_button(hdc, g, HIT_BTN_CANCEL, b_can, BTN_GHOST, L"Cancel");
+        draw_button(hdc, g, HIT_BTN_PRIMARY, b_pri, BTN_PRIMARY, pri_lbl);
+    } else if (g_app.screen == SCREEN_UNINSTALL) {
+        wchar_t badge[64];
+        _snwprintf(badge, 64, L"v%ls",
+                   g_app.installed_ver[0] ? g_app.installed_ver : g_app.app_ver);
+        draw_header(hdc, g, pad, cw, L"Uninstall Colosseum", badge, V_REMOVED, g_app.install_dir);
+
+        RECT c1 = {pad, S(94), pad + cw, S(286)};
+        draw_round_box(g, c1, (float)S(8), argb(255, V_PANEL), argb(255, V_DANGER_BD), 1.0f);
+        RECT l1 = {pad + S(16), S(108), pad + cw - S(16), S(130)};
+        draw_text_rc(hdc, g_app.f_h2, V_TEXT, l1, L"The following items will be removed:",
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        RECT i1 = {pad + S(16), S(136), pad + cw - S(16), S(156)};
+        draw_text_rc(hdc, g_app.f_body, V_TEXT_SOFT, i1,
+                     L"•  Colosseum binaries, OpenTUI & LuaJIT runtime libraries",
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        RECT i2 = {pad + S(16), S(160), pad + cw - S(16), S(180)};
+        draw_text_rc(hdc, g_app.f_body, V_TEXT_SOFT, i2,
+                     L"•  User PATH entry, Start Menu & Desktop shortcuts",
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        RECT i3 = {pad + S(16), S(184), pad + cw - S(16), S(204)};
+        draw_text_rc(hdc, g_app.f_body, V_TEXT_SOFT, i3,
+                     L"•  Windows Installed Apps registration",
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        GpPen *sep = NULL;
+        GdipCreatePen1(argb(255, V_HAIRLINE), 1.0f, 2, &sep);
+        GdipDrawLine(g, sep, (float)(pad + S(14)), (float)S(216), (float)(pad + cw - S(14)),
+                     (float)S(216));
+        GdipDeletePen(sep);
+
+        draw_toggle_row(hdc, g, HIT_TOGGLE_REMOVE_SETTINGS, pad + S(8), S(228), cw - S(16),
+                        g_app.opt_remove_settings, true, L"Also remove settings",
+                        L"Delete config.ini, providers, themes, custom packs, MCP & sessions");
+
+        RECT note = {pad, S(300), pad + cw, S(320)};
+        draw_text_rc(hdc, g_app.f_mono_sm, V_MUTED, note, g_app.settings_dir,
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS);
+
+        int btn_y = h - S(58), btn_h = S(36);
+        RECT b_un = {pad + cw - S(168), btn_y, pad + cw, btn_y + btn_h};
+        RECT b_can = {b_un.left - S(94), btn_y, b_un.left - S(10), btn_y + btn_h};
+        draw_button(hdc, g, HIT_BTN_CANCEL, b_can, BTN_GHOST, L"Cancel");
+        draw_button(hdc, g, HIT_BTN_UNINSTALL, b_un, BTN_DANGER, L"Uninstall Colosseum");
+    } else if (g_app.screen == SCREEN_PROGRESS) {
+        const wchar_t *ht = g_app.active_op == OP_UNINSTALL ? L"Uninstalling Colosseum"
+                            : g_app.active_op == OP_UPDATE  ? L"Updating Colosseum"
+                                                            : L"Installing Colosseum";
+        draw_header(hdc, g, pad, cw, ht, L"working", V_ACCENT, g_app.install_dir);
+
+        int pct = 0;
+        wchar_t status[256] = {0};
+        EnterCriticalSection(&g_app.cs);
+        pct = g_app.progress_pct;
+        wcsncpy(status, g_app.progress_text, 255);
+        LeaveCriticalSection(&g_app.cs);
+        if (pct < 0) pct = 0;
+        if (pct > 100) pct = 100;
+
+        RECT card = {pad, S(130), pad + cw, S(268)};
+        draw_round_box(g, card, (float)S(8), argb(255, V_PANEL), argb(255, V_HAIRLINE), 1.0f);
+
+        wchar_t pct_str[16];
+        _snwprintf(pct_str, 16, L"%d%%", pct);
+        RECT st_rc = {pad + S(18), S(156), pad + cw - S(80), S(180)};
+        RECT pc_rc = {pad + cw - S(76), S(156), pad + cw - S(18), S(180)};
+        draw_text_rc(hdc, g_app.f_body, V_TEXT, st_rc, status[0] ? status : L"Preparing...",
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        draw_text_rc(hdc, g_app.f_mono, V_ACCENT, pc_rc, pct_str,
+                     DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
+        RECT bar_bg = {pad + S(18), S(196), pad + cw - S(18), S(206)};
+        draw_round_box(g, bar_bg, (float)S(5), argb(255, V_RAISED), 0, 0);
+        int fill_w = ((bar_bg.right - bar_bg.left) * pct) / 100;
+        if (fill_w > S(6)) {
+            RECT bar_fg = {bar_bg.left, bar_bg.top, bar_bg.left + fill_w, bar_bg.bottom};
+            uint32_t col = g_app.active_op == OP_UNINSTALL ? V_REMOVED : V_ACCENT;
+            draw_round_box(g, bar_fg, (float)S(5), argb(255, col), 0, 0);
+        }
+
+        RECT hint = {pad + S(18), S(222), pad + cw - S(18), S(244)};
+        draw_text_rc(hdc, g_app.f_small, V_MUTED, hint, L"Please wait while files are processed...",
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    } else if (g_app.screen == SCREEN_DONE) {
+        bool ok = g_app.op_ok;
+        const wchar_t *title = L"Colosseum";
+        const wchar_t *badge = ok ? L"complete" : L"error";
+        if (ok) {
+            title = g_app.active_op == OP_UNINSTALL ? L"Colosseum Uninstalled"
+                    : g_app.active_op == OP_UPDATE  ? L"Colosseum Updated"
+                                                    : L"Colosseum Installed";
+        } else {
+            title = L"Setup Failed";
+        }
+        draw_header(hdc, g, pad, cw, title, badge, ok ? V_ADDED : V_REMOVED, g_app.install_dir);
+
+        RECT card = {pad, S(104), pad + cw, S(312)};
+        draw_round_box(g, card, (float)S(8), argb(255, V_PANEL),
+                       argb(255, ok ? V_HAIRLINE : V_DANGER_BD), 1.0f);
+
+        if (ok && g_app.active_op != OP_UNINSTALL) {
+            wchar_t s1[128];
+            _snwprintf(s1, 128, L"Colosseum v%ls is ready to use.", g_app.app_ver);
+            RECT r1 = {pad + S(18), S(124), pad + cw - S(18), S(148)};
+            draw_text_rc(hdc, g_app.f_h2, V_ADDED, r1, s1, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            RECT r2 = {pad + S(18), S(156), pad + cw - S(18), S(178)};
+            draw_text_rc(hdc, g_app.f_body, V_TEXT_SOFT, r2,
+                         g_app.opt_path
+                             ? L"•  Run 'colo' (TUI) or 'colo web' from any new terminal window"
+                             : L"•  Installed native binary & runtime DLLs in bin\\colo.exe",
+                         DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            RECT r3 = {pad + S(18), S(180), pad + cw - S(18), S(202)};
+            draw_text_rc(hdc, g_app.f_body, V_TEXT_SOFT, r3,
+                         L"•  Uninstall or update anytime via Windows Settings or this setup",
+                         DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+            GpPen *sep = NULL;
+            GdipCreatePen1(argb(255, V_HAIRLINE), 1.0f, 2, &sep);
+            GdipDrawLine(g, sep, (float)(pad + S(14)), (float)S(218), (float)(pad + cw - S(14)),
+                         (float)S(218));
+            GdipDeletePen(sep);
+
+            draw_toggle_row(hdc, g, HIT_TOGGLE_LAUNCH, pad + S(8), S(234), cw - S(16),
+                            g_app.opt_launch_webui, false, L"Launch Colosseum Web UI",
+                            L"Start local server and open Colosseum in your default browser");
+        } else if (ok && g_app.active_op == OP_UNINSTALL) {
+            RECT r1 = {pad + S(18), S(126), pad + cw - S(18), S(150)};
+            draw_text_rc(hdc, g_app.f_h2, V_ADDED, r1, L"Colosseum has been removed.",
+                         DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            RECT r2 = {pad + S(18), S(162), pad + cw - S(18), S(184)};
+            draw_text_rc(hdc, g_app.f_body, V_TEXT_SOFT, r2,
+                         L"•  Binaries, shortcuts, and User PATH entry were cleaned up.",
+                         DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            RECT r3 = {pad + S(18), S(188), pad + cw - S(18), S(210)};
+            draw_text_rc(hdc, g_app.f_body, V_TEXT_SOFT, r3,
+                         g_app.opt_remove_settings
+                             ? L"•  User settings & session data (%LOCALAPPDATA%\\colosseum) were removed."
+                             : L"•  Your settings & sessions in %LOCALAPPDATA%\\colosseum were kept.",
+                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        } else {
+            RECT r1 = {pad + S(18), S(124), pad + cw - S(18), S(148)};
+            draw_text_rc(hdc, g_app.f_h2, V_REMOVED, r1, L"Operation could not be completed",
+                         DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            RECT r2 = {pad + S(18), S(158), pad + cw - S(18), S(290)};
+            draw_text_rc(hdc, g_app.f_body, V_TEXT_SOFT, r2,
+                         g_app.op_error[0] ? g_app.op_error : L"Unknown installation error.",
+                         DT_LEFT | DT_TOP | DT_WORDBREAK);
+        }
+
+        int btn_y = h - S(58), btn_h = S(36);
+        RECT b_fin = {pad + cw - S(132), btn_y, pad + cw, btn_y + btn_h};
+        draw_button(hdc, g, HIT_BTN_FINISH, b_fin, BTN_PRIMARY,
+                    (ok && g_app.active_op != OP_UNINSTALL) ? L"Finish" : L"Close");
+    }
+
+    GdipDeleteGraphics(g);
+}
+
+// ---------- Window Interaction & Folder Picker ----------
+
+static void browse_install_dir(HWND hwnd) {
+    BROWSEINFOW bi = {0};
+    bi.hwndOwner = hwnd;
+    bi.lpszTitle = L"Choose Colosseum installation folder";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_USENEWUI;
+    LPITEMIDLIST pidl = SHBrowseForFolderW(&bi);
+    if (pidl) {
+        wchar_t chosen[MAX_PATH] = {0};
+        if (SHGetPathFromIDListW(pidl, chosen) && chosen[0]) {
+            trim_trailing_slash(chosen);
+            // Append \Colosseum if user picked a generic parent folder like Programs
+            const wchar_t *tail = wcsrchr(chosen, L'\\');
+            if (!tail || _wcsicmp(tail + 1, L"Colosseum") != 0) {
+                _snwprintf(g_app.install_dir, MAX_PATH, L"%ls\\Colosseum", chosen);
+            } else {
+                wcsncpy(g_app.install_dir, chosen, MAX_PATH - 1);
+            }
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        CoTaskMemFree(pidl);
+    }
+}
+
+static void start_operation(OperationKind op) {
+    g_app.active_op = op;
+    g_app.screen = SCREEN_PROGRESS;
+    g_app.progress_pct = 0;
+    wcsncpy(g_app.progress_text, L"Starting...", 255);
+    InvalidateRect(g_app.hwnd, NULL, FALSE);
+    HANDLE th = CreateThread(NULL, 0, worker_thread_fn, NULL, 0, NULL);
+    if (th) CloseHandle(th);
+}
+
+static HitId hit_test_pt(int x, int y) {
+    POINT pt = {x, y};
+    for (int i = g_app.hit_count - 1; i >= 0; i--) {
+        if (PtInRect(&g_app.hits[i].rc, pt)) {
+            return g_app.hits[i].id;
+        }
+    }
+    return HIT_NONE;
+}
+
+static void handle_click(HitId id) {
+    switch (id) {
+    case HIT_BROWSE:
+        browse_install_dir(g_app.hwnd);
+        break;
+    case HIT_TOGGLE_PATH:
+        g_app.opt_path = !g_app.opt_path;
+        InvalidateRect(g_app.hwnd, NULL, FALSE);
+        break;
+    case HIT_TOGGLE_STARTMENU:
+        g_app.opt_startmenu = !g_app.opt_startmenu;
+        InvalidateRect(g_app.hwnd, NULL, FALSE);
+        break;
+    case HIT_TOGGLE_DESKTOP:
+        g_app.opt_desktop = !g_app.opt_desktop;
+        InvalidateRect(g_app.hwnd, NULL, FALSE);
+        break;
+    case HIT_TOGGLE_REMOVE_SETTINGS:
+        g_app.opt_remove_settings = !g_app.opt_remove_settings;
+        InvalidateRect(g_app.hwnd, NULL, FALSE);
+        break;
+    case HIT_TOGGLE_LAUNCH:
+        g_app.opt_launch_webui = !g_app.opt_launch_webui;
+        InvalidateRect(g_app.hwnd, NULL, FALSE);
+        break;
+    case HIT_BTN_CANCEL:
+        DestroyWindow(g_app.hwnd);
+        break;
+    case HIT_BTN_PRIMARY:
+        start_operation(g_app.already_installed ? OP_UPDATE : OP_INSTALL);
+        break;
+    case HIT_BTN_UNINSTALL:
+        start_operation(OP_UNINSTALL);
+        break;
+    case HIT_BTN_FINISH:
+        if (g_app.op_ok && g_app.active_op != OP_UNINSTALL && g_app.opt_launch_webui) {
+            wchar_t colo_exe[MAX_PATH];
+            _snwprintf(colo_exe, MAX_PATH, L"%ls\\bin\\colo.exe", g_app.install_dir);
+            ShellExecuteW(NULL, L"open", colo_exe, L"serve --open", g_app.install_dir,
+                          SW_SHOWNORMAL);
+        }
+        DestroyWindow(g_app.hwnd);
+        break;
+    default:
+        break;
+    }
+}
+
+static void create_fonts(void) {
+    g_app.f_title = CreateFontW(-S(21), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                                CLEARTYPE_QUALITY, 0, L"Segoe UI Variable Display");
+    if (!g_app.f_title) {
+        g_app.f_title = CreateFontW(-S(21), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                                    CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    }
+    g_app.f_sub = CreateFontW(-S(12), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                              CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    g_app.f_h2 = CreateFontW(-S(13), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                             CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    g_app.f_body = CreateFontW(-S(13), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                               CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    g_app.f_body_bold = CreateFontW(-S(13), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                                    CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    g_app.f_small = CreateFontW(-S(11), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                                CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    g_app.f_mono = CreateFontW(-S(12), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                               CLEARTYPE_QUALITY, FIXED_PITCH, L"Consolas");
+    g_app.f_mono_sm = CreateFontW(-S(11), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                                  CLEARTYPE_QUALITY, FIXED_PITCH, L"Consolas");
+}
+
+static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        int w = rc.right - rc.left, h = rc.bottom - rc.top;
+        HDC mem = CreateCompatibleDC(hdc);
+        HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
+        HBITMAP old = (HBITMAP)SelectObject(mem, bmp);
+        paint_ui(mem, w, h);
+        BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, old);
+        DeleteObject(bmp);
+        DeleteDC(mem);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_MOUSEMOVE: {
+        int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
+        HitId h = hit_test_pt(x, y);
+        if (h != g_app.hover_hit) {
+            g_app.hover_hit = h;
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        TRACKMOUSEEVENT tme = {.cbSize = sizeof tme, .dwFlags = TME_LEAVE, .hwndTrack = hwnd};
+        TrackMouseEvent(&tme);
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        if (g_app.hover_hit != HIT_NONE) {
+            g_app.hover_hit = HIT_NONE;
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        return 0;
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT && g_app.hover_hit != HIT_NONE) {
+            SetCursor(LoadCursorW(NULL, IDC_HAND));
+            return TRUE;
+        }
+        break;
+    case WM_LBUTTONUP: {
+        int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
+        HitId id = hit_test_pt(x, y);
+        if (id != HIT_NONE) handle_click(id);
+        return 0;
+    }
+    case WM_KEYDOWN:
+        if (wp == VK_ESCAPE && g_app.screen != SCREEN_PROGRESS) {
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        if (wp == VK_RETURN) {
+            if (g_app.screen == SCREEN_INSTALL || g_app.screen == SCREEN_MANAGE) {
+                handle_click(HIT_BTN_PRIMARY);
+            } else if (g_app.screen == SCREEN_UNINSTALL) {
+                handle_click(HIT_BTN_UNINSTALL);
+            } else if (g_app.screen == SCREEN_DONE) {
+                handle_click(HIT_BTN_FINISH);
+            }
+            return 0;
+        }
+        return 0;
+    case WM_APP_PROGRESS:
+        InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    case WM_APP_FINISHED:
+        g_app.screen = SCREEN_DONE;
+        InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    case WM_CLOSE:
+        if (g_app.screen == SCREEN_PROGRESS) return 0; // Don't abort mid-write
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// If running Uninstall.exe from inside $INSTDIR, copy self to %TEMP% and relaunch so $INSTDIR can be deleted completely!
+static bool relaunch_from_temp_if_inside_instdir(const wchar_t *inst_dir, bool silent,
+                                                  bool remove_settings) {
+    size_t dlen = wcslen(inst_dir);
+    if (dlen == 0) return false;
+    if (_wcsnicmp(g_app.exe_path, inst_dir, dlen) != 0) return false;
+    if (g_app.exe_path[dlen] != L'\\' && g_app.exe_path[dlen] != L'/') return false;
+
+    wchar_t tmp_dir[MAX_PATH], tmp_exe[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp_dir);
+    _snwprintf(tmp_exe, MAX_PATH, L"%ls\\colosseum-uninstall-%lu.exe", tmp_dir,
+               (unsigned long)GetCurrentProcessId());
+    if (!CopyFileW(g_app.exe_path, tmp_exe, FALSE)) return false;
+
+    wchar_t cmd[MAX_PATH * 3];
+    _snwprintf(cmd, MAX_PATH * 3, L"\"%ls\" --uninstall --instdir \"%ls\" --self-delete%ls%ls",
+               tmp_exe, inst_dir, silent ? L" --silent" : L"",
+               remove_settings ? L" --remove-settings" : L"");
+    STARTUPINFOW si = {.cb = sizeof si};
+    PROCESS_INFORMATION pi = {0};
+    if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, tmp_dir, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return true;
+    }
+    return false;
+}
+
+static void schedule_self_delete(void) {
+    wchar_t cmd[MAX_PATH * 2];
+    _snwprintf(cmd, MAX_PATH * 2,
+               L"cmd.exe /c ping 127.0.0.1 -n 2 >nul & del /f /q \"%ls\"", g_app.exe_path);
+    STARTUPINFOW si = {.cb = sizeof si, .dwFlags = STARTF_USESHOWWINDOW, .wShowWindow = SW_HIDE};
+    PROCESS_INFORMATION pi = {0};
+    if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+
+static bool pack_sfx_archive(const wchar_t *stub_path, const wchar_t *zip_path,
+                             const wchar_t *out_path) {
+    HANDLE hs = CreateFileW(stub_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                            FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE hz = CreateFileW(zip_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                            FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hs == INVALID_HANDLE_VALUE || hz == INVALID_HANDLE_VALUE) {
+        if (hs != INVALID_HANDLE_VALUE) CloseHandle(hs);
+        if (hz != INVALID_HANDLE_VALUE) CloseHandle(hz);
+        return false;
+    }
+    HANDLE ho = CreateFileW(out_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                            FILE_ATTRIBUTE_NORMAL, NULL);
+    if (ho == INVALID_HANDLE_VALUE) {
+        CloseHandle(hs);
+        CloseHandle(hz);
+        return false;
+    }
+    uint8_t buf[65536];
+    uint64_t stub_sz = 0, zip_sz = 0;
+    DWORD got = 0, wr = 0;
+    bool ok = true;
+    while (ok && ReadFile(hs, buf, sizeof buf, &got, NULL) && got > 0) {
+        ok = WriteFile(ho, buf, got, &wr, NULL) && wr == got;
+        stub_sz += got;
+    }
+    while (ok && ReadFile(hz, buf, sizeof buf, &got, NULL) && got > 0) {
+        ok = WriteFile(ho, buf, got, &wr, NULL) && wr == got;
+        zip_sz += got;
+    }
+    if (ok) {
+        SfxFooter foot;
+        memcpy(foot.magic, SFX_MAGIC, 8);
+        foot.payload_offset = stub_sz;
+        foot.payload_size = zip_sz;
+        ok = WriteFile(ho, &foot, sizeof foot, &wr, NULL) && wr == sizeof foot;
+    }
+    CloseHandle(ho);
+    CloseHandle(hz);
+    CloseHandle(hs);
+    return ok;
+}
+
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nCmdShow) {
+    (void)hPrev;
+    (void)lpCmdLine;
+    InitializeCriticalSection(&g_app.cs);
+    GetModuleFileNameW(NULL, g_app.exe_path, MAX_PATH);
+    utf8_to_wide(APP_VERSION, g_app.app_ver, 64);
+
+    // Support `--pack-sfx <payload.zip> <out-setup.exe>` for zero-dependency CI/local packaging.
+    int pre_argc = 0;
+    LPWSTR *pre_argv = CommandLineToArgvW(GetCommandLineW(), &pre_argc);
+    if (pre_argv && pre_argc == 4 && _wcsicmp(pre_argv[1], L"--pack-sfx") == 0) {
+        bool packed = pack_sfx_archive(g_app.exe_path, pre_argv[2], pre_argv[3]);
+        LocalFree(pre_argv);
+        DeleteCriticalSection(&g_app.cs);
+        return packed ? 0 : 1;
+    }
+    if (pre_argv) LocalFree(pre_argv);
+
+    detect_sfx_payload(&g_app);
+
+    // Parse CLI flags
+    bool cli_uninstall = false, cli_silent = false, cli_install = false;
+    bool cli_no_path = false, cli_no_sm = false, cli_desktop = false, cli_rm_settings = false;
+    wchar_t cli_dir[MAX_PATH] = {0};
+
+    int argc = 0;
+    LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    for (int i = 1; i < argc; i++) {
+        if (_wcsicmp(argv[i], L"--uninstall") == 0 || _wcsicmp(argv[i], L"/uninstall") == 0) {
+            cli_uninstall = true;
+        } else if (_wcsicmp(argv[i], L"--install") == 0) {
+            cli_install = true;
+        } else if (_wcsicmp(argv[i], L"--silent") == 0 || _wcsicmp(argv[i], L"/S") == 0) {
+            cli_silent = true;
+        } else if (_wcsicmp(argv[i], L"--no-path") == 0) {
+            cli_no_path = true;
+        } else if (_wcsicmp(argv[i], L"--no-startmenu") == 0) {
+            cli_no_sm = true;
+        } else if (_wcsicmp(argv[i], L"--desktop") == 0) {
+            cli_desktop = true;
+        } else if (_wcsicmp(argv[i], L"--remove-settings") == 0) {
+            cli_rm_settings = true;
+        } else if (_wcsicmp(argv[i], L"--self-delete") == 0) {
+            g_app.self_delete = true;
+        } else if ((_wcsicmp(argv[i], L"--dir") == 0 || _wcsicmp(argv[i], L"--instdir") == 0) &&
+                   i + 1 < argc) {
+            wcsncpy(cli_dir, argv[++i], MAX_PATH - 1);
+        }
+    }
+    if (argv) LocalFree(argv);
+
+    // Auto-enter uninstall mode when launched as Uninstall.exe (or stub without payload).
+    const wchar_t *exe_leaf = wcsrchr(g_app.exe_path, L'\\');
+    if ((exe_leaf && _wcsicmp(exe_leaf + 1, L"Uninstall.exe") == 0) || !g_app.has_payload) {
+        cli_uninstall = true;
+    }
+
+    detect_existing_install(&g_app, cli_dir[0] ? cli_dir : NULL);
+    if (cli_no_path) g_app.opt_path = false;
+    if (cli_no_sm) g_app.opt_startmenu = false;
+    if (cli_desktop) g_app.opt_desktop = true;
+    if (cli_rm_settings) g_app.opt_remove_settings = true;
+
+    if (cli_uninstall && relaunch_from_temp_if_inside_instdir(g_app.install_dir, cli_silent,
+                                                               g_app.opt_remove_settings)) {
+        DeleteCriticalSection(&g_app.cs);
+        return 0;
+    }
+
+    // Silent unattended mode (also used for automated E2E verification!)
+    if (cli_silent) {
+        wchar_t err[512] = {0};
+        bool ok = false;
+        if (cli_uninstall && !cli_install) {
+            ok = run_uninstall(err, 512);
+        } else {
+            ok = run_install_or_update(err, 512);
+        }
+        if (g_app.self_delete) schedule_self_delete();
+        DeleteCriticalSection(&g_app.cs);
+        return ok ? 0 : 1;
+    }
+
+    // Start GDI+
+    ULONG_PTR gdiplus_tok = 0;
+    GdiplusStartupInput gsi = {.GdiplusVersion = 1};
+    GdiplusStartup(&gdiplus_tok, &gsi, NULL);
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+
+    // DPI detection
+    HDC sdc = GetDC(NULL);
+    g_app.dpi = sdc ? GetDeviceCaps(sdc, LOGPIXELSX) : 96;
+    if (sdc) ReleaseDC(NULL, sdc);
+    if (g_app.dpi < 96) g_app.dpi = 96;
+
+    create_fonts();
+    g_app.screen = cli_uninstall ? SCREEN_UNINSTALL
+                   : g_app.already_installed ? SCREEN_MANAGE
+                                             : SCREEN_INSTALL;
+
+    WNDCLASSEXW wc = {.cbSize = sizeof wc,
+                      .style = CS_HREDRAW | CS_VREDRAW,
+                      .lpfnWndProc = wnd_proc,
+                      .hInstance = hInst,
+                      .hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(1)),
+                      .hCursor = LoadCursorW(NULL, IDC_ARROW),
+                      .lpszClassName = L"ColosseumVesperSetupWnd"};
+    RegisterClassExW(&wc);
+
+    int cw = S(560), ch = S(478);
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    RECT wr = {0, 0, cw, ch};
+    AdjustWindowRectEx(&wr, style, FALSE, 0);
+    int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
+    RECT work = {0};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    int wx = work.left + ((work.right - work.left) - ww) / 2;
+    int wy = work.top + ((work.bottom - work.top) - wh) / 2;
+
+    wchar_t wtitle[128];
+    _snwprintf(wtitle, 128, L"Colosseum %ls Setup", g_app.app_ver);
+    g_app.hwnd = CreateWindowExW(0, wc.lpszClassName, wtitle, style, wx, wy, ww, wh, NULL, NULL,
+                                 hInst, NULL);
+    if (!g_app.hwnd) {
+        GdiplusShutdown(gdiplus_tok);
+        CoUninitialize();
+        DeleteCriticalSection(&g_app.cs);
+        return 1;
+    }
+
+    // Native Windows 10/11 dark title bar matching Vesper #101010!
+    BOOL dark = TRUE;
+    DwmSetWindowAttribute(g_app.hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof dark);
+    COLORREF cap_col = rgb_to_cr(V_INK);
+    COLORREF txt_col = rgb_to_cr(V_TEXT);
+    COLORREF bd_col = rgb_to_cr(V_BORDER);
+    DwmSetWindowAttribute(g_app.hwnd, 35 /*DWMWA_CAPTION_COLOR*/, &cap_col, sizeof cap_col);
+    DwmSetWindowAttribute(g_app.hwnd, 36 /*DWMWA_TEXT_COLOR*/, &txt_col, sizeof txt_col);
+    DwmSetWindowAttribute(g_app.hwnd, 34 /*DWMWA_BORDER_COLOR*/, &bd_col, sizeof bd_col);
+
+    ShowWindow(g_app.hwnd, nCmdShow);
+    UpdateWindow(g_app.hwnd);
+
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    if (g_app.self_delete) schedule_self_delete();
+    GdiplusShutdown(gdiplus_tok);
+    CoUninitialize();
+    DeleteCriticalSection(&g_app.cs);
+    return 0;
+}

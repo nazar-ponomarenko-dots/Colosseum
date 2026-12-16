@@ -1,5 +1,9 @@
 #include "themes.h"
 #include <errno.h>
+#include <glib/gstdio.h>
+#include <json-glib/json-glib.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* Palette data includes themes adapted from OpenCode (Copyright (c) 2025 opencode, MIT License)
@@ -196,6 +200,39 @@ const Theme themes[] = {
 
 const int theme_count = (int)G_N_ELEMENTS(themes);
 
+static const char *const COLOR_KEYS[COLOR_COUNT] = {
+    "ink",     "panel",   "raised",   "border", "muted",  "text",   "accent",
+    "added",   "removed", "comment",  "keyword","function","string","number",
+    "type",    "heading", "link",     "code",   "emphasis"};
+
+const char *theme_color_key(Color c) {
+    return (c >= 0 && c < COLOR_COUNT) ? COLOR_KEYS[c] : "";
+}
+
+typedef struct {
+    Theme theme;
+    char *name_buf;
+    char *id_buf;
+    char *source_path;
+} CustomThemeEntry;
+
+static GMutex g_themes_lock;
+static GPtrArray *g_custom_themes = NULL;
+static char *g_loaded_cfg_base = NULL;
+static char *g_loaded_ws_root = NULL;
+static bool g_themes_initialized = false;
+
+static void custom_theme_free(gpointer data) {
+    CustomThemeEntry *e = data;
+    if (!e) {
+        return;
+    }
+    g_free(e->name_buf);
+    g_free(e->id_buf);
+    g_free(e->source_path);
+    g_free(e);
+}
+
 int blend(int a, int b, double amount) {
     int result = 0;
     for (int shift = 0; shift <= 16; shift += 8) {
@@ -210,20 +247,560 @@ static const char *theme_config_base(void) {
     return (xdg && *xdg) ? xdg : g_get_user_config_dir();
 }
 
-int theme_find(const char *name_or_id) {
-    if (!name_or_id || !*name_or_id) {
+char *theme_user_dir(void) {
+    return g_build_filename(theme_config_base(), "colosseum", "themes", NULL);
+}
+
+char *theme_workspace_dir(const char *workspace_root) {
+    if (!workspace_root || !*workspace_root) {
+        return NULL;
+    }
+    return g_build_filename(workspace_root, ".colosseum", "themes", NULL);
+}
+
+static bool parse_hex_color(const char *s, int *out_rgb) {
+    if (!s || !out_rgb) {
+        return false;
+    }
+    while (*s == ' ' || *s == '\t') {
+        s++;
+    }
+    if (*s == '#') {
+        s++;
+    } else if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        s += 2;
+    }
+    size_t len = 0;
+    while (g_ascii_isxdigit(s[len])) {
+        len++;
+    }
+    if (len == 6) {
+        char buf[7];
+        memcpy(buf, s, 6);
+        buf[6] = '\0';
+        *out_rgb = (int)strtol(buf, NULL, 16) & 0xffffff;
+        return true;
+    }
+    if (len == 3) {
+        int r = g_ascii_xdigit_value(s[0]);
+        int g = g_ascii_xdigit_value(s[1]);
+        int b = g_ascii_xdigit_value(s[2]);
+        *out_rgb = ((r * 17) << 16) | ((g * 17) << 8) | (b * 17);
+        return true;
+    }
+    return false;
+}
+
+static char *slugify_theme_id(const char *raw) {
+    GString *g = g_string_new(NULL);
+    for (const char *p = raw ? raw : ""; *p && g->len < 40; p++) {
+        if (g_ascii_isalnum(*p)) {
+            g_string_append_c(g, g_ascii_tolower(*p));
+        } else if ((*p == ' ' || *p == '-' || *p == '_' || *p == '.') && g->len > 0 &&
+                   g->str[g->len - 1] != '-') {
+            g_string_append_c(g, '-');
+        }
+    }
+    while (g->len > 0 && g->str[g->len - 1] == '-') {
+        g_string_truncate(g, g->len - 1);
+    }
+    if (!g->len) {
+        g_string_assign(g, "custom-theme");
+    }
+    return g_string_free(g, false);
+}
+
+static int find_builtin_by_name_or_id(const char *s) {
+    if (!s || !*s) {
         return -1;
     }
     for (int i = 0; i < theme_count; i++) {
-        if (g_ascii_strcasecmp(name_or_id, themes[i].name) == 0 ||
-            g_ascii_strcasecmp(name_or_id, themes[i].id) == 0) {
+        if (g_ascii_strcasecmp(s, themes[i].id) == 0 ||
+            g_ascii_strcasecmp(s, themes[i].name) == 0) {
             return i;
         }
     }
     return -1;
 }
 
+static void derive_missing_tokens(Theme *t, const bool set_mask[COLOR_COUNT]) {
+    // If syntax colors weren't explicitly set, derive harmonious defaults from core palette.
+    if (!set_mask[COMMENT]) t->rgb[COMMENT] = t->rgb[MUTED];
+    if (!set_mask[KEYWORD]) t->rgb[KEYWORD] = t->rgb[ACCENT];
+    if (!set_mask[FUNCTION]) t->rgb[FUNCTION] = t->rgb[ACCENT];
+    if (!set_mask[STRING]) t->rgb[STRING] = t->rgb[ADDED];
+    if (!set_mask[NUMBER]) t->rgb[NUMBER] = t->rgb[ACCENT];
+    if (!set_mask[TYPE]) t->rgb[TYPE] = t->rgb[ACCENT];
+    if (!set_mask[HEADING]) t->rgb[HEADING] = t->rgb[ACCENT];
+    if (!set_mask[LINK]) t->rgb[LINK] = t->rgb[ADDED];
+    if (!set_mask[CODE]) t->rgb[CODE] = t->rgb[ADDED];
+    if (!set_mask[EMPHASIS]) t->rgb[EMPHASIS] = t->rgb[ACCENT];
+}
+
+static bool parse_theme_json_text(const char *json_text, const char *fallback_id,
+                                  CustomThemeEntry **out_entry, char *err, size_t err_size) {
+    g_autoptr(JsonParser) parser = json_parser_new();
+    g_autoptr(GError) gerr = NULL;
+    if (!json_parser_load_from_data(parser, json_text, -1, &gerr)) {
+        if (err && err_size) {
+            snprintf(err, err_size, "Invalid theme JSON: %s", gerr ? gerr->message : "parse error");
+        }
+        return false;
+    }
+    JsonNode *root = json_parser_get_root(parser);
+    if (!root || !JSON_NODE_HOLDS_OBJECT(root)) {
+        if (err && err_size) {
+            g_strlcpy(err, "Theme JSON root must be an object", err_size);
+        }
+        return false;
+    }
+    JsonObject *obj = json_node_get_object(root);
+
+    const char *base_name = json_object_has_member(obj, "base") &&
+                                    !json_object_get_null_member(obj, "base")
+                                ? json_object_get_string_member(obj, "base")
+                                : "vesper";
+    int base_idx = find_builtin_by_name_or_id(base_name);
+    if (base_idx < 0) {
+        base_idx = find_builtin_by_name_or_id("vesper");
+        if (base_idx < 0) {
+            base_idx = 0;
+        }
+    }
+
+    CustomThemeEntry *ent = g_new0(CustomThemeEntry, 1);
+    ent->theme = themes[base_idx];
+
+    const char *name = (json_object_has_member(obj, "name") &&
+                        !json_object_get_null_member(obj, "name"))
+                           ? json_object_get_string_member(obj, "name")
+                           : NULL;
+    const char *id = (json_object_has_member(obj, "id") && !json_object_get_null_member(obj, "id"))
+                         ? json_object_get_string_member(obj, "id")
+                         : NULL;
+
+    if (!name || !*name) {
+        name = (id && *id) ? id : (fallback_id ? fallback_id : "Custom Theme");
+    }
+    ent->name_buf = g_strdup(name);
+    g_strstrip(ent->name_buf);
+    if (!*ent->name_buf) {
+        g_free(ent->name_buf);
+        ent->name_buf = g_strdup("Custom Theme");
+    }
+    ent->id_buf = slugify_theme_id((id && *id) ? id : ent->name_buf);
+    // Avoid colliding with built-in theme IDs unless explicitly prefixed
+    if (find_builtin_by_name_or_id(ent->id_buf) >= 0) {
+        char *pref = g_strdup_printf("custom-%s", ent->id_buf);
+        g_free(ent->id_buf);
+        ent->id_buf = pref;
+    }
+    ent->theme.name = ent->name_buf;
+    ent->theme.id = ent->id_buf;
+
+    if (json_object_has_member(obj, "is_light") && !json_object_get_null_member(obj, "is_light")) {
+        ent->theme.is_light = json_object_get_boolean_member(obj, "is_light");
+    }
+
+    JsonObject *colors = obj;
+    if (json_object_has_member(obj, "colors") && !json_object_get_null_member(obj, "colors")) {
+        JsonNode *cn = json_object_get_member(obj, "colors");
+        if (JSON_NODE_HOLDS_OBJECT(cn)) {
+            colors = json_node_get_object(cn);
+        }
+    }
+    bool has_base_member = json_object_has_member(obj, "base");
+    bool set_mask[COLOR_COUNT] = {0};
+    int any_color = 0;
+    for (int i = 0; i < COLOR_COUNT; i++) {
+        if (json_object_has_member(colors, COLOR_KEYS[i]) &&
+            !json_object_get_null_member(colors, COLOR_KEYS[i])) {
+            const char *hex = json_object_get_string_member(colors, COLOR_KEYS[i]);
+            int rgb = 0;
+            if (parse_hex_color(hex, &rgb)) {
+                ent->theme.rgb[i] = rgb;
+                set_mask[i] = true;
+                any_color++;
+            }
+        }
+    }
+    if (!has_base_member && any_color > 0) {
+        derive_missing_tokens(&ent->theme, set_mask);
+    }
+    // Auto-detect light mode if is_light wasn't specified and ink was specified
+    if (!json_object_has_member(obj, "is_light") && set_mask[INK]) {
+        int r = (ent->theme.rgb[INK] >> 16) & 255;
+        int g = (ent->theme.rgb[INK] >> 8) & 255;
+        int b = ent->theme.rgb[INK] & 255;
+        ent->theme.is_light = (r * 299 + g * 587 + b * 114) > 128000;
+    }
+
+    *out_entry = ent;
+    return true;
+}
+
+static bool parse_theme_ini_file(const char *path, const char *fallback_id,
+                                 CustomThemeEntry **out_entry) {
+    g_autoptr(GKeyFile) kf = g_key_file_new();
+    if (!g_key_file_load_from_file(kf, path, G_KEY_FILE_NONE, NULL)) {
+        return false;
+    }
+    const char *grp = g_key_file_has_group(kf, "theme") ? "theme" : g_key_file_get_start_group(kf);
+    if (!grp) {
+        return false;
+    }
+    g_autofree char *base_name = g_key_file_get_string(kf, grp, "base", NULL);
+    int base_idx = find_builtin_by_name_or_id(base_name ? base_name : "vesper");
+    if (base_idx < 0) {
+        base_idx = 0;
+    }
+    CustomThemeEntry *ent = g_new0(CustomThemeEntry, 1);
+    ent->theme = themes[base_idx];
+
+    g_autofree char *name = g_key_file_get_string(kf, grp, "name", NULL);
+    g_autofree char *id = g_key_file_get_string(kf, grp, "id", NULL);
+    ent->name_buf = g_strdup((name && *name) ? name : (fallback_id ? fallback_id : "Custom Theme"));
+    ent->id_buf = slugify_theme_id((id && *id) ? id : ent->name_buf);
+    if (find_builtin_by_name_or_id(ent->id_buf) >= 0) {
+        char *pref = g_strdup_printf("custom-%s", ent->id_buf);
+        g_free(ent->id_buf);
+        ent->id_buf = pref;
+    }
+    ent->theme.name = ent->name_buf;
+    ent->theme.id = ent->id_buf;
+    if (g_key_file_has_key(kf, grp, "is_light", NULL)) {
+        ent->theme.is_light = g_key_file_get_boolean(kf, grp, "is_light", NULL);
+    }
+
+    const char *cgrp = g_key_file_has_group(kf, "colors") ? "colors" : grp;
+    bool set_mask[COLOR_COUNT] = {0};
+    for (int i = 0; i < COLOR_COUNT; i++) {
+        g_autofree char *hex = g_key_file_get_string(kf, cgrp, COLOR_KEYS[i], NULL);
+        int rgb = 0;
+        if (hex && parse_hex_color(hex, &rgb)) {
+            ent->theme.rgb[i] = rgb;
+            set_mask[i] = true;
+        }
+    }
+    if (!base_name) {
+        derive_missing_tokens(&ent->theme, set_mask);
+    }
+    *out_entry = ent;
+    return true;
+}
+
+static void upsert_custom_entry_locked(CustomThemeEntry *ent) {
+    for (guint i = 0; i < g_custom_themes->len; i++) {
+        CustomThemeEntry *cur = g_custom_themes->pdata[i];
+        if (g_ascii_strcasecmp(cur->id_buf, ent->id_buf) == 0) {
+            custom_theme_free(cur);
+            g_custom_themes->pdata[i] = ent;
+            return;
+        }
+    }
+    g_ptr_array_add(g_custom_themes, ent);
+}
+
+static int cmp_str_asc(gconstpointer a, gconstpointer b) {
+    return g_ascii_strcasecmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+static void scan_themes_dir_locked(const char *dir_path) {
+    if (!dir_path || !*dir_path || !g_file_test(dir_path, G_FILE_TEST_IS_DIR)) {
+        return;
+    }
+    GDir *dir = g_dir_open(dir_path, 0, NULL);
+    if (!dir) {
+        return;
+    }
+    g_autoptr(GPtrArray) names = g_ptr_array_new_with_free_func(g_free);
+    const char *fn;
+    while ((fn = g_dir_read_name(dir)) != NULL) {
+        if (g_str_has_suffix(fn, ".json") || g_str_has_suffix(fn, ".ini")) {
+            g_ptr_array_add(names, g_strdup(fn));
+        }
+    }
+    g_dir_close(dir);
+    g_ptr_array_sort(names, cmp_str_asc);
+
+    for (guint i = 0; i < names->len; i++) {
+        const char *name = names->pdata[i];
+        g_autofree char *full = g_build_filename(dir_path, name, NULL);
+        g_autofree char *stem = g_strdup(name);
+        char *dot = strrchr(stem, '.');
+        if (dot) {
+            *dot = '\0';
+        }
+        CustomThemeEntry *ent = NULL;
+        if (g_str_has_suffix(name, ".json")) {
+            g_autofree char *raw = NULL;
+            if (g_file_get_contents(full, &raw, NULL, NULL) &&
+                parse_theme_json_text(raw, stem, &ent, NULL, 0)) {
+                ent->source_path = g_strdup(full);
+                upsert_custom_entry_locked(ent);
+            }
+        } else if (parse_theme_ini_file(full, stem, &ent)) {
+            ent->source_path = g_strdup(full);
+            upsert_custom_entry_locked(ent);
+        }
+    }
+}
+
+static void reload_locked(const char *workspace_root) {
+    if (!g_custom_themes) {
+        g_custom_themes = g_ptr_array_new_with_free_func(custom_theme_free);
+    } else {
+        g_ptr_array_set_size(g_custom_themes, 0);
+    }
+    g_free(g_loaded_cfg_base);
+    g_loaded_cfg_base = g_strdup(theme_config_base());
+    if (workspace_root) {
+        g_free(g_loaded_ws_root);
+        g_loaded_ws_root = g_strdup(workspace_root);
+    }
+    g_autofree char *udir = g_build_filename(g_loaded_cfg_base, "colosseum", "themes", NULL);
+    scan_themes_dir_locked(udir);
+    if (g_loaded_ws_root && *g_loaded_ws_root) {
+        g_autofree char *wdir =
+            g_build_filename(g_loaded_ws_root, ".colosseum", "themes", NULL);
+        scan_themes_dir_locked(wdir);
+    }
+    g_themes_initialized = true;
+}
+
+static void ensure_loaded_locked(void) {
+    const char *cur_base = theme_config_base();
+    if (!g_themes_initialized || !g_loaded_cfg_base || !g_str_equal(g_loaded_cfg_base, cur_base)) {
+        reload_locked(NULL);
+    }
+}
+
+int theme_reload(const char *workspace_root) {
+    g_mutex_lock(&g_themes_lock);
+    reload_locked(workspace_root);
+    int custom_n = g_custom_themes ? (int)g_custom_themes->len : 0;
+    g_mutex_unlock(&g_themes_lock);
+    return custom_n;
+}
+
+int theme_total_count(void) {
+    g_mutex_lock(&g_themes_lock);
+    ensure_loaded_locked();
+    int total = theme_count + (g_custom_themes ? (int)g_custom_themes->len : 0);
+    g_mutex_unlock(&g_themes_lock);
+    return total;
+}
+
+const Theme *theme_get(int index) {
+    if (index >= 0 && index < theme_count) {
+        return &themes[index];
+    }
+    g_mutex_lock(&g_themes_lock);
+    ensure_loaded_locked();
+    int ci = index - theme_count;
+    const Theme *res = &themes[0];
+    if (g_custom_themes && ci >= 0 && ci < (int)g_custom_themes->len) {
+        CustomThemeEntry *ent = g_custom_themes->pdata[ci];
+        res = &ent->theme;
+    }
+    g_mutex_unlock(&g_themes_lock);
+    return res;
+}
+
+bool theme_is_custom(int index) {
+    return index >= theme_count && index < theme_total_count();
+}
+
+const char *theme_source_path(int index) {
+    if (index < theme_count) {
+        return NULL;
+    }
+    g_mutex_lock(&g_themes_lock);
+    ensure_loaded_locked();
+    int ci = index - theme_count;
+    const char *p = NULL;
+    if (g_custom_themes && ci >= 0 && ci < (int)g_custom_themes->len) {
+        CustomThemeEntry *ent = g_custom_themes->pdata[ci];
+        p = ent->source_path;
+    }
+    g_mutex_unlock(&g_themes_lock);
+    return p;
+}
+
+char *theme_export_json(int index) {
+    const Theme *t = theme_get(index);
+    g_autoptr(JsonBuilder) b = json_builder_new();
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "name");
+    json_builder_add_string_value(b, t->name);
+    json_builder_set_member_name(b, "id");
+    json_builder_add_string_value(b, t->id);
+    json_builder_set_member_name(b, "is_light");
+    json_builder_add_boolean_value(b, t->is_light);
+    json_builder_set_member_name(b, "colors");
+    json_builder_begin_object(b);
+    for (int i = 0; i < COLOR_COUNT; i++) {
+        char hex[8];
+        snprintf(hex, sizeof hex, "#%06x", t->rgb[i] & 0xffffff);
+        json_builder_set_member_name(b, COLOR_KEYS[i]);
+        json_builder_add_string_value(b, hex);
+    }
+    json_builder_end_object(b);
+    json_builder_end_object(b);
+
+    g_autoptr(JsonGenerator) gen = json_generator_new();
+    json_generator_set_pretty(gen, TRUE);
+    g_autoptr(JsonNode) root = json_builder_get_root(b);
+    json_generator_set_root(gen, root);
+    return json_generator_to_data(gen, NULL);
+}
+
+bool theme_save_custom(const Theme *t, const char *workspace_root_or_null, char **out_path,
+                       char *err, size_t err_size) {
+    if (!t || !t->name || !*t->name) {
+        if (err && err_size) {
+            g_strlcpy(err, "Theme name is required", err_size);
+        }
+        return false;
+    }
+    g_autofree char *slug = slugify_theme_id((t->id && *t->id) ? t->id : t->name);
+    if (find_builtin_by_name_or_id(slug) >= 0) {
+        char *pref = g_strdup_printf("custom-%s", slug);
+        g_free(slug);
+        slug = pref;
+    }
+    g_autofree char *dir = (workspace_root_or_null && *workspace_root_or_null)
+                               ? theme_workspace_dir(workspace_root_or_null)
+                               : theme_user_dir();
+    if (!dir || g_mkdir_with_parents(dir, 0700) < 0) {
+        if (err && err_size) {
+            snprintf(err, err_size, "Failed to create themes directory: %s", g_strerror(errno));
+        }
+        return false;
+    }
+    g_autofree char *file = g_strdup_printf("%s/%s.json", dir, slug);
+
+    g_autoptr(JsonBuilder) b = json_builder_new();
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "name");
+    json_builder_add_string_value(b, t->name);
+    json_builder_set_member_name(b, "id");
+    json_builder_add_string_value(b, slug);
+    json_builder_set_member_name(b, "is_light");
+    json_builder_add_boolean_value(b, t->is_light);
+    json_builder_set_member_name(b, "colors");
+    json_builder_begin_object(b);
+    for (int i = 0; i < COLOR_COUNT; i++) {
+        char hex[8];
+        snprintf(hex, sizeof hex, "#%06x", t->rgb[i] & 0xffffff);
+        json_builder_set_member_name(b, COLOR_KEYS[i]);
+        json_builder_add_string_value(b, hex);
+    }
+    json_builder_end_object(b);
+    json_builder_end_object(b);
+
+    g_autoptr(JsonGenerator) gen = json_generator_new();
+    json_generator_set_pretty(gen, TRUE);
+    g_autoptr(JsonNode) root = json_builder_get_root(b);
+    json_generator_set_root(gen, root);
+    g_autofree char *json = json_generator_to_data(gen, NULL);
+
+    g_autoptr(GError) gerr = NULL;
+    if (!g_file_set_contents_full(file, json, -1, G_FILE_SET_CONTENTS_CONSISTENT, 0600, &gerr)) {
+        if (err && err_size) {
+            g_strlcpy(err, gerr ? gerr->message : "Failed to save theme file", err_size);
+        }
+        return false;
+    }
+    if (out_path) {
+        *out_path = g_strdup(file);
+    }
+    theme_reload(workspace_root_or_null);
+    return true;
+}
+
+bool theme_import_json(const char *json_text, const char *workspace_root_or_null, int *out_index,
+                       char *err, size_t err_size) {
+    if (!json_text || !*json_text) {
+        if (err && err_size) {
+            g_strlcpy(err, "Empty theme JSON", err_size);
+        }
+        return false;
+    }
+    CustomThemeEntry *ent = NULL;
+    if (!parse_theme_json_text(json_text, "imported-theme", &ent, err, err_size)) {
+        return false;
+    }
+    g_autofree char *saved_id = g_strdup(ent->id_buf);
+    bool ok = theme_save_custom(&ent->theme, workspace_root_or_null, NULL, err, err_size);
+    custom_theme_free(ent);
+    if (ok && out_index) {
+        *out_index = theme_find(saved_id);
+    }
+    return ok;
+}
+
+bool theme_delete_custom(const char *id_or_name, char *err, size_t err_size) {
+    if (!id_or_name || !*id_or_name) {
+        if (err && err_size) {
+            g_strlcpy(err, "Theme ID required", err_size);
+        }
+        return false;
+    }
+    g_mutex_lock(&g_themes_lock);
+    ensure_loaded_locked();
+    g_autofree char *path_to_del = NULL;
+    for (guint i = 0; g_custom_themes && i < g_custom_themes->len; i++) {
+        CustomThemeEntry *ent = g_custom_themes->pdata[i];
+        if (g_ascii_strcasecmp(id_or_name, ent->id_buf) == 0 ||
+            g_ascii_strcasecmp(id_or_name, ent->name_buf) == 0) {
+            path_to_del = g_strdup(ent->source_path);
+            break;
+        }
+    }
+    g_mutex_unlock(&g_themes_lock);
+
+    if (!path_to_del) {
+        if (err && err_size) {
+            g_strlcpy(err, "Custom theme not found (built-in themes cannot be deleted)", err_size);
+        }
+        return false;
+    }
+    if (g_unlink(path_to_del) != 0) {
+        if (err && err_size) {
+            snprintf(err, err_size, "Failed to delete theme file: %s", g_strerror(errno));
+        }
+        return false;
+    }
+    theme_reload(NULL);
+    return true;
+}
+
+int theme_find(const char *name_or_id) {
+    if (!name_or_id || !*name_or_id) {
+        return -1;
+    }
+    int bi = find_builtin_by_name_or_id(name_or_id);
+    if (bi >= 0) {
+        return bi;
+    }
+    g_mutex_lock(&g_themes_lock);
+    ensure_loaded_locked();
+    int found = -1;
+    for (guint i = 0; g_custom_themes && i < g_custom_themes->len; i++) {
+        CustomThemeEntry *ent = g_custom_themes->pdata[i];
+        if (g_ascii_strcasecmp(name_or_id, ent->id_buf) == 0 ||
+            g_ascii_strcasecmp(name_or_id, ent->name_buf) == 0) {
+            found = theme_count + (int)i;
+            break;
+        }
+    }
+    g_mutex_unlock(&g_themes_lock);
+    return found;
+}
+
 int theme_load_or(int fallback) {
+    int total = theme_total_count();
     g_autofree char *file = g_build_filename(theme_config_base(), "colosseum", "theme", NULL);
     g_autofree char *name = NULL;
     if (g_file_get_contents(file, &name, NULL, NULL)) {
@@ -233,7 +810,7 @@ int theme_load_or(int fallback) {
             return idx;
         }
     }
-    return (fallback >= 0 && fallback < theme_count) ? fallback : 0;
+    return (fallback >= 0 && fallback < total) ? fallback : 0;
 }
 
 int theme_load(void) {
@@ -241,16 +818,17 @@ int theme_load(void) {
 }
 
 bool theme_save(int index, GError **error) {
-    if (index < 0 || index >= theme_count) {
+    int total = theme_total_count();
+    if (index < 0 || index >= total) {
         g_set_error_literal(error, G_FILE_ERROR, G_FILE_ERROR_INVAL, "Invalid theme index");
         return false;
     }
+    const Theme *t = theme_get(index);
     g_autofree char *dir = g_build_filename(theme_config_base(), "colosseum", NULL);
     if (g_mkdir_with_parents(dir, 0700) < 0) {
         g_set_error_literal(error, G_FILE_ERROR, g_file_error_from_errno(errno), g_strerror(errno));
         return false;
     }
     g_autofree char *file = g_build_filename(dir, "theme", NULL);
-    return g_file_set_contents_full(file, themes[index].name, -1, G_FILE_SET_CONTENTS_CONSISTENT,
-                                    0600, error);
+    return g_file_set_contents_full(file, t->id, -1, G_FILE_SET_CONTENTS_CONSISTENT, 0600, error);
 }

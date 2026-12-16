@@ -1,4 +1,6 @@
 #include "server.h"
+#include "lua_pack.h"
+#include "mcp.h"
 #include "snapshot.h"
 #include "themes.h"
 #include "web_assets.h"
@@ -35,7 +37,7 @@ typedef int srv_sock_t;
 #endif
 
 #ifndef COLOSSEUM_VERSION
-#define COLOSSEUM_VERSION "1.3.0"
+#define COLOSSEUM_VERSION "1.4.0"
 #endif
 
 #define MAX_HTTP_HEADER (64 * 1024)
@@ -242,11 +244,9 @@ static void json_add_stats_obj(JsonBuilder *b, const AgentStats *st) {
 }
 
 static void json_add_theme_obj(JsonBuilder *b, int idx) {
-    const Theme *t = &themes[idx];
-    static const char *const color_keys[COLOR_COUNT] = {
-        "ink",      "panel",   "raised",  "border",  "muted",   "text",    "accent",
-        "added",    "removed", "comment", "keyword", "function","string",  "number",
-        "type",     "heading", "link",    "code",    "emphasis"};
+    const Theme *t = theme_get(idx);
+    bool is_custom = theme_is_custom(idx);
+    const char *src = theme_source_path(idx);
     json_builder_begin_object(b);
     json_builder_set_member_name(b, "index");
     json_builder_add_int_value(b, idx);
@@ -256,16 +256,129 @@ static void json_add_theme_obj(JsonBuilder *b, int idx) {
     json_builder_add_string_value(b, t->name);
     json_builder_set_member_name(b, "is_light");
     json_builder_add_boolean_value(b, t->is_light);
+    json_builder_set_member_name(b, "custom");
+    json_builder_add_boolean_value(b, is_custom);
+    if (src && *src) {
+        json_builder_set_member_name(b, "source_path");
+        json_builder_add_string_value(b, src);
+    }
     json_builder_set_member_name(b, "colors");
     json_builder_begin_object(b);
     for (int i = 0; i < COLOR_COUNT; i++) {
         char hex[16];
         snprintf(hex, sizeof hex, "#%06x", t->rgb[i] & 0xffffff);
-        json_builder_set_member_name(b, color_keys[i]);
+        json_builder_set_member_name(b, theme_color_key((Color)i));
         json_builder_add_string_value(b, hex);
     }
     json_builder_end_object(b);
     json_builder_end_object(b);
+}
+
+static void json_add_mcp_servers_array(JsonBuilder *b) {
+    g_autoptr(GPtrArray) list = mcp_snapshot_servers();
+    json_builder_begin_array(b);
+    for (guint i = 0; list && i < list->len; i++) {
+        const McpServerInfo *s = list->pdata[i];
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "name");
+        json_builder_add_string_value(b, s->name ? s->name : "");
+        json_builder_set_member_name(b, "description");
+        json_builder_add_string_value(b, s->description ? s->description : "");
+        json_builder_set_member_name(b, "transport");
+        json_builder_add_string_value(b, s->transport == MCP_TRANSPORT_HTTP ? "http" : "stdio");
+        json_builder_set_member_name(b, "command");
+        json_builder_add_string_value(b, s->command ? s->command : "");
+        json_builder_set_member_name(b, "args");
+        json_builder_begin_array(b);
+        for (guint j = 0; s->args && j < s->args->len; j++) {
+            json_builder_add_string_value(b, s->args->pdata[j]);
+        }
+        json_builder_end_array(b);
+        json_builder_set_member_name(b, "env");
+        json_builder_begin_object(b);
+        if (s->env) {
+            GHashTableIter it;
+            gpointer k, v;
+            g_hash_table_iter_init(&it, s->env);
+            while (g_hash_table_iter_next(&it, &k, &v)) {
+                json_builder_set_member_name(b, k);
+                json_builder_add_string_value(b, v);
+            }
+        }
+        json_builder_end_object(b);
+        json_builder_set_member_name(b, "url");
+        json_builder_add_string_value(b, s->url ? s->url : "");
+        json_builder_set_member_name(b, "headers");
+        json_builder_begin_object(b);
+        if (s->headers) {
+            GHashTableIter it;
+            gpointer k, v;
+            g_hash_table_iter_init(&it, s->headers);
+            while (g_hash_table_iter_next(&it, &k, &v)) {
+                json_builder_set_member_name(b, k);
+                json_builder_add_string_value(b, v);
+            }
+        }
+        json_builder_end_object(b);
+        json_builder_set_member_name(b, "enabled");
+        json_builder_add_boolean_value(b, s->enabled);
+        json_builder_set_member_name(b, "scope");
+        json_builder_add_string_value(b, s->from_workspace ? "workspace" : "global");
+        json_builder_set_member_name(b, "source_path");
+        json_builder_add_string_value(b, s->source_path ? s->source_path : "");
+        json_builder_set_member_name(b, "connected");
+        json_builder_add_boolean_value(b, s->connected);
+        json_builder_set_member_name(b, "tool_count");
+        json_builder_add_int_value(b, s->tool_count);
+        if (s->last_error && *s->last_error) {
+            json_builder_set_member_name(b, "last_error");
+            json_builder_add_string_value(b, s->last_error);
+        }
+        json_builder_end_object(b);
+    }
+    json_builder_end_array(b);
+}
+
+static char *srv_url_decode(const char *s, size_t len) {
+    GString *out = g_string_sized_new(len);
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] == '%' && i + 2 < len && g_ascii_isxdigit(s[i + 1]) &&
+            g_ascii_isxdigit(s[i + 2])) {
+            int hi = g_ascii_xdigit_value(s[i + 1]);
+            int lo = g_ascii_xdigit_value(s[i + 2]);
+            g_string_append_c(out, (char)((hi << 4) | lo));
+            i += 2;
+        } else if (s[i] == '+') {
+            g_string_append_c(out, ' ');
+        } else {
+            g_string_append_c(out, s[i]);
+        }
+    }
+    return g_string_free(out, false);
+}
+
+static char *srv_query_param(const char *query, const char *key) {
+    if (!query || !*query || !key || !*key) {
+        return NULL;
+    }
+    size_t klen = strlen(key);
+    const char *p = query;
+    while (*p) {
+        const char *amp = strchr(p, '&');
+        size_t seg = amp ? (size_t)(amp - p) : strlen(p);
+        if (seg > klen && strncmp(p, key, klen) == 0 && p[klen] == '=') {
+            return srv_url_decode(p + klen + 1, seg - klen - 1);
+        }
+        if (!amp) {
+            break;
+        }
+        p = amp + 1;
+    }
+    return NULL;
+}
+
+static int cmp_str_ci_srv(gconstpointer a, gconstpointer b) {
+    return g_ascii_strcasecmp(*(const char *const *)a, *(const char *const *)b);
 }
 
 static void json_add_packs_array(JsonBuilder *b, const ProtocolProfile *prof) {
@@ -1469,7 +1582,9 @@ static void handle_api_packs_post(ColoServer *srv, srv_sock_t fd, const HttpReq 
                 const char *hstr = jstr(co, "handler");
                 const char *target = jstr(co, "target");
                 CustomCommandHandler hkind = CMD_HANDLER_EXTERNAL;
-                if (hstr && g_ascii_strcasecmp(hstr, "exec") == 0) {
+                if (hstr && g_ascii_strcasecmp(hstr, "lua") == 0) {
+                    hkind = CMD_HANDLER_LUA;
+                } else if (hstr && g_ascii_strcasecmp(hstr, "exec") == 0) {
                     hkind = CMD_HANDLER_EXEC;
                 } else if (hstr && g_ascii_strcasecmp(hstr, "webhook") == 0) {
                     hkind = CMD_HANDLER_WEBHOOK;
@@ -1566,10 +1681,175 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         return;
     }
 
+    // ---------- Workspace Directory Browsing & Switching ----------
+    if (g_str_equal(m, "GET") && g_str_equal(p, "/api/fs/list")) {
+        g_autofree char *req_path = srv_query_param(req->query, "path");
+        g_mutex_lock(&srv->lock);
+        g_autofree char *cur_ws = g_strdup(srv->session->path ? srv->session->path : ".");
+        g_mutex_unlock(&srv->lock);
+
+        g_autofree char *dir_path = NULL;
+        if (!req_path || !*req_path) {
+            dir_path = g_strdup(cur_ws);
+        } else if (req_path[0] == '~' &&
+                   (req_path[1] == '\0' || req_path[1] == '/' || req_path[1] == '\\')) {
+            const char *home = g_get_home_dir();
+            dir_path = g_strconcat(home ? home : "", req_path + 1, NULL);
+        } else {
+            dir_path = g_strdup(req_path);
+        }
+#ifdef _WIN32
+        for (char *c = dir_path; *c; c++) {
+            if (*c == '\\') *c = '/';
+        }
+        size_t dlen = strlen(dir_path);
+        if (dlen == 2 && g_ascii_isalpha(dir_path[0]) && dir_path[1] == ':') {
+            char *tmp = g_strdup_printf("%s/", dir_path);
+            g_free(dir_path);
+            dir_path = tmp;
+        }
+#endif
+        if (!g_file_test(dir_path, G_FILE_TEST_IS_DIR)) {
+            send_json_error(srv, fd, 400, "Directory not found");
+            return;
+        }
+        g_autofree char *parent = g_path_get_dirname(dir_path);
+#ifdef _WIN32
+        for (char *c = parent; parent && *c; c++) {
+            if (*c == '\\') *c = '/';
+        }
+#endif
+        if (parent && g_str_equal(parent, dir_path)) {
+            g_clear_pointer(&parent, g_free);
+        }
+
+        g_autoptr(GPtrArray) dirs = g_ptr_array_new_with_free_func(g_free);
+        GDir *gd = g_dir_open(dir_path, 0, NULL);
+        if (gd) {
+            const char *entry;
+            while ((entry = g_dir_read_name(gd)) != NULL) {
+                if (entry[0] == '.' && !g_str_equal(entry, ".colosseum")) {
+                    continue;
+                }
+                g_autofree char *full = g_build_filename(dir_path, entry, NULL);
+                if (g_file_test(full, G_FILE_TEST_IS_DIR)) {
+                    g_ptr_array_add(dirs, g_strdup(entry));
+                }
+            }
+            g_dir_close(gd);
+            g_ptr_array_sort(dirs, cmp_str_ci_srv);
+        }
+
+        const char *home_dir = g_get_home_dir();
+        g_autofree char *home_norm = g_strdup(home_dir ? home_dir : "");
+#ifdef _WIN32
+        for (char *c = home_norm; *c; c++) {
+            if (*c == '\\') *c = '/';
+        }
+#endif
+
+        g_autoptr(JsonBuilder) b = json_builder_new();
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "ok");
+        json_builder_add_boolean_value(b, TRUE);
+        json_builder_set_member_name(b, "path");
+        json_builder_add_string_value(b, dir_path);
+        json_builder_set_member_name(b, "parent");
+        json_builder_add_string_value(b, parent ? parent : "");
+        json_builder_set_member_name(b, "home");
+        json_builder_add_string_value(b, home_norm);
+        json_builder_set_member_name(b, "current_workspace");
+        json_builder_add_string_value(b, cur_ws);
+        json_builder_set_member_name(b, "drives");
+        json_builder_begin_array(b);
+#ifdef _WIN32
+        DWORD mask = GetLogicalDrives();
+        for (int i = 0; i < 26; i++) {
+            if (mask & (1u << i)) {
+                char drv[4] = {(char)('A' + i), ':', '/', '\0'};
+                json_builder_add_string_value(b, drv);
+            }
+        }
+#else
+        json_builder_add_string_value(b, "/");
+#endif
+        json_builder_end_array(b);
+        json_builder_set_member_name(b, "dirs");
+        json_builder_begin_array(b);
+        for (guint i = 0; i < dirs->len; i++) {
+            const char *name = dirs->pdata[i];
+            g_autofree char *full = g_build_filename(dir_path, name, NULL);
+#ifdef _WIN32
+            for (char *c = full; *c; c++) {
+                if (*c == '\\') *c = '/';
+            }
+#endif
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "name");
+            json_builder_add_string_value(b, name);
+            json_builder_set_member_name(b, "path");
+            json_builder_add_string_value(b, full);
+            json_builder_end_object(b);
+        }
+        json_builder_end_array(b);
+        json_builder_end_object(b);
+        g_autofree char *js = json_build_to_string(b);
+        send_json(srv, fd, 200, js);
+        return;
+    }
+
+    if (g_str_equal(m, "POST") && g_str_equal(p, "/api/workspace")) {
+        JsonParser *parser = NULL;
+        JsonObject *obj = parse_json_obj(req->body, req->body_len, &parser);
+        const char *new_path = obj ? jstr(obj, "path") : NULL;
+        if (!new_path || !*new_path) {
+            g_clear_object(&parser);
+            send_json_error(srv, fd, 400, "Missing 'path'");
+            return;
+        }
+        g_mutex_lock(&srv->lock);
+        if (srv->busy) {
+            g_mutex_unlock(&srv->lock);
+            g_object_unref(parser);
+            send_json_error(srv, fd, 409, "Stop the active turn before changing directory");
+            return;
+        }
+        char werr[256] = {0};
+        if (!session_switch_root(srv->session, new_path, werr, sizeof werr)) {
+            g_mutex_unlock(&srv->lock);
+            g_object_unref(parser);
+            send_json_error(srv, fd, 400, werr[0] ? werr : "Failed to switch directory");
+            return;
+        }
+        agent_sync_workspace(srv->agent);
+        theme_reload(srv->session->path);
+        if (srv->active_theme >= theme_total_count()) {
+            srv->active_theme = theme_load_or(theme_find("vesper"));
+        }
+        detect_pending_ask_locked(srv);
+        g_autoptr(JsonBuilder) evb = json_builder_new();
+        json_builder_begin_object(evb);
+        json_builder_set_member_name(evb, "root");
+        json_builder_add_string_value(evb, srv->session->path ? srv->session->path : ".");
+        json_builder_end_object(evb);
+        g_autofree char *evjs = json_build_to_string(evb);
+        broadcast_sse_locked(srv, 0, "workspace", evjs);
+        g_mutex_unlock(&srv->lock);
+        g_object_unref(parser);
+        handle_api_status(srv, fd);
+        return;
+    }
+
     // ---------- Themes ----------
     if (g_str_equal(m, "GET") && g_str_equal(p, "/api/themes")) {
         g_mutex_lock(&srv->lock);
+        int total = theme_total_count();
+        if (srv->active_theme < 0 || srv->active_theme >= total) {
+            srv->active_theme = theme_load_or(theme_find("vesper"));
+        }
         int active = srv->active_theme;
+        g_autofree char *tdir = theme_user_dir();
+        g_autofree char *wtdir = theme_workspace_dir(srv->session->path);
         g_mutex_unlock(&srv->lock);
         g_autoptr(JsonBuilder) b = json_builder_new();
         json_builder_begin_object(b);
@@ -1578,10 +1858,14 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         json_builder_set_member_name(b, "active");
         json_builder_add_int_value(b, active);
         json_builder_set_member_name(b, "active_id");
-        json_builder_add_string_value(b, themes[active].id);
+        json_builder_add_string_value(b, theme_get(active)->id);
+        json_builder_set_member_name(b, "themes_dir");
+        json_builder_add_string_value(b, tdir ? tdir : "");
+        json_builder_set_member_name(b, "workspace_themes_dir");
+        json_builder_add_string_value(b, wtdir ? wtdir : "");
         json_builder_set_member_name(b, "themes");
         json_builder_begin_array(b);
-        for (int i = 0; i < theme_count; i++) {
+        for (int i = 0; i < total; i++) {
             json_add_theme_obj(b, i);
         }
         json_builder_end_array(b);
@@ -1589,6 +1873,142 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         g_autofree char *js = json_build_to_string(b);
         send_json(srv, fd, 200, js);
         return;
+    }
+    if (g_str_equal(m, "POST") && g_str_equal(p, "/api/themes/reload")) {
+        g_mutex_lock(&srv->lock);
+        theme_reload(srv->session->path);
+        int total = theme_total_count();
+        if (srv->active_theme >= total) {
+            srv->active_theme = theme_load_or(theme_find("vesper"));
+        }
+        int active = srv->active_theme;
+        g_mutex_unlock(&srv->lock);
+        g_autoptr(JsonBuilder) b = json_builder_new();
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "ok");
+        json_builder_add_boolean_value(b, TRUE);
+        json_builder_set_member_name(b, "active");
+        json_builder_add_int_value(b, active);
+        json_builder_set_member_name(b, "themes");
+        json_builder_begin_array(b);
+        for (int i = 0; i < total; i++) {
+            json_add_theme_obj(b, i);
+        }
+        json_builder_end_array(b);
+        json_builder_end_object(b);
+        g_autofree char *js = json_build_to_string(b);
+        send_json(srv, fd, 200, js);
+        return;
+    }
+    if (g_str_equal(m, "POST") && g_str_equal(p, "/api/themes")) {
+        JsonParser *parser = NULL;
+        JsonObject *obj = parse_json_obj(req->body, req->body_len, &parser);
+        if (!obj) {
+            send_json_error(srv, fd, 400, "Invalid JSON");
+            return;
+        }
+        const char *scope = jstr(obj, "scope");
+        const char *raw_json = jstr(obj, "raw_json");
+        bool select_now = jbool(obj, "select", true);
+        g_mutex_lock(&srv->lock);
+        const char *ws_root =
+            (scope && g_ascii_strcasecmp(scope, "workspace") == 0) ? srv->session->path : NULL;
+        char terr[256] = {0};
+        int new_idx = -1;
+        bool ok = false;
+        if (raw_json && *raw_json) {
+            ok = theme_import_json(raw_json, ws_root, &new_idx, terr, sizeof terr);
+        } else {
+            // Re-serialize request body directly into theme_import_json!
+            ok = theme_import_json(req->body, ws_root, &new_idx, terr, sizeof terr);
+        }
+        if (ok && select_now && new_idx >= 0) {
+            srv->active_theme = new_idx;
+            theme_save(new_idx, NULL);
+        }
+        int total = theme_total_count();
+        int active = srv->active_theme;
+        g_mutex_unlock(&srv->lock);
+        g_object_unref(parser);
+        if (!ok) {
+            send_json_error(srv, fd, 400, terr[0] ? terr : "Failed to save custom theme");
+            return;
+        }
+        g_autoptr(JsonBuilder) b = json_builder_new();
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "ok");
+        json_builder_add_boolean_value(b, TRUE);
+        json_builder_set_member_name(b, "active");
+        json_builder_add_int_value(b, active);
+        if (new_idx >= 0) {
+            json_builder_set_member_name(b, "theme");
+            json_add_theme_obj(b, new_idx);
+        }
+        json_builder_set_member_name(b, "themes");
+        json_builder_begin_array(b);
+        for (int i = 0; i < total; i++) {
+            json_add_theme_obj(b, i);
+        }
+        json_builder_end_array(b);
+        json_builder_end_object(b);
+        g_autofree char *js = json_build_to_string(b);
+        send_json(srv, fd, 200, js);
+        return;
+    }
+    if (g_str_has_prefix(p, "/api/themes/")) {
+        const char *rest = p + strlen("/api/themes/");
+        const char *slash = strchr(rest, '/');
+        if (g_str_equal(m, "GET") && slash && g_str_equal(slash, "/export")) {
+            g_autofree char *tid = srv_url_decode(rest, (size_t)(slash - rest));
+            int idx = theme_find(tid);
+            if (idx < 0) {
+                send_json_error(srv, fd, 404, "Theme not found");
+                return;
+            }
+            g_autofree char *json = theme_export_json(idx);
+            send_response(srv, fd, 200, "application/json; charset=utf-8", json ? json : "{}",
+                          json ? strlen(json) : 2);
+            return;
+        }
+        if (g_str_equal(m, "DELETE") && !slash) {
+            g_autofree char *tid = srv_url_decode(rest, strlen(rest));
+            char derr[256] = {0};
+            g_mutex_lock(&srv->lock);
+            int cur_idx = theme_find(tid);
+            bool ok = theme_delete_custom(tid, derr, sizeof derr);
+            if (ok) {
+                if (srv->active_theme == cur_idx || srv->active_theme >= theme_total_count()) {
+                    srv->active_theme = theme_find("vesper");
+                    if (srv->active_theme < 0) srv->active_theme = 0;
+                    theme_save(srv->active_theme, NULL);
+                }
+            }
+            int active = srv->active_theme;
+            int total = theme_total_count();
+            g_mutex_unlock(&srv->lock);
+            if (!ok) {
+                send_json_error(srv, fd, 400, derr[0] ? derr : "Failed to delete theme");
+                return;
+            }
+            g_autoptr(JsonBuilder) b = json_builder_new();
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "ok");
+            json_builder_add_boolean_value(b, TRUE);
+            json_builder_set_member_name(b, "active");
+            json_builder_add_int_value(b, active);
+            json_builder_set_member_name(b, "theme");
+            json_add_theme_obj(b, active);
+            json_builder_set_member_name(b, "themes");
+            json_builder_begin_array(b);
+            for (int i = 0; i < total; i++) {
+                json_add_theme_obj(b, i);
+            }
+            json_builder_end_array(b);
+            json_builder_end_object(b);
+            g_autofree char *js = json_build_to_string(b);
+            send_json(srv, fd, 200, js);
+            return;
+        }
     }
     if (g_str_equal(m, "POST") && g_str_equal(p, "/api/theme")) {
         JsonParser *parser = NULL;
@@ -1606,7 +2026,7 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         }
         int idx = tname ? theme_find(tname) : (int)jint(obj, "index", -1);
         g_object_unref(parser);
-        if (idx < 0 || idx >= theme_count) {
+        if (idx < 0 || idx >= theme_total_count()) {
             send_json_error(srv, fd, 400, "Unknown theme");
             return;
         }
@@ -1664,12 +2084,158 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         send_json(srv, fd, 200, js);
         return;
     }
+    if (g_str_equal(m, "POST") && g_str_equal(p, "/api/packs/install")) {
+        JsonParser *parser = NULL;
+        JsonObject *obj = parse_json_obj(req->body, req->body_len, &parser);
+        if (!obj) {
+            send_json_error(srv, fd, 400, "Invalid JSON");
+            return;
+        }
+        const char *filename = jstr(obj, "filename");
+        const char *content = jstr(obj, "content");
+        const char *source = jstr(obj, "source");
+        const char *scope = jstr(obj, "scope");
+
+        g_mutex_lock(&srv->lock);
+        const char *ws_root =
+            (scope && g_ascii_strcasecmp(scope, "workspace") == 0) ? srv->session->path : NULL;
+        char ierr[256] = {0};
+        g_autofree char *installed_name = NULL;
+        bool ok = false;
+        if (content && *content) {
+            ok = profile_install_pack_content(srv->prof, filename ? filename : "addon.lua", content,
+                                              ws_root, &installed_name, ierr, sizeof ierr);
+        } else if (source && *source) {
+            ok = profile_install_pack_addon(srv->prof, source, ws_root, &installed_name, ierr,
+                                            sizeof ierr);
+        } else {
+            g_strlcpy(ierr, "Provide either 'content' (file upload/paste) or 'source' (path/URL)",
+                      sizeof ierr);
+        }
+        if (ok) {
+            agent_refresh_system_prompt(srv->agent);
+        }
+        g_autoptr(JsonBuilder) b = json_builder_new();
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "ok");
+        json_builder_add_boolean_value(b, ok);
+        if (ok) {
+            json_builder_set_member_name(b, "name");
+            json_builder_add_string_value(b, installed_name ? installed_name : "");
+            json_builder_set_member_name(b, "packs");
+            json_add_packs_array(b, srv->prof);
+        } else {
+            json_builder_set_member_name(b, "error");
+            json_builder_add_string_value(b, ierr[0] ? ierr : "Install failed");
+        }
+        json_builder_end_object(b);
+        g_autofree char *js = json_build_to_string(b);
+        g_mutex_unlock(&srv->lock);
+        g_object_unref(parser);
+        send_json(srv, fd, ok ? 200 : 400, js);
+        return;
+    }
+    if (g_str_equal(m, "POST") && g_str_equal(p, "/api/packs/test")) {
+        JsonParser *parser = NULL;
+        JsonObject *obj = parse_json_obj(req->body, req->body_len, &parser);
+        if (!obj) {
+            send_json_error(srv, fd, 400, "Invalid JSON");
+            return;
+        }
+        const char *cmd_name = jstr(obj, "command");
+        const char *lua_code = jstr(obj, "lua_code");
+        const char *arg = jstr(obj, "argument");
+        const char *body_txt = jstr(obj, "body");
+
+        g_mutex_lock(&srv->lock);
+        g_autofree char *root_dup = g_strdup(srv->session->path ? srv->session->path : ".");
+        CommandSpec tmp = {0};
+        bool found = false;
+        if (lua_code && *lua_code) {
+            tmp.name = g_strdup(cmd_name && *cmd_name ? cmd_name : "test");
+            tmp.pack_name = g_strdup("preview");
+            tmp.handler_kind = CMD_HANDLER_LUA;
+            tmp.handler_target = g_strdup(lua_code);
+            tmp.timeout_sec = 10;
+            found = true;
+        } else if (cmd_name && *cmd_name) {
+            const CommandSpec *spec = profile_find_command(srv->prof, cmd_name, strlen(cmd_name));
+            if (spec && spec->custom && spec->handler_kind == CMD_HANDLER_LUA) {
+                tmp.name = g_strdup(spec->name);
+                tmp.pack_name = g_strdup(spec->pack_name ? spec->pack_name : "custom");
+                tmp.handler_kind = CMD_HANDLER_LUA;
+                tmp.handler_target = g_strdup(spec->handler_target ? spec->handler_target : "");
+                tmp.timeout_sec = spec->timeout_sec > 0 ? spec->timeout_sec : 15;
+                found = true;
+            }
+        }
+        g_mutex_unlock(&srv->lock);
+        g_object_unref(parser);
+
+        if (!found) {
+            send_json_error(srv, fd, 404, "Lua command not found");
+            return;
+        }
+        const char *rkind = "err";
+        g_autofree char *out =
+            lua_pack_execute(&tmp, root_dup, arg ? arg : "", body_txt ? body_txt : "", NULL, &rkind);
+        g_free(tmp.name);
+        g_free(tmp.pack_name);
+        g_free(tmp.handler_target);
+
+        g_autoptr(JsonBuilder) b = json_builder_new();
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "ok");
+        json_builder_add_boolean_value(b, g_str_equal(rkind, "out"));
+        json_builder_set_member_name(b, "kind");
+        json_builder_add_string_value(b, rkind);
+        json_builder_set_member_name(b, "output");
+        json_builder_add_string_value(b, out ? out : "");
+        json_builder_end_object(b);
+        g_autofree char *js = json_build_to_string(b);
+        send_json(srv, fd, 200, js);
+        return;
+    }
     if (g_str_equal(m, "POST") && g_str_equal(p, "/api/packs")) {
         handle_api_packs_post(srv, fd, req);
         return;
     }
     if (g_str_has_prefix(p, "/api/packs/")) {
-        const char *pack_name = p + strlen("/api/packs/");
+        const char *pack_rest = p + strlen("/api/packs/");
+        const char *slash = strchr(pack_rest, '/');
+        if (g_str_equal(m, "GET") && slash && g_str_equal(slash, "/source")) {
+            g_autofree char *pname = srv_url_decode(pack_rest, (size_t)(slash - pack_rest));
+            g_mutex_lock(&srv->lock);
+            PackInfo *pk = profile_find_pack(srv->prof, pname);
+            g_autofree char *spath = (pk && pk->source_path) ? g_strdup(pk->source_path) : NULL;
+            g_mutex_unlock(&srv->lock);
+            if (!spath || !*spath || !g_file_test(spath, G_FILE_TEST_IS_REGULAR)) {
+                send_json_error(srv, fd, 404, "Pack source file not found");
+                return;
+            }
+            g_autofree char *raw = NULL;
+            if (!g_file_get_contents(spath, &raw, NULL, NULL)) {
+                send_json_error(srv, fd, 500, "Failed to read pack source");
+                return;
+            }
+            g_autoptr(JsonBuilder) b = json_builder_new();
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "ok");
+            json_builder_add_boolean_value(b, TRUE);
+            json_builder_set_member_name(b, "name");
+            json_builder_add_string_value(b, pname);
+            json_builder_set_member_name(b, "source_path");
+            json_builder_add_string_value(b, spath);
+            json_builder_set_member_name(b, "is_lua");
+            json_builder_add_boolean_value(b, g_str_has_suffix(spath, ".lua"));
+            json_builder_set_member_name(b, "content");
+            json_builder_add_string_value(b, raw ? raw : "");
+            json_builder_end_object(b);
+            g_autofree char *js = json_build_to_string(b);
+            send_json(srv, fd, 200, js);
+            return;
+        }
+        const char *pack_name = pack_rest;
         if (g_str_equal(m, "PATCH") || g_str_equal(m, "POST")) {
             JsonParser *parser = NULL;
             JsonObject *obj = parse_json_obj(req->body, req->body_len, &parser);
@@ -1737,6 +2303,238 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             g_autofree char *js = json_build_to_string(b);
             g_mutex_unlock(&srv->lock);
             send_json(srv, fd, ok ? 200 : 400, js);
+            return;
+        }
+    }
+
+    // ---------- MCP Servers ----------
+    if (g_str_equal(m, "GET") && g_str_equal(p, "/api/mcp")) {
+        g_autofree char *upath = mcp_user_config_path();
+        g_mutex_lock(&srv->lock);
+        g_autofree char *wpath = mcp_workspace_config_path(srv->session->path);
+        g_mutex_unlock(&srv->lock);
+        g_autoptr(JsonBuilder) b = json_builder_new();
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "ok");
+        json_builder_add_boolean_value(b, TRUE);
+        json_builder_set_member_name(b, "user_path");
+        json_builder_add_string_value(b, upath ? upath : "");
+        json_builder_set_member_name(b, "workspace_path");
+        json_builder_add_string_value(b, wpath ? wpath : "");
+        json_builder_set_member_name(b, "servers");
+        json_add_mcp_servers_array(b);
+        json_builder_end_object(b);
+        g_autofree char *js = json_build_to_string(b);
+        send_json(srv, fd, 200, js);
+        return;
+    }
+    if (g_str_equal(m, "POST") && g_str_equal(p, "/api/mcp/reload")) {
+        g_mutex_lock(&srv->lock);
+        mcp_reload(srv->session->path);
+        agent_refresh_system_prompt(srv->agent);
+        g_mutex_unlock(&srv->lock);
+        g_autoptr(JsonBuilder) b = json_builder_new();
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "ok");
+        json_builder_add_boolean_value(b, TRUE);
+        json_builder_set_member_name(b, "servers");
+        json_add_mcp_servers_array(b);
+        json_builder_end_object(b);
+        g_autofree char *js = json_build_to_string(b);
+        send_json(srv, fd, 200, js);
+        return;
+    }
+    if (g_str_equal(m, "POST") && g_str_equal(p, "/api/mcp/import")) {
+        JsonParser *parser = NULL;
+        JsonObject *obj = parse_json_obj(req->body, req->body_len, &parser);
+        if (!obj) {
+            send_json_error(srv, fd, 400, "Invalid JSON");
+            return;
+        }
+        const char *raw_json = jstr(obj, "json");
+        const char *scope = jstr(obj, "scope");
+        g_mutex_lock(&srv->lock);
+        const char *ws_root =
+            (scope && g_ascii_strcasecmp(scope, "workspace") == 0) ? srv->session->path : NULL;
+        char merr[256] = {0};
+        int count = mcp_import_json(raw_json ? raw_json : req->body, ws_root, merr, sizeof merr);
+        if (count > 0) {
+            agent_refresh_system_prompt(srv->agent);
+        }
+        g_mutex_unlock(&srv->lock);
+        g_object_unref(parser);
+        if (count < 0) {
+            send_json_error(srv, fd, 400, merr[0] ? merr : "Failed to import MCP JSON");
+            return;
+        }
+        g_autoptr(JsonBuilder) b = json_builder_new();
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "ok");
+        json_builder_add_boolean_value(b, TRUE);
+        json_builder_set_member_name(b, "imported");
+        json_builder_add_int_value(b, count);
+        json_builder_set_member_name(b, "servers");
+        json_add_mcp_servers_array(b);
+        json_builder_end_object(b);
+        g_autofree char *js = json_build_to_string(b);
+        send_json(srv, fd, 200, js);
+        return;
+    }
+    if (g_str_equal(m, "POST") && g_str_equal(p, "/api/mcp")) {
+        JsonParser *parser = NULL;
+        JsonObject *obj = parse_json_obj(req->body, req->body_len, &parser);
+        if (!obj) {
+            send_json_error(srv, fd, 400, "Invalid JSON");
+            return;
+        }
+        McpServerInfo info = {0};
+        info.name = g_strdup(jstr(obj, "name") ? jstr(obj, "name") : "");
+        info.description = g_strdup(jstr(obj, "description") ? jstr(obj, "description") : "");
+        const char *tr = jstr(obj, "transport");
+        info.transport = (tr && g_ascii_strcasecmp(tr, "http") == 0) ? MCP_TRANSPORT_HTTP
+                                                                     : MCP_TRANSPORT_STDIO;
+        info.command = g_strdup(jstr(obj, "command") ? jstr(obj, "command") : "");
+        info.url = g_strdup(jstr(obj, "url") ? jstr(obj, "url") : "");
+        info.enabled = jbool(obj, "enabled", true);
+        info.args = g_ptr_array_new_with_free_func(g_free);
+        info.env = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+        info.headers = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+        if (json_object_has_member(obj, "args") && !json_object_get_null_member(obj, "args")) {
+            JsonNode *an = json_object_get_member(obj, "args");
+            if (JSON_NODE_HOLDS_ARRAY(an)) {
+                JsonArray *arr = json_node_get_array(an);
+                for (guint i = 0; i < json_array_get_length(arr); i++) {
+                    const char *a = json_array_get_string_element(arr, i);
+                    if (a) g_ptr_array_add(info.args, g_strdup(a));
+                }
+            }
+        }
+        if (json_object_has_member(obj, "env") && !json_object_get_null_member(obj, "env")) {
+            JsonNode *en = json_object_get_member(obj, "env");
+            if (JSON_NODE_HOLDS_OBJECT(en)) {
+                JsonObject *eo = json_node_get_object(en);
+                GList *keys = json_object_get_members(eo);
+                for (GList *it = keys; it; it = it->next) {
+                    const char *k = it->data;
+                    const char *v = jstr(eo, k);
+                    if (k && v) g_hash_table_replace(info.env, g_strdup(k), g_strdup(v));
+                }
+                g_list_free(keys);
+            }
+        }
+        if (json_object_has_member(obj, "headers") && !json_object_get_null_member(obj, "headers")) {
+            JsonNode *hn = json_object_get_member(obj, "headers");
+            if (JSON_NODE_HOLDS_OBJECT(hn)) {
+                JsonObject *ho = json_node_get_object(hn);
+                GList *keys = json_object_get_members(ho);
+                for (GList *it = keys; it; it = it->next) {
+                    const char *k = it->data;
+                    const char *v = jstr(ho, k);
+                    if (k && v) g_hash_table_replace(info.headers, g_strdup(k), g_strdup(v));
+                }
+                g_list_free(keys);
+            }
+        }
+        const char *scope = jstr(obj, "scope");
+        g_mutex_lock(&srv->lock);
+        const char *ws_root =
+            (scope && g_ascii_strcasecmp(scope, "workspace") == 0) ? srv->session->path : NULL;
+        char merr[256] = {0};
+        bool ok = mcp_upsert_server(&info, ws_root, merr, sizeof merr);
+        if (ok) {
+            agent_refresh_system_prompt(srv->agent);
+        }
+        g_mutex_unlock(&srv->lock);
+        g_free(info.name);
+        g_free(info.description);
+        g_free(info.command);
+        g_free(info.url);
+        g_ptr_array_unref(info.args);
+        g_hash_table_unref(info.env);
+        g_hash_table_unref(info.headers);
+        g_object_unref(parser);
+        if (!ok) {
+            send_json_error(srv, fd, 400, merr[0] ? merr : "Failed to save MCP server");
+            return;
+        }
+        g_autoptr(JsonBuilder) b = json_builder_new();
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "ok");
+        json_builder_add_boolean_value(b, TRUE);
+        json_builder_set_member_name(b, "servers");
+        json_add_mcp_servers_array(b);
+        json_builder_end_object(b);
+        g_autofree char *js = json_build_to_string(b);
+        send_json(srv, fd, 200, js);
+        return;
+    }
+    if (g_str_has_prefix(p, "/api/mcp/")) {
+        const char *rest = p + strlen("/api/mcp/");
+        const char *slash = strchr(rest, '/');
+        if (g_str_equal(m, "POST") && slash && g_str_equal(slash, "/test")) {
+            g_autofree char *sname = srv_url_decode(rest, (size_t)(slash - rest));
+            g_mutex_lock(&srv->lock);
+            g_autofree char *root_dup = g_strdup(srv->session->path ? srv->session->path : ".");
+            g_mutex_unlock(&srv->lock);
+            bool ok = false;
+            g_autofree char *js = mcp_test_server_json(sname, root_dup, &ok);
+            send_json(srv, fd, 200, js ? js : "{\"ok\":false}");
+            return;
+        }
+        if (g_str_equal(m, "PATCH") && !slash) {
+            JsonParser *parser = NULL;
+            JsonObject *obj = parse_json_obj(req->body, req->body_len, &parser);
+            if (!obj) {
+                send_json_error(srv, fd, 400, "Invalid JSON");
+                return;
+            }
+            g_autofree char *sname = srv_url_decode(rest, strlen(rest));
+            bool en = jbool(obj, "enabled", true);
+            char merr[256] = {0};
+            g_mutex_lock(&srv->lock);
+            bool ok = mcp_set_enabled(sname, en, merr, sizeof merr);
+            if (ok) {
+                agent_refresh_system_prompt(srv->agent);
+            }
+            g_mutex_unlock(&srv->lock);
+            g_object_unref(parser);
+            if (!ok) {
+                send_json_error(srv, fd, 404, merr[0] ? merr : "MCP server not found");
+                return;
+            }
+            g_autoptr(JsonBuilder) b = json_builder_new();
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "ok");
+            json_builder_add_boolean_value(b, TRUE);
+            json_builder_set_member_name(b, "servers");
+            json_add_mcp_servers_array(b);
+            json_builder_end_object(b);
+            g_autofree char *js = json_build_to_string(b);
+            send_json(srv, fd, 200, js);
+            return;
+        }
+        if (g_str_equal(m, "DELETE") && !slash) {
+            g_autofree char *sname = srv_url_decode(rest, strlen(rest));
+            char merr[256] = {0};
+            g_mutex_lock(&srv->lock);
+            bool ok = mcp_delete_server(sname, merr, sizeof merr);
+            if (ok) {
+                agent_refresh_system_prompt(srv->agent);
+            }
+            g_mutex_unlock(&srv->lock);
+            if (!ok) {
+                send_json_error(srv, fd, 404, merr[0] ? merr : "MCP server not found");
+                return;
+            }
+            g_autoptr(JsonBuilder) b = json_builder_new();
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "ok");
+            json_builder_add_boolean_value(b, TRUE);
+            json_builder_set_member_name(b, "servers");
+            json_add_mcp_servers_array(b);
+            json_builder_end_object(b);
+            g_autofree char *js = json_build_to_string(b);
+            send_json(srv, fd, 200, js);
             return;
         }
     }
@@ -1907,20 +2705,48 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             return;
         }
     }
-    if (g_str_equal(m, "GET") && g_str_equal(p, "/api/models")) {
+    if ((g_str_equal(m, "GET") || g_str_equal(m, "POST")) && g_str_equal(p, "/api/models")) {
+        JsonParser *req_parser = NULL;
+        JsonObject *req_obj =
+            (g_str_equal(m, "POST") && req->body_len > 0)
+                ? parse_json_obj(req->body, req->body_len, &req_parser)
+                : NULL;
+        const char *ov_id = req_obj ? jstr(req_obj, "id") : NULL;
+        const char *ov_kind = req_obj ? jstr(req_obj, "kind") : NULL;
+        const char *ov_url = req_obj ? jstr(req_obj, "base_url") : NULL;
+        const char *ov_key = req_obj ? jstr(req_obj, "api_key") : NULL;
+
         g_mutex_lock(&srv->lock);
+        ProviderConfig *ref_pc = (ov_id && *ov_id) ? config_find_provider(srv->cfg, ov_id) : NULL;
         ColoConfig snap = *srv->cfg;
-        snap.provider_kind = g_strdup(srv->cfg->provider_kind);
-        snap.base_url = g_strdup(srv->cfg->base_url);
-        snap.api_key = g_strdup(srv->cfg->api_key);
-        snap.model = g_strdup(srv->cfg->model);
+        snap.provider_kind =
+            g_strdup((ov_kind && *ov_kind)
+                         ? ov_kind
+                         : (ref_pc && ref_pc->kind ? ref_pc->kind : srv->cfg->provider_kind));
+        snap.base_url =
+            g_strdup((ov_url && *ov_url)
+                         ? ov_url
+                         : (ref_pc && ref_pc->base_url ? ref_pc->base_url : srv->cfg->base_url));
+        snap.api_key =
+            g_strdup((ov_key && *ov_key)
+                         ? ov_key
+                         : (ref_pc && ref_pc->api_key ? ref_pc->api_key : srv->cfg->api_key));
+        snap.model = g_strdup(ref_pc && ref_pc->model ? ref_pc->model : srv->cfg->model);
+        snap.gladius_bin = g_strdup(ref_pc && ref_pc->gladius_bin ? ref_pc->gladius_bin
+                                                                  : srv->cfg->gladius_bin);
+        snap.gladius_account = g_strdup(ref_pc && ref_pc->gladius_account
+                                            ? ref_pc->gladius_account
+                                            : srv->cfg->gladius_account);
         snap.recent_models = NULL;
         snap.providers = NULL;
         g_autoptr(GPtrArray) recents = g_ptr_array_new_with_free_func(g_free);
-        for (guint i = 0; srv->cfg->recent_models && i < srv->cfg->recent_models->len; i++) {
-            g_ptr_array_add(recents, g_strdup(srv->cfg->recent_models->pdata[i]));
+        GPtrArray *src_rec = (ref_pc && ref_pc->recent_models) ? ref_pc->recent_models
+                                                               : srv->cfg->recent_models;
+        for (guint i = 0; src_rec && i < src_rec->len; i++) {
+            g_ptr_array_add(recents, g_strdup(src_rec->pdata[i]));
         }
         g_mutex_unlock(&srv->lock);
+        g_clear_object(&req_parser);
 
         g_autoptr(GPtrArray) models = NULL;
         g_autofree char *merr = NULL;
@@ -1929,6 +2755,8 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         g_free(snap.base_url);
         g_free(snap.api_key);
         g_free(snap.model);
+        g_free(snap.gladius_bin);
+        g_free(snap.gladius_account);
 
         g_autoptr(JsonBuilder) b = json_builder_new();
         json_builder_begin_object(b);
@@ -2509,7 +3337,9 @@ ColoServer *colo_server_new(Session *session, ColoConfig *cfg, ProtocolProfile *
     srv->web_dir = g_strdup(opts && opts->web_dir ? opts->web_dir : "");
     srv->listen_fd = lfd;
     srv->started_us = g_get_monotonic_time();
-    /* The web UI defaults to Vesper unless the user picked a theme explicitly. */
+    /* Load custom themes & MCP configs for this workspace; Web UI defaults to Vesper. */
+    theme_reload(session->path);
+    mcp_reload(session->path);
     srv->active_theme = theme_load_or(theme_find("vesper"));
     g_mutex_init(&srv->lock);
     g_cond_init(&srv->busy_cond);

@@ -9,7 +9,7 @@
 
 <p align="center">
   A native C23 coding agent harness, local Web UI, and embeddable backend for OpenAI, Anthropic, and Google Gemini APIs.<br>
-  Plain-text <code>&amp;</code> protocol · warm KV-cache epochs · 30 themes · custom packs · zero JS/Python runtime.
+  Plain-text <code>&amp;</code> protocol · warm KV-cache epochs · LuaJIT addons · MCP · custom themes · zero JS/Python runtime.
 </p>
 
 <p align="center">
@@ -31,9 +31,9 @@
 
 - **Plain-text `&` protocol (v4.1 rev. v8.0):** Full file, shell, background-job, web, native vision (`&look`), reducer (`&digest`), timer, and subagent/critique (`&sub`, `role=review`) toolset without JSON schema bloat.
 - **31–38% lower cost per task vs OpenCode:** In our reproducible 5-task C benchmark on identical `deepseek-v4.1-flash`, Colosseum passed **5/5 hidden suites** vs **4/5** while using **2.54× fewer total prompt tokens**, **25.2% fewer output tokens**, and finishing **19% faster** ([full report & per-run code/trajectory review](docs/benchmark.md)).
-- **Local Web UI + 30 Themes (`colo web` / `colo serve`):** Calm, flat single-binary web interface with streaming chat, live `Todo`/`Plan`/`Diff`/`Agents`/`Stats` inspector, Packs Studio, Providers & Per-Role Routing, and 30 dark & light themes synced 1:1 with the TUI.
-- **Embeddable Headless Backend & Custom Packs:** Run as a pure REST/SSE server (`colo serve --api-only`), zero-port NDJSON engine (`colo stdio`), or JSON CLI (`colo --prompt ... --json`). Toggle built-in packs (`core`, `fs`, `exec`, `web`, `vision`, `subagents`, `skills`) or add custom `.ini` packs executed via `exec`, `webhook`, or `external` host callbacks.
-- **Native keyboard-first TUI:** 60 fps OpenTUI interface with 100% keyboard navigation + full mouse support, `/providers`, `/connect`, `/model` (`Main`/`Explore`/`Work`/`Review`/`Title`), `/packs`, `/plan`, `/todo`, copy-on-write `/undo` & `/redo`, inline `&look` previews, and 30 themes.
+- **Local Web UI + Custom Themes (`colo web` / `colo serve`):** Calm, flat single-binary web interface with streaming chat, collapsible step summaries, workspace directory switcher, live `Todo`/`Plan`/`Diff`/`Agents`/`Stats` inspector, Packs Studio, MCP Servers, Providers & Per-Role Routing, and 30 built-in + custom dark & light themes synced 1:1 with the TUI.
+- **Embeddable Headless Backend, LuaJIT Addons & MCP:** Run as a pure REST/SSE server (`colo serve --api-only`), zero-port NDJSON engine (`colo stdio`), or JSON CLI (`colo --prompt ... --json`). Toggle built-in packs (`core`, `fs`, `exec`, `web`, `vision`, `subagents`, `skills`, `mcp`), install drop-in **LuaJIT** `.lua` / `.ini` pack addons (`colo pack install ...`), or connect `stdio` / `Streamable HTTP` **MCP** servers (`&mcp` / `/mcp`).
+- **Native keyboard-first TUI:** 60 fps OpenTUI interface with 100% keyboard navigation + full mouse support, `/cd`, `/providers`, `/connect`, `/model` (`Main`/`Explore`/`Work`/`Review`/`Title`), `/packs`, `/mcp`, `/plan`, `/todo`, copy-on-write `/undo` & `/redo`, inline `&look` previews, and built-in + custom themes.
 
 ## Benchmark vs OpenCode
 
@@ -65,7 +65,7 @@ Measured on 5 multi-file C engineering tasks (`deepseek-v4.1-flash`, identical p
 
 Grab the latest release from [GitHub Releases](https://github.com/pka-human/Colosseum/releases):
 
-- **Windows (x64):** Run **`colosseum-v1.3.0-windows-x64-setup.exe`** (per-user installer, no admin required, adds `colo` to `PATH` + Start Menu shortcuts for Terminal & Web UI), or extract the portable **`colosseum-v1.3.0-windows-x64.zip`** (`colo-web.cmd`, `colo.cmd`, or `.\install.ps1`).
+- **Windows (x64):** Run **`colosseum-v1.4.0-windows-x64-setup.exe`** (native Vesper-themed per-user installer with Install, Update & Uninstall + optional "Also remove settings", adds `colo` to User `PATH` by default and cleans it up on uninstall), or extract the portable **`colosseum-v1.4.0-windows-x64.zip`** (`colo-web.cmd`, `colo.cmd`, or `.\install.ps1`).
 - **Linux (x64 / arm64) & macOS (arm64 / x64):** Extract the `.tar.gz` archive and run `./colo` or `./colo web`.
 
 ### Run Modes
@@ -89,7 +89,7 @@ colo --root . --prompt "Run the test suite and fix any failures." --json
 
 ### Build from Source
 
-Requires a C23 compiler, CMake 3.24+, `pkg-config`, GLib 2.72+, SQLite 3, `libcurl`, `json-glib-1.0`, and `libcmark`:
+Requires a C23 compiler, CMake 3.24+, `pkg-config`, GLib 2.72+, SQLite 3, `libcurl`, `json-glib-1.0`, `libcmark`, and `luajit`:
 
 ```sh
 cmake -S . -B build -G Ninja
@@ -98,10 +98,10 @@ ctest --test-dir build --output-on-failure
 ./build/colo
 ```
 
-To build the self-contained Windows portable ZIP & NSIS Setup installer locally:
+To build the self-contained Windows portable ZIP & native Vesper-themed Setup installer locally:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\package-windows.ps1 -Version 1.3.0
+powershell -ExecutionPolicy Bypass -File .\scripts\package-windows.ps1 -Version 1.4.0
 ```
 
 ## Documentation

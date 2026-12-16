@@ -124,6 +124,9 @@ void agent_free(Agent *a);
 // Reset conversation context (e.g. after /new or /sessions switch).
 void agent_reset(Agent *a);
 
+// Re-sync tool root, packs, and conversation state after session_switch_root().
+void agent_sync_workspace(Agent *a);
+
 // Clear active Gladius/Arena session binding (e.g. when switching models or provider).
 void agent_clear_gladius_session(Agent *a);
 

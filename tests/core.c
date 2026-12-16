@@ -3,6 +3,8 @@
 #include "config.h"
 #include "gladius.h"
 #include "llm.h"
+#include "lua_pack.h"
+#include "mcp.h"
 #include "server.h"
 #include "snapshot.h"
 #include "themes.h"
@@ -2806,6 +2808,269 @@ static void server_http_api_and_web(void) {
     }
 }
 
+static void workspace_switch_and_api(void) {
+    g_autofree char *tmp1 = g_dir_make_tmp("colo-ws1-XXXXXX", NULL);
+    g_autofree char *tmp2 = g_dir_make_tmp("colo-ws2-XXXXXX", NULL);
+    g_autofree char *sub = g_build_filename(tmp2, "alpha_dir", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(sub, 0700), ==, 0);
+
+    const char *old_xdg = g_getenv("XDG_CONFIG_HOME");
+    g_autofree char *saved_xdg = old_xdg ? g_strdup(old_xdg) : NULL;
+    g_setenv("XDG_CONFIG_HOME", tmp1, TRUE);
+
+    Session s;
+    g_assert_true(session_open(&s, tmp1, NULL));
+    ColoConfig *cfg = config_load();
+    ProtocolProfile *prof = profile_new_default();
+    ColoServerConfig opts = {.host = "127.0.0.1", .port = 0};
+    char err[256] = {0};
+    ColoServer *srv = colo_server_new(&s, cfg, prof, &opts, err, sizeof err);
+    g_assert_nonnull(srv);
+    g_assert_true(colo_server_start_async(srv));
+    int port = colo_server_port(srv);
+
+    // Browse directory via GET /api/fs/list
+    g_autofree char *esc_p = g_uri_escape_string(tmp2, NULL, FALSE);
+    g_autofree char *u_fs = g_strdup_printf("http://127.0.0.1:%d/api/fs/list?path=%s", port, esc_p);
+    g_autofree char *r_fs = NULL;
+    g_assert_cmpint(test_http_call("GET", u_fs, NULL, NULL, &r_fs), ==, 200);
+    g_assert_nonnull(strstr(r_fs, "alpha_dir"));
+
+    // Switch directory via POST /api/workspace
+    g_autofree char *u_ws = g_strdup_printf("http://127.0.0.1:%d/api/workspace", port);
+    g_autofree char *norm2 = g_strdup(tmp2);
+    for (char *c = norm2; *c; c++) {
+        if (*c == '\\') *c = '/';
+    }
+    g_autofree char *body = g_strdup_printf("{\"path\":\"%s\"}", norm2);
+    g_autofree char *r_ws = NULL;
+    g_assert_cmpint(test_http_call("POST", u_ws, body, NULL, &r_ws), ==, 200);
+    g_assert_nonnull(strstr(r_ws, "\"ok\":true"));
+
+    // Invalid directory rejected with 400 and preserves current workspace
+    g_autofree char *r_bad = NULL;
+    g_assert_cmpint(test_http_call("POST", u_ws, "{\"path\":\"/nonexistent-dir-99999\"}", NULL,
+                                   &r_bad),
+                    ==, 400);
+
+    colo_server_free(srv);
+    profile_free(prof);
+    config_free(cfg);
+    session_close(&s);
+
+    if (saved_xdg) {
+        g_setenv("XDG_CONFIG_HOME", saved_xdg, TRUE);
+    } else {
+        g_unsetenv("XDG_CONFIG_HOME");
+    }
+}
+
+static void custom_themes_test(void) {
+    g_autofree char *tmp = g_dir_make_tmp("colo-ctheme-XXXXXX", NULL);
+    const char *old_xdg = g_getenv("XDG_CONFIG_HOME");
+    g_autofree char *saved_xdg = old_xdg ? g_strdup(old_xdg) : NULL;
+    g_setenv("XDG_CONFIG_HOME", tmp, TRUE);
+
+    theme_reload(NULL);
+    int base_n = theme_total_count();
+    g_assert_cmpint(base_n, ==, theme_count);
+
+    const char *json =
+        "{\"name\":\"Solar Ember\",\"base\":\"vesper\",\"colors\":{"
+        "\"ink\":\"#0e0d0c\",\"accent\":\"#ff9944\",\"added\":\"#66eeaa\"}}";
+    int idx = -1;
+    char err[256] = {0};
+    g_assert_true(theme_import_json(json, NULL, &idx, err, sizeof err));
+    g_assert_cmpint(idx, >=, theme_count);
+    g_assert_true(theme_is_custom(idx));
+    g_assert_cmpstr(theme_get(idx)->name, ==, "Solar Ember");
+    g_assert_cmpint(theme_get(idx)->rgb[ACCENT], ==, 0xff9944);
+    g_assert_cmpint(theme_find("solar-ember"), ==, idx);
+
+    g_autoptr(GError) gerr = NULL;
+    g_assert_true(theme_save(idx, &gerr));
+    g_assert_cmpint(theme_load(), ==, idx);
+
+    g_autofree char *exported = theme_export_json(idx);
+    g_assert_nonnull(strstr(exported, "\"Solar Ember\""));
+    g_assert_nonnull(strstr(exported, "#ff9944"));
+
+    g_assert_true(theme_delete_custom("solar-ember", err, sizeof err));
+    g_assert_cmpint(theme_find("solar-ember"), ==, -1);
+
+    if (saved_xdg) {
+        g_setenv("XDG_CONFIG_HOME", saved_xdg, TRUE);
+    } else {
+        g_unsetenv("XDG_CONFIG_HOME");
+    }
+    theme_reload(NULL);
+}
+
+static void luajit_pack_addons_test(void) {
+    g_autofree char *tmp = g_dir_make_tmp("colo-lua-XXXXXX", NULL);
+    const char *old_xdg = g_getenv("XDG_CONFIG_HOME");
+    g_autofree char *saved_xdg = old_xdg ? g_strdup(old_xdg) : NULL;
+    g_setenv("XDG_CONFIG_HOME", tmp, TRUE);
+
+    g_autofree char *sample_file = g_build_filename(tmp, "note.txt", NULL);
+    g_assert_true(g_file_set_contents(sample_file, "hello luajit", -1, NULL));
+
+    const char *addon_lua =
+        "return {\n"
+        "  name = 'luademo',\n"
+        "  description = 'Demo LuaJIT pack',\n"
+        "  instructions = 'Always use &lua_echo for demo checks.',\n"
+        "  commands = {\n"
+        "    lua_echo = {\n"
+        "      signature = '&lua_echo <val>',\n"
+        "      description = 'Echo + read note.txt via LuaJIT',\n"
+        "      run = function(ctx)\n"
+        "        if ctx.arg == 'fail' then return colo.err('forced lua failure') end\n"
+        "        local txt = colo.read('note.txt') or ''\n"
+        "        local encoded = colo.json_encode({ arg = ctx.arg, note = txt })\n"
+        "        local dec = colo.json_decode(encoded)\n"
+        "        return colo.ok(dec.arg .. '|' .. dec.note)\n"
+        "      end\n"
+        "    }\n"
+        "  }\n"
+        "}\n";
+
+    ProtocolProfile *prof = profile_new_default();
+    char err[256] = {0};
+    g_autofree char *installed = NULL;
+    g_assert_true(profile_install_pack_content(prof, "luademo.lua", addon_lua, NULL, &installed,
+                                               err, sizeof err));
+    g_assert_cmpstr(installed, ==, "luademo");
+
+    g_autofree char *prompt = prompt_build(prof);
+    g_assert_nonnull(strstr(prompt, "&lua_echo <val>"));
+    g_assert_nonnull(strstr(prompt, "Always use &lua_echo for demo checks."));
+
+    int root_fd = workspace_open_root(tmp);
+    ToolContext *tc = tool_context_new(root_fd, tmp);
+    Block ok_blk = {.name = "lua_echo", .argument = "ping", .body = g_string_new("")};
+    const char *kind = NULL;
+    g_autofree char *out_ok = tool_execute_with_profile(tc, prof, &ok_blk, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(out_ok, "ping|hello luajit"));
+    g_string_free(ok_blk.body, TRUE);
+
+    Block err_blk = {.name = "lua_echo", .argument = "fail", .body = g_string_new("")};
+    g_autofree char *out_err = tool_execute_with_profile(tc, prof, &err_blk, &kind);
+    g_assert_cmpstr(kind, ==, "err");
+    g_assert_nonnull(strstr(out_err, "forced lua failure"));
+    g_string_free(err_blk.body, TRUE);
+
+    g_assert_true(profile_delete_custom_pack(prof, "luademo", true, err, sizeof err));
+    tool_context_free(tc);
+    workspace_close_root(root_fd);
+    profile_free(prof);
+
+    if (saved_xdg) {
+        g_setenv("XDG_CONFIG_HOME", saved_xdg, TRUE);
+    } else {
+        g_unsetenv("XDG_CONFIG_HOME");
+    }
+}
+
+typedef struct {
+    test_sock_t lfd;
+    volatile gint stop;
+} MockMcpSrv;
+
+static gpointer mock_mcp_http_thread(gpointer data) {
+    MockMcpSrv *ms = data;
+    while (!g_atomic_int_get(&ms->stop)) {
+        struct pollfd pfd = {.fd = ms->lfd, .events = TEST_POLLIN};
+        if (test_sock_poll(&pfd, 1, 50) <= 0) continue;
+        test_sock_t cfd = accept(ms->lfd, NULL, NULL);
+        if (cfd == TEST_INVALID_SOCK) continue;
+        char buf[4096] = {0};
+        int n = (int)test_sock_read(cfd, buf, sizeof buf - 1);
+        if (n > 0) {
+            const char *body = strstr(buf, "\r\n\r\n");
+            body = body ? body + 4 : "";
+            const char *json_resp = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}";
+            if (strstr(body, "\"initialize\"")) {
+                json_resp = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}}}}";
+            } else if (strstr(body, "\"tools/list\"")) {
+                json_resp =
+                    "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"echo\","
+                    "\"description\":\"Echo input\",\"inputSchema\":{\"type\":\"object\","
+                    "\"properties\":{\"msg\":{\"type\":\"string\"}},\"required\":[\"msg\"]}}]}}";
+            } else if (strstr(body, "\"tools/call\"")) {
+                json_resp =
+                    "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\","
+                    "\"text\":\"MCP echoed: hi\"}],\"isError\":false}}";
+            }
+            g_autofree char *http = g_strdup_printf(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-42\r\n"
+                "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                strlen(json_resp), json_resp);
+            test_sock_write(cfd, http, strlen(http));
+        }
+        test_sock_close(cfd);
+    }
+    return NULL;
+}
+
+static void mcp_http_and_command_test(void) {
+    g_autofree char *tmp = g_dir_make_tmp("colo-mcp-XXXXXX", NULL);
+    const char *old_xdg = g_getenv("XDG_CONFIG_HOME");
+    g_autofree char *saved_xdg = old_xdg ? g_strdup(old_xdg) : NULL;
+    g_setenv("XDG_CONFIG_HOME", tmp, TRUE);
+
+    test_sock_t lfd = socket(AF_INET, SOCK_STREAM, 0);
+    int yes = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, (const char *)&yes, sizeof yes);
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    g_assert_cmpint(bind(lfd, (struct sockaddr *)&addr, sizeof addr), ==, 0);
+    g_assert_cmpint(listen(lfd, 8), ==, 0);
+    socklen_t alen = sizeof addr;
+    getsockname(lfd, (struct sockaddr *)&addr, &alen);
+    int port = ntohs(addr.sin_port);
+
+    MockMcpSrv ms = {.lfd = lfd, .stop = 0};
+    GThread *th = g_thread_new("mock-mcp", mock_mcp_http_thread, &ms);
+
+    g_autofree char *cfg_json = g_strdup_printf(
+        "{\"mcpServers\":{\"mock\":{\"url\":\"http://127.0.0.1:%d/mcp\",\"description\":\"Mock MCP\"}}}",
+        port);
+    char err[256] = {0};
+    g_assert_cmpint(mcp_import_json(cfg_json, NULL, err, sizeof err), ==, 1);
+
+    g_autofree char *sum = mcp_prompt_summary();
+    g_assert_nonnull(sum);
+    g_assert_nonnull(strstr(sum, "`mock`"));
+
+    const char *kind = NULL;
+    g_autofree char *list_out = mcp_execute_command(tmp, "list", "", &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(list_out, "mock [http, enabled]"));
+
+    g_autofree char *tools_out = mcp_execute_command(tmp, "tools mock", "", &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(tools_out, "echo {msg*: string}"));
+
+    g_autofree char *call_out = mcp_execute_command(tmp, "call mock echo", "{\"msg\":\"hi\"}", &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(call_out, "MCP echoed: hi"));
+
+    g_assert_true(mcp_delete_server("mock", err, sizeof err));
+
+    g_atomic_int_set(&ms.stop, 1);
+    g_thread_join(th);
+    test_sock_close(lfd);
+    mcp_shutdown_all();
+
+    if (saved_xdg) {
+        g_setenv("XDG_CONFIG_HOME", saved_xdg, TRUE);
+    } else {
+        g_unsetenv("XDG_CONFIG_HOME");
+    }
+    mcp_reload(NULL);
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -2839,6 +3104,10 @@ int main(int argc, char **argv) {
     g_test_add_func("/session/ask-and-timing", ask_and_timing);
     g_test_add_func("/packs/custom-and-handlers", packs_custom_and_handlers);
     g_test_add_func("/themes/registry", themes_registry);
+    g_test_add_func("/themes/custom", custom_themes_test);
+    g_test_add_func("/packs/luajit-addons", luajit_pack_addons_test);
+    g_test_add_func("/mcp/http-and-command", mcp_http_and_command_test);
+    g_test_add_func("/workspace/switch-directory", workspace_switch_and_api);
     g_test_add_func("/server/http-api-and-web", server_http_api_and_web);
     return g_test_run();
 }

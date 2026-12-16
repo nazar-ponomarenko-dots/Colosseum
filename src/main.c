@@ -1,7 +1,9 @@
 #include "agent.h"
 #include "config.h"
 #include "gladius.h"
+#include "mcp.h"
 #include "server.h"
+#include "themes.h"
 #include "ui.h"
 #include <errno.h>
 #include <getopt.h>
@@ -13,7 +15,7 @@
 #include <sys/stat.h>
 
 #ifndef COLOSSEUM_VERSION
-#define COLOSSEUM_VERSION "1.3.0"
+#define COLOSSEUM_VERSION "1.4.0"
 #endif
 
 static int replay(Session *s, const char *path, Finish finish, bool verbose) {
@@ -606,9 +608,70 @@ int main(int argc, char **argv) {
     g_autoptr(GPtrArray) pack_files = g_ptr_array_new();
     g_autoptr(GPtrArray) pack_dirs = g_ptr_array_new();
 
-    // Support friendly subcommands: `colo serve ...`, `colo web ...`, `colo stdio ...`
+    // Support friendly subcommands: `colo serve ...`, `colo web ...`, `colo stdio ...`, `colo pack ...`
     if (argc >= 2 && argv[1][0] != '-') {
-        if (g_str_equal(argv[1], "serve")) {
+        if (g_str_equal(argv[1], "pack") || g_str_equal(argv[1], "packs")) {
+            const char *action = argc >= 3 ? argv[2] : "list";
+            bool ws_scope = false;
+            const char *arg_val = NULL;
+            for (int i = 3; i < argc; i++) {
+                if (g_str_equal(argv[i], "--workspace") || g_str_equal(argv[i], "-w")) {
+                    ws_scope = true;
+                } else if (!arg_val) {
+                    arg_val = argv[i];
+                }
+            }
+            g_autofree char *cwd = g_get_current_dir();
+            ProtocolProfile *prof = profile_new_default();
+            profile_load_default_packs(prof, cwd);
+            if (g_str_equal(action, "install") || g_str_equal(action, "add")) {
+                if (!arg_val) {
+                    fputs("Usage: colo pack install <file.lua|file.ini|folder|url> [--workspace]\n",
+                          stderr);
+                    profile_free(prof);
+                    return 2;
+                }
+                char ierr[256] = {0};
+                g_autofree char *installed = NULL;
+                if (!profile_install_pack_addon(prof, arg_val, ws_scope ? cwd : NULL, &installed,
+                                                ierr, sizeof ierr)) {
+                    fprintf(stderr, "Failed to install pack addon: %s\n", ierr);
+                    profile_free(prof);
+                    return 1;
+                }
+                printf("Installed pack addon '%s' (%s)\n", installed ? installed : "addon",
+                       ws_scope ? "workspace" : "global");
+                profile_free(prof);
+                return 0;
+            }
+            if (g_str_equal(action, "remove") || g_str_equal(action, "rm") ||
+                g_str_equal(action, "delete")) {
+                if (!arg_val) {
+                    fputs("Usage: colo pack remove <name>\n", stderr);
+                    profile_free(prof);
+                    return 2;
+                }
+                char derr[256] = {0};
+                if (!profile_delete_custom_pack(prof, arg_val, true, derr, sizeof derr)) {
+                    fprintf(stderr, "Failed to remove pack '%s': %s\n", arg_val, derr);
+                    profile_free(prof);
+                    return 1;
+                }
+                printf("Removed custom pack '%s'\n", arg_val);
+                profile_free(prof);
+                return 0;
+            }
+            // Default: list
+            g_autofree char *gdir = profile_packs_dir();
+            printf("Global packs dir: %s\n", gdir);
+            for (guint i = 0; prof->packs && i < prof->packs->len; i++) {
+                const PackInfo *pk = prof->packs->pdata[i];
+                printf("  %-14s [%s, %s]  %s\n", pk->name, pk->builtin ? "builtin" : "custom",
+                       pk->enabled ? "on" : "off", pk->description ? pk->description : "");
+            }
+            profile_free(prof);
+            return 0;
+        } else if (g_str_equal(argv[1], "serve")) {
             serve_mode = true;
             argv[1] = argv[0];
             argv++;
@@ -901,13 +964,15 @@ int main(int argc, char **argv) {
                  "  colo --prompt TEXT [--json] [--compact-between] [--verbose]\n"
                  "  colo --replay FILE|- [--verbose] [--finish complete|length|error|filter|unknown]\n\n"
                  "Packs & Composable Profiles:\n"
+                 "  colo pack install <file.lua|file.ini|folder|url> [--workspace]\n"
+                 "  colo pack list | colo pack remove <name>\n"
                  "  colo [--profile FILE] [--pack-file FILE] [--pack-dir DIR] [--no-default-packs]\n"
-                 "       [--packs all|none|core,fs,exec,web,vision,subagents,skills,<custom>]\n"
+                 "       [--packs all|none|core,fs,exec,web,vision,subagents,skills,mcp,<custom>]\n"
                  "       [--enable-pack NAME,...] [--disable-pack NAME,...]\n"
                  "       [--enable CMD,...] [--disable CMD,...] [--print-prompt]\n"
                  "       [--name NAME] [--role ROLE] [--no-thoughts|--with-thoughts] [--no-status] [--no-say]\n\n"
-                 "Inside the TUI: /connect, /providers, /model, /packs, /plan, /todo, /theme,\n"
-                 "/effort, /compact, /undo, /help, Ctrl+Q quits.");
+                 "Inside the TUI: /cd, /connect, /providers, /model, /packs, /mcp, /plan, /todo,\n"
+                 "/theme, /effort, /compact, /undo, /help, Ctrl+Q quits.");
             return 0;
         default:
             return 2;
@@ -1047,6 +1112,8 @@ int main(int argc, char **argv) {
         config_free(cfg);
         return 1;
     }
+    theme_reload(s.path);
+    mcp_reload(s.path);
 
     int code = 0;
     if (file) {
@@ -1081,6 +1148,7 @@ int main(int argc, char **argv) {
         code = run_tui(&s, cfg, prof, motion);
     }
     session_close(&s);
+    mcp_shutdown_all();
     gladius_shutdown();
     config_free(cfg);
     return code;

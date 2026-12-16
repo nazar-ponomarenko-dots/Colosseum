@@ -3,6 +3,7 @@
 #include "tools.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <glib/gstdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -156,6 +157,118 @@ void session_close(Session *s) {
     }
     free(s->path);
     g_mutex_clear(&s->lock);
+}
+
+static char *resolve_switch_path(const char *base_path, const char *raw_path) {
+    if (!raw_path) {
+        return NULL;
+    }
+    g_autofree char *trimmed = g_strdup(raw_path);
+    g_strstrip(trimmed);
+    if (!*trimmed) {
+        return NULL;
+    }
+    // Strip surrounding quotes if pasted from Explorer/terminal
+    size_t tlen = strlen(trimmed);
+    if (tlen >= 2 && ((trimmed[0] == '"' && trimmed[tlen - 1] == '"') ||
+                      (trimmed[0] == '\'' && trimmed[tlen - 1] == '\''))) {
+        memmove(trimmed, trimmed + 1, tlen - 2);
+        trimmed[tlen - 2] = '\0';
+        g_strstrip(trimmed);
+    }
+    if (!*trimmed) {
+        return NULL;
+    }
+    g_autofree char *expanded = NULL;
+    if (trimmed[0] == '~' &&
+        (trimmed[1] == '\0' || trimmed[1] == '/' || trimmed[1] == '\\')) {
+        const char *home = g_get_home_dir();
+        if (home && *home) {
+            expanded = g_strconcat(home, trimmed + 1, NULL);
+        }
+    }
+#ifdef _WIN32
+    if (!expanded && (trimmed[0] == '/' || trimmed[0] == '\\') && g_ascii_isalpha(trimmed[1]) &&
+        (trimmed[2] == '/' || trimmed[2] == '\\' || trimmed[2] == '\0')) {
+        expanded = g_strdup_printf("%c:%s", g_ascii_toupper(trimmed[1]),
+                                   trimmed[2] ? trimmed + 2 : "/");
+    }
+#endif
+    if (!expanded) {
+        expanded = g_strdup(trimmed);
+    }
+
+    bool is_abs = g_path_is_absolute(expanded);
+#ifdef _WIN32
+    if (!is_abs && g_ascii_isalpha(expanded[0]) && expanded[1] == ':') {
+        is_abs = true;
+    }
+#endif
+    if (!is_abs && base_path && *base_path) {
+        return g_build_filename(base_path, expanded, NULL);
+    }
+    return g_steal_pointer(&expanded);
+}
+
+bool session_switch_root(Session *s, const char *new_root, char *err, size_t err_size) {
+    if (!s || !new_root || !*new_root) {
+        if (err && err_size) {
+            g_strlcpy(err, "Directory path is required", err_size);
+        }
+        return false;
+    }
+    g_autofree char *target = resolve_switch_path(s->path, new_root);
+    if (!target || !*target) {
+        if (err && err_size) {
+            g_strlcpy(err, "Invalid directory path", err_size);
+        }
+        return false;
+    }
+    if (!g_file_test(target, G_FILE_TEST_EXISTS)) {
+        if (err && err_size) {
+            snprintf(err, err_size, "Directory does not exist: %s", target);
+        }
+        return false;
+    }
+    if (!g_file_test(target, G_FILE_TEST_IS_DIR)) {
+        if (err && err_size) {
+            snprintf(err, err_size, "Path is not a directory: %s", target);
+        }
+        return false;
+    }
+
+    Session next;
+    if (!session_open(&next, target, NULL)) {
+        if (err && err_size) {
+            g_strlcpy(err, next.error[0] ? next.error : "Failed to open workspace", err_size);
+        }
+        session_close(&next);
+        return false;
+    }
+
+    // Swap opened workspace into *s while preserving s->lock and s->interactive.
+    g_mutex_lock(&s->lock);
+    bool was_interactive = s->interactive;
+    if (s->db) {
+        sqlite3_close(s->db);
+    }
+    if (s->root >= 0) {
+        workspace_close_root(s->root);
+    }
+    free(s->path);
+
+    s->db = next.db;
+    s->root = next.root;
+    s->id = next.id;
+    s->last_turn = next.last_turn;
+    s->interactive = was_interactive;
+    s->path = next.path;
+    s->error[0] = '\0';
+    g_mutex_clear(&next.lock);
+    g_mutex_unlock(&s->lock);
+
+    (void)g_chdir(s->path);
+    return true;
 }
 static int start_turn(Session *s, const char *role, const char *raw, size_t len,
                       const char *finish) {

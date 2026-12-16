@@ -1,3 +1,4 @@
+#include "mcp.h"
 #include "profile.h"
 #include <string.h>
 
@@ -222,6 +223,14 @@ char *prompt_build(const ProtocolProfile *p) {
         const PackInfo *pk = p->packs->pdata[i];
         if (!pk->builtin && pk->enabled && pk->instructions && *pk->instructions) {
             g_string_append_printf(out, "# Pack: %s\n%s\n\n", pk->name, pk->instructions);
+        }
+    }
+
+    // # MCP Servers (compact zero-bloat summary when mcp pack is enabled)
+    if (profile_has_command(p, "mcp")) {
+        g_autofree char *mcp_sum = mcp_prompt_summary();
+        if (mcp_sum && *mcp_sum) {
+            g_string_append_printf(out, "# MCP Servers\n%s\n\n", mcp_sum);
         }
     }
 

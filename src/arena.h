@@ -50,6 +50,7 @@ typedef struct {
     char error[256];
 } Session;
 bool session_open(Session *s, const char *root, const char *database);
+bool session_switch_root(Session *s, const char *new_root, char *err, size_t err_size);
 void session_close(Session *s);
 bool session_new(Session *s);
 bool session_resume(Session *s, int id);

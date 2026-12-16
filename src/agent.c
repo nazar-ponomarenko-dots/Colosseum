@@ -1,5 +1,6 @@
 #include "agent.h"
 #include "gladius.h"
+#include "mcp.h"
 #include "snapshot.h"
 #include <ctype.h>
 #include <stdio.h>
@@ -795,6 +796,28 @@ void agent_reset(Agent *a) {
     a->cache_key = make_cache_key(a->session, a->stats.epoch);
     g_clear_pointer(&a->last_error, g_free);
     init_epoch_prefix(a);
+}
+
+void agent_sync_workspace(Agent *a) {
+    if (!a || !a->session) {
+        return;
+    }
+    stop_all_subagents(a);
+    agent_queue_clear(a);
+    tool_context_set_root(a->tools, a->session->root, a->session->path);
+    if (a->profile) {
+        // Drop previous workspace-scoped custom packs before reloading for the new workspace.
+        for (int i = (int)a->profile->packs->len - 1; i >= 0; i--) {
+            PackInfo *pk = a->profile->packs->pdata[i];
+            if (!pk->builtin && pk->source_path && strstr(pk->source_path, ".colosseum")) {
+                profile_delete_custom_pack(a->profile, pk->name, false, NULL, 0);
+            }
+        }
+        profile_load_default_packs(a->profile, a->session->path);
+    }
+    mcp_reload(a->session->path);
+    agent_reset(a);
+    agent_rebuild_from_session(a);
 }
 
 void agent_rebuild_from_session(Agent *a) {

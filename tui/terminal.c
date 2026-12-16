@@ -40,7 +40,7 @@ static void color16(uint16_t out[4], int rgb) {
     out[3] = 255;
 }
 void rect(Canvas *c, int x, int y, int w, int h, int color) {
-    rect_rgb(c, x, y, w, h, themes[c->theme].rgb[color]);
+    rect_rgb(c, x, y, w, h, theme_get(c->theme)->rgb[color]);
 }
 void rect_rgb(Canvas *c, int x, int y, int w, int h, int rgb) {
     if (c->error || w <= 0 || h <= 0) {
@@ -55,7 +55,7 @@ void rect_rgb(Canvas *c, int x, int y, int w, int h, int rgb) {
     c->error = ot_buffer_draw(c->ctx, &c->buffer, NULL, &r.header, NULL, NULL, 0, NULL, 0);
 }
 void label(Canvas *c, int x, int y, int w, int color, bool bold, const char *text) {
-    label_rgb(c, x, y, w, themes[c->theme].rgb[color], bold, text);
+    label_rgb(c, x, y, w, theme_get(c->theme)->rgb[color], bold, text);
 }
 void label_rgb(Canvas *c, int x, int y, int w, int color, bool bold, const char *text) {
     if (c->error || w <= 0 || !*text || y < 0 || y >= c->h) {
@@ -315,7 +315,7 @@ static ot_status loop(UI *u) {
             uint32_t frame = OT_RENDER_SKIPPED;
             if (c->scene_root.context_id) {
                 uint16_t bg[4];
-                color16(bg, themes[c->theme].rgb[INK]);
+                color16(bg, theme_get(c->theme)->rgb[INK]);
                 ot_scene_frame_request fr = {ABI(ot_scene_frame_request)};
                 err = ot_scene_paint(c->ctx, &c->session, bg, 0, 0, &fr);
                 if (err == OT_OUTPUT_BUSY) {
@@ -539,6 +539,7 @@ int run_tui(Session *session, ColoConfig *config, ProtocolProfile *profile, bool
             .project = g_filename_display_name(name)};
     g_array_set_clear_func(u.visible_images, clear_visible_image);
     u.gladius_available = gladius_is_available(config);
+    theme_reload(session->path);
     u.canvas.theme = u.saved_theme = theme_load();
     refresh(&u);
     ot_status err = start(&u.canvas);
