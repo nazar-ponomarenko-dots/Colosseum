@@ -6,6 +6,9 @@
   <title>Colosseum Harness — AI Agent Platform, TUI, Web UI &amp; Daemon</title>
   <meta name="description" content="Colosseum Harness: open, scriptable platform for LLM agents with a native terminal TUI, local Web UI, pure Chat mode, LuaJIT/INI addons, custom themes, and autonomous daemons.">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%23101010'/%3E%3Cpath d='M81 19.46A48 40 0 1 0 81 80.54L81 68.09A38.5 30.5 0 1 1 81 31.91ZM17.5 50a32.5 25 0 1 0 65.0 0a32.5 25 0 1 0 -65.0 0ZM27.5 50a22.5 15 0 1 1 45.0 0a22.5 15 0 1 1 -45.0 0Z' fill='%23ffc799' fill-rule='evenodd'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
   <style>
     :root {
       --ink: #101010;
@@ -15,7 +18,7 @@
       --hairline: #232323;
       --muted: #7e7e7e;
       --text-soft: #c6c6c6;
-      --text: #ffffff;
+      --text: #f5f5f5;
       --accent: #ffc799;
       --accent-soft: rgba(255, 199, 153, 0.12);
       --added: #99ffe4;
@@ -26,8 +29,8 @@
       --tok-str: #99ffe4;
       --tok-num: #ffc799;
       --tok-typ: #ffc799;
-      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
-      --font-mono: ui-monospace, "Cascadia Code", "JetBrains Mono", "Fira Code", Menlo, Consolas, monospace;
+      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, "Cascadia Code", Menlo, Consolas, monospace;
       --radius-lg: 14px;
       --radius-md: 10px;
       --radius-sm: 7px;
@@ -41,9 +44,11 @@
       background: var(--ink);
       color: var(--text);
       font-family: var(--font-sans);
+      font-feature-settings: "cv02", "cv03", "cv04", "cv11";
       font-size: 15px;
-      line-height: 1.6;
+      line-height: 1.65;
       -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
     }
     a { color: var(--accent); text-decoration: none; }
     a:hover { text-decoration: underline; }
@@ -458,17 +463,20 @@
       color: var(--text-soft);
     }
     .md blockquote p:last-child { margin-bottom: 0; }
+    .md .table-wrap {
+      margin: 14px 0 20px;
+      overflow-x: auto;
+      border-radius: var(--radius-sm);
+      background: var(--ink);
+    }
     .md table {
       width: 100%;
       border-collapse: collapse;
-      margin: 14px 0 18px;
       font-size: 13.5px;
-      display: block;
-      overflow-x: auto;
     }
     .md th, .md td {
-      padding: 8px 12px;
-      border: 1px solid var(--hairline);
+      padding: 9px 13px;
+      border: none;
       text-align: left;
       vertical-align: top;
     }
@@ -478,7 +486,20 @@
       font-weight: 600;
       white-space: nowrap;
     }
+    .md tbody tr:nth-child(even) {
+      background: rgba(255, 255, 255, 0.02);
+    }
     .md td { color: var(--text-soft); }
+    .md .md-figure {
+      margin: 16px 0 20px;
+      text-align: center;
+    }
+    .md .md-figure img {
+      max-width: 100%;
+      height: auto;
+      border-radius: var(--radius-md);
+      background: var(--ink);
+    }
     .md img { max-width: 100%; height: auto; border-radius: var(--radius-sm); }
     .md .code-wrap {
       margin: 12px 0 16px;
@@ -828,6 +849,7 @@ colo daemon --mode crypto-trader --wake-every 15m</pre>
           const ext = /^https?:\/\//i.test(clean) ? ' target="_blank" rel="noopener"' : "";
           return `<a href="${clean}"${ext}>${lbl}</a>`;
         });
+        s = s.replace(/\\\$/g, "$");
         s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
         s = s.replace(/\*([^*]+)\*/g, "<em>$1</em>");
         return s.replace(/\u0000C(\d+)\u0000/g, (_, i) => codes[Number(i)]);
@@ -840,6 +862,27 @@ colo daemon --mode crypto-trader --wake-every 15m</pre>
         while (i < lines.length) {
           const ln = lines[i];
           if (!ln.trim()) { i++; continue; }
+
+          // HTML <p align="center"> / <picture> figure blocks (e.g. benchmark-dark.svg)
+          if (/^\s*<(?:p\b[^>]*|picture\b[^>]*|img\b[^>]*)>/i.test(ln)) {
+            const hbuf = [lines[i++]];
+            if (!/<\/(?:p|picture)>\s*$/i.test(hbuf[0]) && !/^\s*<img\b/i.test(hbuf[0])) {
+              while (i < lines.length && !/<\/(?:p|picture)>\s*$/i.test(lines[i])) {
+                hbuf.push(lines[i++]);
+              }
+              if (i < lines.length) hbuf.push(lines[i++]);
+            }
+            const rawHtml = hbuf.join("\n");
+            const darkSrc = rawHtml.match(/prefers-color-scheme:\s*dark[^>]*srcset=["']([^"']+)["']/i);
+            const imgSrc = rawHtml.match(/<img\b[^>]*src=["']([^"']+)["']/i);
+            const altM = rawHtml.match(/alt=["']([^"']*)["']/i);
+            const chosen = (darkSrc && darkSrc[1]) || (imgSrc && imgSrc[1]);
+            if (chosen) {
+              const safeSrc = chosen.replace(/^docs\//, "");
+              out.push(`<div class="md-figure"><img src="${esc(safeSrc)}" alt="${esc(altM ? altM[1] : "")}"></div>`);
+              continue;
+            }
+          }
 
           // Fenced code block (including indented fences inside lists)
           const fm = ln.match(/^(\s*)```([\w+-]*)\s*$/);
@@ -886,13 +929,17 @@ colo daemon --mode crypto-trader --wake-every 15m</pre>
           if (ln.includes("|") && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
             const splitRow = (r) => r.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
             const hdr = splitRow(ln);
+            const alignCells = splitRow(lines[i + 1]);
+            const aligns = alignCells.map((a) =>
+              /^:-+:$/.test(a) ? "center" : /^-+:$/.test(a) ? "right" : "left"
+            );
             i += 2;
             const rows = [];
             while (i < lines.length && lines[i].includes("|") && lines[i].trim()) {
               rows.push(splitRow(lines[i++]));
             }
             out.push(
-              `<table><thead><tr>${hdr.map((c) => `<th>${renderInline(c)}</th>`).join("")}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${renderInline(c)}</td>`).join("")}</tr>`).join("")}</tbody></table>`
+              `<div class="table-wrap"><table><thead><tr>${hdr.map((c, ci) => `<th style="text-align:${aligns[ci] || "left"}">${renderInline(c)}</th>`).join("")}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((c, ci) => `<td style="text-align:${aligns[ci] || "left"}">${renderInline(c)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`
             );
             continue;
           }
@@ -913,7 +960,7 @@ colo daemon --mode crypto-trader --wake-every 15m</pre>
           const p = [];
           while (
             i < lines.length && lines[i].trim() &&
-            !/^\s*```|^#{1,3}\s|^>\s?|^---+\s*$|^\s*[-*]\s+|^\s*\d+\.\s+/.test(lines[i])
+            !/^\s*```|^#{1,3}\s|^>\s?|^---+\s*$|^\s*[-*]\s+|^\s*\d+\.\s+|^\s*<(?:p|picture|img)\b/i.test(lines[i])
           ) {
             p.push(lines[i++]);
           }
