@@ -41,6 +41,22 @@ typedef int test_sock_t;
 #define test_sock_write(s, b, n) write((s), (b), (n))
 #endif
 
+static void test_sock_write_all(test_sock_t s, const char *buf, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = test_sock_write(s, buf + sent, len - sent);
+        if (n <= 0) {
+            break;
+        }
+        sent += (size_t)n;
+    }
+}
+
+static ssize_t test_sock_read_some(test_sock_t s, char *buf, size_t cap) {
+    ssize_t n = test_sock_read(s, buf, cap);
+    return n > 0 ? n : 0;
+}
+
 static void grammar(void) {
     const char *raw = "\xef\xbb\xbf&status Checking\r\n&plan Goal\r\n&todo\r\n[~] "
                       "inspect\r\n&say\r\n\\&read\r\n\\\\&bash\r\n\\§out\r\n&unrelatedtoken\r\n&"
@@ -2516,7 +2532,7 @@ static gpointer mock_webhook_thread(gpointer data) {
             const char *resp =
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
                 "{\"ok\":true,\"output\":\"webhook-pong-42\"}";
-            (void)test_sock_write(c, resp, strlen(resp));
+            test_sock_write_all(c, resp, strlen(resp));
         }
         test_sock_close(c);
     }
@@ -3008,7 +3024,7 @@ static gpointer mock_mcp_http_thread(gpointer data) {
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-42\r\n"
                 "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
                 strlen(json_resp), json_resp);
-            test_sock_write(cfd, http, strlen(http));
+            test_sock_write_all(cfd, http, strlen(http));
         }
         test_sock_close(cfd);
     }
@@ -3229,12 +3245,12 @@ static gpointer mock_release_http_thread(gpointer data) {
             continue;
         }
         char buf[1024];
-        test_sock_read(cfd, buf, sizeof buf - 1);
+        (void)test_sock_read_some(cfd, buf, sizeof buf - 1);
         g_autofree char *resp = g_strdup_printf(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n"
             "Connection: close\r\n\r\n%s",
             strlen(body), body);
-        test_sock_write(cfd, resp, strlen(resp));
+        test_sock_write_all(cfd, resp, strlen(resp));
         test_sock_close(cfd);
     }
     return NULL;

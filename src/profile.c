@@ -541,8 +541,10 @@ bool profile_set_pack_enabled(ProtocolProfile *p, const char *pack_name, bool en
             if (!c->custom && (c->pack & pk->builtin_bit)) {
                 if (g_str_equal(c->name, "end")) {
                     c->enabled = true;
-                } else if (g_str_equal(c->name, "patch") && enabled) {
-                    // Keep patch off by default when toggling fs on; user can enable explicitly.
+                } else if ((g_str_equal(c->name, "patch") || g_str_equal(c->name, "report")) &&
+                           enabled) {
+                    // Keep patch off by default when toggling fs on; &report is subagents-only
+                    // (depth >= 1 always enables it explicitly in make_subagent_profile).
                     c->enabled = false;
                 } else {
                     c->enabled = enabled;

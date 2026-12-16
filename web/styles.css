@@ -2048,6 +2048,8 @@ details.act-cmd > summary.act-cmd-head:hover { background: var(--surface-hover);
 }
 .cmd-chip:hover { color: var(--text); background: var(--raised); }
 .cmd-chip.off { color: var(--text-quiet); text-decoration: line-through; opacity: 0.5; }
+.cmd-chip.subagent-only { border: 1px dashed var(--hairline-strong); color: var(--accent); cursor: help; }
+.cmd-chip.subagent-only.off { color: var(--text-quiet); }
 
 .pack-card-foot {
   display: flex;

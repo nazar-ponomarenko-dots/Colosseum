@@ -57,7 +57,14 @@ def exercise(exe, root, env):
         os.write(master, f'\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m'.encode())
 
     def escape():
-        while select.select([master], [], [], .03)[0]:
+        if b'\x1b[?2026l' not in pending:
+            while select.select([master], [], [], .05)[0]:
+                chunk = os.read(master, 65536)
+                received.extend(chunk)
+                pending.extend(chunk)
+                if b'\x1b[?2026l' in pending:
+                    break
+        while select.select([master], [], [], .04)[0]:
             received.extend(os.read(master, 65536))
         pending.clear()
         os.write(master, b'\x1b')
@@ -142,9 +149,15 @@ def exercise(exe, root, env):
         pathlib.Path(env['XDG_CONFIG_HOME'], 'colosseum/config.ini').unlink()
         os.write(master, b'/providers\r')
         until('SecondProv')
+        until('\x1b[?2026l')
+        pending.clear()
         os.write(master, b'dy')  # delete SecondProv
         until('TestProv')
+        until('\x1b[?2026l')
+        pending.clear()
         os.write(master, b'dy')  # delete TestProv
+        until('Add new provider')
+        until('\x1b[?2026l')
         escape()
 
         # 6. Test @file mention autocomplete & large paste collapsing
@@ -381,6 +394,7 @@ def animated_modals(exe, root, env):
             ('/plan\r', 'Plan'),
             ('/todo\r', 'Todo'),
             ('/diff\r', 'Workspace changes'),
+            ('/help\r', 'Help · Controls'),
         ):
             os.write(master, cmd.encode())
             until(marker)
@@ -676,12 +690,14 @@ def thoughts_and_pasted_yellow(exe, root, env):
         until('Проверяю архитектуру')
         until('ФИНАЛ_МЫСЛЕЙ_ОК')
         assert b'\xef\xbf\xbd' not in pending  # no broken UTF-8 replacement char
-        # Close notice cleanly (clear pending so we wait for the post-Esc frame!)
+        # Close notice cleanly (wait for end-of-frame so \x1b never races an in-flight frame!)
+        until('\x1b[?2026l')
         pending.clear()
         os.write(master, b'\x1b')
         until('\x1b[?2026l')
         os.write(master, b'/thinking\r')
         until('Thoughts display hidden')
+        until('\x1b[?2026l')
         pending.clear()
         os.write(master, b'\x1b')
         until('\x1b[?2026l')
@@ -982,8 +998,11 @@ def keyboard_only_workflow(exe, root, env):
         until('Add new provider')
         os.write(master, b'd')
         until('Delete provider')
+        until('\x1b[?2026l')
+        pending.clear()
         os.write(master, b'\r')  # confirm delete via Enter!
         until('Add new provider')
+        until('\x1b[?2026l')
         pending.clear()
         os.write(master, b'\x1b')
         until('\x1b[?2026l')
@@ -1094,6 +1113,8 @@ def subagent_ui_and_compact_expand(exe, root, env):
         pending.clear()
         os.write(master, b'\x7f')
         until('Subagents (1)')
+        until('\x1b[?2026l')
+        pending.clear()
         os.write(master, b'\x1b')
         until('\x1b[?2026l')
 
@@ -1126,6 +1147,8 @@ def subagent_ui_and_compact_expand(exe, root, env):
         os.write(master, b'/subagents\r')
         until('Subagents (1)')
         until('freed')
+        until('\x1b[?2026l')
+        pending.clear()
         os.write(master, b'\x1b')
         until('\x1b[?2026l')
         os.write(master, b'\x11')

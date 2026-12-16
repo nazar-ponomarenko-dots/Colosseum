@@ -415,6 +415,7 @@ static void json_add_packs_array(JsonBuilder *b, const ProtocolProfile *prof) {
             if (!match) {
                 continue;
             }
+            bool subagent_only = (!c->custom && g_str_equal(c->name, "report"));
             json_builder_begin_object(b);
             json_builder_set_member_name(b, "name");
             json_builder_add_string_value(b, c->name);
@@ -423,7 +424,9 @@ static void json_add_packs_array(JsonBuilder *b, const ProtocolProfile *prof) {
             json_builder_set_member_name(b, "description");
             json_builder_add_string_value(b, c->description ? c->description : "");
             json_builder_set_member_name(b, "enabled");
-            json_builder_add_boolean_value(b, c->enabled);
+            json_builder_add_boolean_value(b, subagent_only ? pk->enabled : c->enabled);
+            json_builder_set_member_name(b, "subagent_only");
+            json_builder_add_boolean_value(b, subagent_only);
             json_builder_set_member_name(b, "takes_header");
             json_builder_add_boolean_value(b, c->takes_header);
             json_builder_set_member_name(b, "takes_body");
@@ -2369,7 +2372,12 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
                 return;
             }
             if (cmd_name && *cmd_name) {
-                profile_set_command_enabled(srv->prof, cmd_name, want_en);
+                if (g_str_equal(cmd_name, "report")) {
+                    // &report is automatically enabled for subagents (depth >= 1) and intentionally
+                    // kept off for the depth-0 main agent (which replies with &say).
+                } else {
+                    profile_set_command_enabled(srv->prof, cmd_name, want_en);
+                }
             } else {
                 bool next_en = has_en ? want_en : !pk->enabled;
                 profile_set_pack_enabled(srv->prof, pk->name, next_en);

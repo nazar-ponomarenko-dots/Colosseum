@@ -2170,9 +2170,15 @@
         <p class="pack-desc">${esc(pk.description || "No description")}</p>
         <div class="cmd-chips">
           ${(pk.commands || [])
-            .map(
-              (c) => `<button type="button" class="cmd-chip ${c.enabled ? "" : "off"}" data-pack="${esc(pk.name)}" data-cmd="${esc(c.name)}" title="${esc(c.signature)} — ${esc(c.description)}${c.custom ? ` [${c.handler}]` : ""}">&amp;${esc(c.name)}${c.custom ? `·${esc(c.handler)}` : ""}</button>`
-            )
+            .map((c) => {
+              const isSubOnly = !!c.subagent_only;
+              const cls = `cmd-chip ${c.enabled ? "" : "off"}${isSubOnly ? " subagent-only" : ""}`;
+              const tip = isSubOnly
+                ? `${c.signature} — Always enabled for subagents (depth ≥ 1); main agent replies with &say.`
+                : `${c.signature} — ${c.description}${c.custom ? ` [${c.handler}]` : ""}`;
+              const suffix = isSubOnly ? "·subagents" : c.custom ? `·${c.handler}` : "";
+              return `<button type="button" class="${cls}" data-pack="${esc(pk.name)}" data-cmd="${esc(c.name)}" ${isSubOnly ? 'data-subagent-only="1"' : ""} title="${esc(tip)}">&amp;${esc(c.name)}${esc(suffix)}</button>`;
+            })
             .join("")}
         </div>
         ${
@@ -2212,6 +2218,10 @@
 
     document.querySelectorAll(".cmd-chip").forEach((btn) => {
       btn.addEventListener("click", async () => {
+        if (btn.dataset.subagentOnly === "1") {
+          toast("&report is always enabled for subagents (depth ≥ 1); the main agent uses &say.");
+          return;
+        }
         const nextEn = btn.classList.contains("off");
         try {
           await api(`/api/packs/${encodeURIComponent(btn.dataset.pack)}`, {
