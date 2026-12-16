@@ -830,5 +830,5 @@ bool theme_save(int index, GError **error) {
         return false;
     }
     g_autofree char *file = g_build_filename(dir, "theme", NULL);
-    return g_file_set_contents_full(file, t->id, -1, G_FILE_SET_CONTENTS_CONSISTENT, 0600, error);
+    return g_file_set_contents_full(file, t->name, -1, G_FILE_SET_CONTENTS_CONSISTENT, 0600, error);
 }
