@@ -1,0 +1,13 @@
+﻿{
+  "name": "Midnight Amber",
+  "id": "midnight-amber",
+  "base": "vesper",
+  "is_light": false,
+  "colors": {
+    "ink": "#0d0d0f", "panel": "#141418", "raised": "#1c1c22", "border": "#2a2a33",
+    "muted": "#7d7d8a", "text": "#f4f2ee", "accent": "#f5b062", "added": "#6ee7b7",
+    "removed": "#f87171", "comment": "#6e6e7d", "keyword": "#f5b062", "function": "#fcd34d",
+    "string": "#6ee7b7", "number": "#c4b5fd", "type": "#93c5fd", "heading": "#f5b062",
+    "link": "#7dd3fc", "code": "#6ee7b7", "emphasis": "#fbbf24"
+  }
+}

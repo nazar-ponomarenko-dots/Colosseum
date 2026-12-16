@@ -290,25 +290,21 @@ jobs:
           # 1. Portable self-contained ZIP
           (cd dist && zip -r "colosseum-${TAG}-${TARGET}.zip" "colosseum-${TAG}-${TARGET}")
 
-          # 2. Native Vesper-Themed Windows Setup Installer (.exe, zero external DLLs)
+          # 2. Lightweight Online Windows Setup Installer (.exe, ~250 KB, zero external DLLs)
           VER="${TAG#v}"
           mkdir -p build/installer
           windres packaging/windows/installer/installer.rc -O coff -o build/installer/installer.res
           gcc -O2 -Wall -Wextra -municode -mwindows -DAPP_VERSION_RAW="${VER}" \
             packaging/windows/installer/installer.c build/installer/installer.res \
-            -o build/installer/colosseum-installer-stub.exe \
+            -o "dist/colosseum-${TAG}-${TARGET}-setup.exe" \
             -Wl,-Bstatic -lz -Wl,-Bdynamic \
-            -lgdiplus -ldwmapi -lcomctl32 -lole32 -lshell32 -luuid -ladvapi32 -lgdi32 -luser32
-          # Verify installer stub has zero MSYS2 DLL dependencies
-          if ldd build/installer/colosseum-installer-stub.exe | grep -qi '/ucrt64/'; then
-            echo "Installer stub unexpectedly depends on MSYS2 DLLs!"
-            ldd build/installer/colosseum-installer-stub.exe
+            -lwinhttp -lbcrypt -lgdiplus -ldwmapi -lcomctl32 -lole32 -lshell32 -luuid -ladvapi32 -lgdi32 -luser32
+          # Verify installer has zero MSYS2 DLL dependencies
+          if ldd "dist/colosseum-${TAG}-${TARGET}-setup.exe" | grep -qi '/ucrt64/'; then
+            echo "Installer unexpectedly depends on MSYS2 DLLs!"
+            ldd "dist/colosseum-${TAG}-${TARGET}-setup.exe"
             exit 1
           fi
-          # Assemble self-extracting setup.exe = [stub] + [portable zip] + [24-byte COLOSFX1 footer]
-          ./build/installer/colosseum-installer-stub.exe --pack-sfx \
-            "dist/colosseum-${TAG}-${TARGET}.zip" \
-            "dist/colosseum-${TAG}-${TARGET}-setup.exe"
           ls -lh "dist/colosseum-${TAG}-${TARGET}.zip" "dist/colosseum-${TAG}-${TARGET}-setup.exe"
 
       - name: Upload release archive artifact

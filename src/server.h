@@ -10,9 +10,12 @@ typedef struct {
     int port;                // default 4096 (0 = ephemeral OS port)
     bool api_only;           // true = headless backend API only (no Web UI)
     bool open_browser;       // true = auto-open default browser on startup
-    const char *auth_token;  // optional Bearer token (NULL = unauthenticated localhost)
+    const char *auth_token;  // optional Bearer / X-API-Key token (NULL = unauthenticated localhost)
     const char *cors_origin; // optional CORS origin (default "*" if set or localhost)
     const char *web_dir;     // optional disk dir override for hot-reloading web UI
+    int wake_interval_sec;   // optional periodic autonomous wakeup interval (0 = persona default/off)
+    const char *wake_prompt; // optional periodic wakeup prompt
+    bool enable_scheduler;   // true = run autonomous timers + Lua watchers + periodic wakeups
 } ColoServerConfig;
 
 typedef struct ColoServer ColoServer;
@@ -33,6 +36,10 @@ int colo_server_run(ColoServer *srv);
 
 // Cooperatively stop the server and wake all SSE / pending tool-call waiters.
 void colo_server_stop(ColoServer *srv);
+
+// Inject an external/stdin/daemon event into the running server (wakes agent if idle or steers if busy).
+bool colo_server_trigger_event(ColoServer *srv, const char *source, const char *message,
+                               bool *queued_out);
 
 void colo_server_free(ColoServer *srv);
 

@@ -386,6 +386,13 @@ ColoConfig *config_load(void) {
     cfg->use_primer = true;
     cfg->auto_title = true;
     cfg->disabled_packs = g_strdup("");
+    cfg->agent_mode = g_strdup("agent-coding");
+    cfg->agent_name = g_strdup("");
+    cfg->agent_role = g_strdup("");
+    cfg->system_prompt = g_strdup("");
+    cfg->replace_system_prompt = false;
+    cfg->disabled_commands = g_strdup("");
+    cfg->enabled_commands = g_strdup("");
     cfg->recent_models = g_ptr_array_new_with_free_func(g_free);
     cfg->providers = g_ptr_array_new_with_free_func(provider_free);
     cfg->active_provider = g_strdup("");
@@ -545,6 +552,32 @@ ColoConfig *config_load(void) {
         if (dp) {
             config_set_disabled_packs(cfg, dp);
         }
+        g_autofree char *am = g_key_file_get_string(kf, "protocol", "mode", NULL);
+        if (am && *am) {
+            config_set_agent_mode(cfg, am);
+        }
+        g_autofree char *an = g_key_file_get_string(kf, "protocol", "agent_name", NULL);
+        g_autofree char *ar = g_key_file_get_string(kf, "protocol", "agent_role", NULL);
+        if (an || ar) {
+            config_set_agent_identity(cfg, an, ar);
+        }
+        g_autofree char *sp = g_key_file_get_string(kf, "protocol", "system_prompt", NULL);
+        bool rp = g_key_file_get_boolean(kf, "protocol", "replace_prompt", &err);
+        if (err) {
+            rp = false;
+            g_clear_error(&err);
+        }
+        if (sp || rp) {
+            config_set_system_prompt(cfg, sp ? sp : "", rp);
+        }
+        g_autofree char *dc = g_key_file_get_string(kf, "protocol", "disabled_commands", NULL);
+        if (dc) {
+            config_set_disabled_commands(cfg, dc);
+        }
+        g_autofree char *ec = g_key_file_get_string(kf, "protocol", "enabled_commands", NULL);
+        if (ec) {
+            config_set_enabled_commands(cfg, ec);
+        }
     }
 
     // Environment overrides if config values are empty.
@@ -672,6 +705,27 @@ bool config_save(const ColoConfig *cfg, GError **err) {
     if (cfg->disabled_packs && *cfg->disabled_packs) {
         g_key_file_set_string(kf, "protocol", "disabled_packs", cfg->disabled_packs);
     }
+    if (cfg->agent_mode && *cfg->agent_mode && !g_str_equal(cfg->agent_mode, "agent-coding")) {
+        g_key_file_set_string(kf, "protocol", "mode", cfg->agent_mode);
+    }
+    if (cfg->agent_name && *cfg->agent_name) {
+        g_key_file_set_string(kf, "protocol", "agent_name", cfg->agent_name);
+    }
+    if (cfg->agent_role && *cfg->agent_role) {
+        g_key_file_set_string(kf, "protocol", "agent_role", cfg->agent_role);
+    }
+    if (cfg->system_prompt && *cfg->system_prompt) {
+        g_key_file_set_string(kf, "protocol", "system_prompt", cfg->system_prompt);
+    }
+    if (cfg->replace_system_prompt) {
+        g_key_file_set_boolean(kf, "protocol", "replace_prompt", TRUE);
+    }
+    if (cfg->disabled_commands && *cfg->disabled_commands) {
+        g_key_file_set_string(kf, "protocol", "disabled_commands", cfg->disabled_commands);
+    }
+    if (cfg->enabled_commands && *cfg->enabled_commands) {
+        g_key_file_set_string(kf, "protocol", "enabled_commands", cfg->enabled_commands);
+    }
 
     for (guint i = 0; cfg->providers && i < cfg->providers->len; i++) {
         ProviderConfig *p = cfg->providers->pdata[i];
@@ -764,6 +818,12 @@ void config_free(ColoConfig *cfg) {
     g_free(cfg->gladius_account);
     g_free(cfg->effort);
     g_free(cfg->disabled_packs);
+    g_free(cfg->agent_mode);
+    g_free(cfg->agent_name);
+    g_free(cfg->agent_role);
+    g_free(cfg->system_prompt);
+    g_free(cfg->disabled_commands);
+    g_free(cfg->enabled_commands);
     g_free(cfg->active_provider);
     if (cfg->recent_models) {
         g_ptr_array_unref(cfg->recent_models);
@@ -1124,6 +1184,71 @@ void config_set_pack_disabled(ColoConfig *cfg, const char *pack_name, bool disab
     }
     g_free(cfg->disabled_packs);
     cfg->disabled_packs = g_string_free(g_steal_pointer(&next), false);
+}
+
+void config_set_agent_mode(ColoConfig *cfg, const char *mode) {
+    if (!cfg) {
+        return;
+    }
+    g_free(cfg->agent_mode);
+    g_autofree char *s = g_strstrip(g_strdup(mode ? mode : ""));
+    cfg->agent_mode = g_strdup(*s ? s : "agent-coding");
+}
+
+void config_set_agent_identity(ColoConfig *cfg, const char *name, const char *role) {
+    if (!cfg) {
+        return;
+    }
+    if (name) {
+        g_free(cfg->agent_name);
+        cfg->agent_name = g_strstrip(g_strdup(name));
+    }
+    if (role) {
+        g_free(cfg->agent_role);
+        cfg->agent_role = g_strstrip(g_strdup(role));
+    }
+}
+
+void config_set_system_prompt(ColoConfig *cfg, const char *prompt, bool replace) {
+    if (!cfg) {
+        return;
+    }
+    if (prompt) {
+        g_free(cfg->system_prompt);
+        cfg->system_prompt = g_strdup(prompt);
+    }
+    cfg->replace_system_prompt = replace;
+}
+
+static char *normalize_csv_list(const char *csv) {
+    g_autoptr(GString) norm = g_string_new(NULL);
+    if (csv && *csv) {
+        g_auto(GStrv) parts = g_strsplit(csv, ",", -1);
+        for (char **p = parts; *p; p++) {
+            char *s = g_strstrip(*p);
+            if (!*s) {
+                continue;
+            }
+            g_string_append_printf(norm, "%s%s", norm->len ? "," : "", s);
+        }
+    }
+    return g_string_free(g_steal_pointer(&norm), false);
+}
+
+void config_set_disabled_commands(ColoConfig *cfg, const char *csv) {
+    if (!cfg) {
+        return;
+    }
+    g_free(cfg->disabled_commands);
+    cfg->disabled_commands = normalize_csv_list(csv);
+}
+
+void config_set_enabled_commands(ColoConfig *cfg, const char *csv) {
+    if (!cfg) {
+        return;
+    }
+    g_free(cfg->enabled_commands);
+    cfg->enabled_commands = normalize_csv_list(csv);
 }
 
 void config_set_gladius_bin(ColoConfig *cfg, const char *bin) {

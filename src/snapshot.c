@@ -103,12 +103,16 @@ UndoEntry *undo_capture_file(const char *root_path, int user_turn, const char *a
     if (!S_ISREG(st.st_mode) || st.st_size > UNDO_MAX_FILE_BYTES) {
         return NULL;
     }
-    g_autofree char *dir =
-        g_strdup_printf("%s/.colosseum/undo/turn-%d", root_path, MAX(0, user_turn));
+    g_autofree char *ws_hash =
+        g_compute_checksum_for_string(G_CHECKSUM_SHA256, root_path ? root_path : ".", -1);
+    g_autofree char *ws_tag = g_strndup(ws_hash, 16);
+    g_autofree char *turn_dir = g_strdup_printf("turn-%d", MAX(0, user_turn));
+    g_autofree char *dir = g_build_filename(g_get_user_state_dir(), "colosseum", "undo", ws_tag,
+                                            turn_dir, NULL);
     if (g_mkdir_with_parents(dir, 0700) < 0) {
         return NULL;
     }
-    g_autofree char *bak = g_strdup_printf("%s/%d.bak", dir, seq);
+    g_autofree char *bak = g_strdup_printf("%s%c%d.bak", dir, G_DIR_SEPARATOR, seq);
     if (!copy_file_exact(abs_path, bak)) {
         return NULL;
     }

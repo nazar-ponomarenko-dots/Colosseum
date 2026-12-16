@@ -55,8 +55,12 @@ static const BuiltinCmd builtins[] = {
      "(in progress, max one), or [x] (done) — no - or * bullets.",
      CMD_GROUP_TODO, PACK_CORE, "core", false, true},
     {"say", "&say",
-     "Message to the user (full GFM Markdown supported). Optional during tool turns (place before "
-     "action commands if used); required in the final turn when finishing with no action commands.",
+     "Mid-task message to the user while continuing work (full GFM Markdown). Does NOT end your "
+     "turn — pair with action commands. Never use &say to finish; use &final for the final reply.",
+     CMD_GROUP_SAY, PACK_CORE, "core", false, true},
+    {"final", "&final",
+     "Final answer / report to the user (full GFM Markdown) that ENDS your turn. Use only once "
+     "the entire user request is complete (with no action commands), followed by &end.",
      CMD_GROUP_SAY, PACK_CORE, "core", false, true},
     {"read", "&read <path>[:<from>-<to>]", "Read a file with line numbers, or list a directory.",
      CMD_GROUP_ACTION, PACK_FS, "fs", true, false},
@@ -85,13 +89,12 @@ static const BuiltinCmd builtins[] = {
      PACK_FS, "fs", true, false},
     {"bash", "&bash <timeout-sec> [cwd=<dir>] [n=<lines>]",
      "Body: shell script. No TTY/stdin; cd does not persist (use cwd=). n= caps returned lines "
-     "(default 200, max 500; overflow spills to .colosseum/out/). Timed-out non-sleep commands move "
-     "to background as job<N>.",
+     "(default 200, max 500; overflow spills to an OS temp log path). Timed-out non-sleep commands "
+     "move to background as job<N>.",
      CMD_GROUP_ACTION, PACK_EXEC, "exec", true, true},
     {"bg", "&bg <name> [ready=\"<substring>\"] [wait=<sec>]",
      "Body: script. Start background process and return immediately (or wait up to wait=30s until "
-     "ready= appears in log). Log saved to .colosseum/run/<name>.log; read with &bglog, stop with "
-     "&bgkill.",
+     "ready= appears in log). Read output with &bglog, stop with &bgkill.",
      CMD_GROUP_ACTION, PACK_EXEC, "exec", true, true},
     {"bglog", "&bglog <name> [n=50] [new]",
      "Read last n lines (1-200) of a background job log. Pass new to show only output written "
@@ -160,6 +163,18 @@ static const BuiltinCmd builtins[] = {
      CMD_GROUP_END, PACK_CORE, "core", false, false},
 };
 
+static void addon_skill_free(gpointer data) {
+    AddonSkill *sk = data;
+    if (!sk) {
+        return;
+    }
+    g_free(sk->name);
+    g_free(sk->summary);
+    g_free(sk->body);
+    g_free(sk->pack_name);
+    g_free(sk);
+}
+
 static void pack_info_free(gpointer data) {
     PackInfo *pk = data;
     if (!pk) {
@@ -169,6 +184,13 @@ static void pack_info_free(gpointer data) {
     g_free(pk->description);
     g_free(pk->instructions);
     g_free(pk->source_path);
+    g_free(pk->agent_name);
+    g_free(pk->role_description);
+    g_free(pk->system_prompt);
+    g_free(pk->preset_packs);
+    g_free(pk->preset_enable);
+    g_free(pk->preset_disable);
+    g_free(pk->wake_prompt);
     g_free(pk);
 }
 
@@ -223,6 +245,8 @@ const char *profile_handler_name(CustomCommandHandler kind) {
         return "external";
     case CMD_HANDLER_LUA:
         return "lua";
+    case CMD_HANDLER_EVENT:
+        return "event";
     default:
         return "builtin";
     }
@@ -270,10 +294,14 @@ static void refresh_builtin_pack_states(ProtocolProfile *p) {
 
 static ProtocolProfile *alloc_base(const char *name, const char *role) {
     ProtocolProfile *p = g_new0(ProtocolProfile, 1);
+    p->active_mode = g_strdup("agent-coding");
     p->agent_name = g_strdup(name && *name ? name : "Colosseum");
     p->role_description = g_strdup(role && *role ? role : "a coding agent harness");
+    p->custom_system_prompt = g_strdup("");
+    p->replace_system_prompt = false;
     p->commands = g_ptr_array_new_with_free_func(cmd_free);
     p->packs = g_ptr_array_new_with_free_func(pack_info_free);
+    p->addon_skills = g_ptr_array_new_with_free_func(addon_skill_free);
     for (size_t i = 0; i < G_N_ELEMENTS(builtin_packs); i++) {
         PackInfo *pk = g_new0(PackInfo, 1);
         pk->name = g_strdup(builtin_packs[i].name);
@@ -314,6 +342,9 @@ static void sync_flags(ProtocolProfile *p) {
     }
     if (!p->enable_say) {
         p->require_final_say = false;
+    }
+    if ((c = find_mut(p, "final"))) {
+        c->enabled = p->enable_say && p->require_final_say;
     }
     if ((c = find_mut(p, "plan"))) {
         c->enabled = p->enable_plan;
@@ -379,7 +410,8 @@ ProtocolProfile *profile_new_local(void) {
     p->parse_mode = PARSE_STRICT;
     p->end_required = false;
     p->warn_trailing = false;
-    const char *local_cmds[] = {"thoughts", "status", "plan", "todo", "say", "read", "ask", "end"};
+    const char *local_cmds[] = {"thoughts", "status", "plan", "todo", "say",
+                                "final",    "read",   "ask",  "end"};
     for (size_t i = 0; i < G_N_ELEMENTS(local_cmds); i++) {
         CommandSpec *c = find_mut(p, local_cmds[i]);
         if (c) {
@@ -392,6 +424,8 @@ ProtocolProfile *profile_new_local(void) {
 
 ProtocolProfile *profile_new_minimal(const char *agent_name, const char *role_description) {
     ProtocolProfile *p = alloc_base(agent_name, role_description ? role_description : "an AI agent");
+    g_free(p->active_mode);
+    p->active_mode = g_strdup("custom");
     p->thoughts = THOUGHTS_OFF;
     p->enable_status = false;
     p->enable_say = false;
@@ -413,8 +447,12 @@ ProtocolProfile *profile_clone(const ProtocolProfile *src) {
         return profile_new_default();
     }
     ProtocolProfile *p = g_new0(ProtocolProfile, 1);
+    p->active_mode = g_strdup(src->active_mode ? src->active_mode : "agent-coding");
+    p->plain_chat = src->plain_chat;
     p->agent_name = g_strdup(src->agent_name ? src->agent_name : "Colosseum");
     p->role_description = g_strdup(src->role_description ? src->role_description : "a coding agent harness");
+    p->custom_system_prompt = g_strdup(src->custom_system_prompt ? src->custom_system_prompt : "");
+    p->replace_system_prompt = src->replace_system_prompt;
     p->thoughts = src->thoughts;
     p->enable_status = src->enable_status;
     p->enable_say = src->enable_say;
@@ -438,7 +476,31 @@ ProtocolProfile *profile_clone(const ProtocolProfile *src) {
         dp->builtin_bit = sp->builtin_bit;
         dp->builtin = sp->builtin;
         dp->enabled = sp->enabled;
+        dp->is_persona = sp->is_persona;
+        dp->agent_name = g_strdup(sp->agent_name);
+        dp->role_description = g_strdup(sp->role_description);
+        dp->system_prompt = g_strdup(sp->system_prompt);
+        dp->replace_system_prompt = sp->replace_system_prompt;
+        dp->has_scratch_override = sp->has_scratch_override;
+        dp->scratch_enabled = sp->scratch_enabled;
+        dp->preset_packs = g_strdup(sp->preset_packs);
+        dp->preset_enable = g_strdup(sp->preset_enable);
+        dp->preset_disable = g_strdup(sp->preset_disable);
+        dp->wake_interval_sec = sp->wake_interval_sec;
+        dp->wake_prompt = g_strdup(sp->wake_prompt);
+        dp->has_watcher = sp->has_watcher;
+        dp->watch_interval_sec = sp->watch_interval_sec;
         g_ptr_array_add(p->packs, dp);
+    }
+    p->addon_skills = g_ptr_array_new_with_free_func(addon_skill_free);
+    for (guint i = 0; src->addon_skills && i < src->addon_skills->len; i++) {
+        const AddonSkill *sk = src->addon_skills->pdata[i];
+        AddonSkill *dk = g_new0(AddonSkill, 1);
+        dk->name = g_strdup(sk->name);
+        dk->summary = g_strdup(sk->summary);
+        dk->body = g_strdup(sk->body);
+        dk->pack_name = g_strdup(sk->pack_name);
+        g_ptr_array_add(p->addon_skills, dk);
     }
     p->commands = g_ptr_array_new_with_free_func(cmd_free);
     for (guint i = 0; src->commands && i < src->commands->len; i++) {
@@ -466,18 +528,26 @@ void profile_free(ProtocolProfile *p) {
     if (!p) {
         return;
     }
+    g_free(p->active_mode);
     g_free(p->agent_name);
     g_free(p->role_description);
+    g_free(p->custom_system_prompt);
     if (p->commands) {
         g_ptr_array_unref(p->commands);
     }
     if (p->packs) {
         g_ptr_array_unref(p->packs);
     }
+    if (p->addon_skills) {
+        g_ptr_array_unref(p->addon_skills);
+    }
     g_free(p);
 }
 
 void profile_set_identity(ProtocolProfile *p, const char *name, const char *role) {
+    if (!p) {
+        return;
+    }
     if (name && *name) {
         g_free(p->agent_name);
         p->agent_name = g_strdup(name);
@@ -486,6 +556,141 @@ void profile_set_identity(ProtocolProfile *p, const char *name, const char *role
         g_free(p->role_description);
         p->role_description = g_strdup(role);
     }
+}
+
+void profile_set_system_prompt(ProtocolProfile *p, const char *prompt, bool replace) {
+    if (!p) {
+        return;
+    }
+    if (prompt) {
+        g_free(p->custom_system_prompt);
+        p->custom_system_prompt = g_strdup(prompt);
+    }
+    p->replace_system_prompt = replace;
+}
+
+static void apply_command_csv(ProtocolProfile *p, const char *csv, bool enabled) {
+    if (!p || !csv || !*csv) {
+        return;
+    }
+    g_auto(GStrv) parts = g_strsplit(csv, ",", -1);
+    for (char **it = parts; *it; it++) {
+        char *s = g_strstrip(*it);
+        if (*s) {
+            profile_set_command_enabled(p, s, enabled);
+        }
+    }
+}
+
+bool profile_set_mode(ProtocolProfile *p, const char *mode_name) {
+    if (!p || !mode_name || !*mode_name) {
+        return false;
+    }
+    g_autofree char *mode = g_strstrip(g_strdup(mode_name));
+    if (g_ascii_strcasecmp(mode, "agent-coding") == 0 ||
+        g_ascii_strcasecmp(mode, "coding") == 0 ||
+        g_ascii_strcasecmp(mode, "default") == 0) {
+        // Disable any active persona addons and restore standard Agent Coding defaults.
+        for (guint i = 0; p->packs && i < p->packs->len; i++) {
+            PackInfo *pk = p->packs->pdata[i];
+            if (!pk->builtin && pk->is_persona) {
+                profile_set_pack_enabled(p, pk->name, false);
+            }
+        }
+        g_free(p->active_mode);
+        p->active_mode = g_strdup("agent-coding");
+        p->plain_chat = false;
+        profile_set_identity(p, "Colosseum", "a coding agent harness");
+        profile_set_system_prompt(p, "", false);
+        p->enable_status = true;
+        p->enable_say = true;
+        p->require_final_say = true;
+        p->enable_plan = true;
+        p->enable_todo = true;
+        p->enable_ask = true;
+        p->enable_scratch = true;
+        p->vision = VISION_NATIVE;
+        profile_set_packs(p, PACK_ALL);
+        profile_set_command_enabled(p, "patch", true);
+        profile_set_command_enabled(p, "report", false);
+        return true;
+    }
+    if (g_ascii_strcasecmp(mode, "chat") == 0 || g_ascii_strcasecmp(mode, "plain-chat") == 0 ||
+        g_ascii_strcasecmp(mode, "plain") == 0) {
+        // Pure LLM chat mode: zero &-protocol, zero packs, verbatim user system prompt.
+        for (guint i = 0; p->packs && i < p->packs->len; i++) {
+            PackInfo *pk = p->packs->pdata[i];
+            if (!pk->builtin) {
+                profile_set_pack_enabled(p, pk->name, false);
+            }
+        }
+        g_free(p->active_mode);
+        p->active_mode = g_strdup("chat");
+        p->plain_chat = true;
+        p->enable_scratch = false;
+        profile_set_packs(p, 0);
+        return true;
+    }
+    if (g_ascii_strcasecmp(mode, "custom") == 0) {
+        for (guint i = 0; p->packs && i < p->packs->len; i++) {
+            PackInfo *pk = p->packs->pdata[i];
+            if (!pk->builtin && pk->is_persona) {
+                profile_set_pack_enabled(p, pk->name, false);
+            }
+        }
+        g_free(p->active_mode);
+        p->active_mode = g_strdup("custom");
+        p->plain_chat = false;
+        return true;
+    }
+
+    PackInfo *target = profile_find_pack(p, mode);
+    if (!target || target->builtin) {
+        return false;
+    }
+
+    // Disable all other persona packs so only the active persona governs settings.
+    for (guint i = 0; p->packs && i < p->packs->len; i++) {
+        PackInfo *pk = p->packs->pdata[i];
+        if (!pk->builtin && pk->is_persona && pk != target) {
+            profile_set_pack_enabled(p, pk->name, false);
+        }
+    }
+
+    g_free(p->active_mode);
+    p->active_mode = g_strdup(target->name);
+    p->plain_chat = false;
+
+    // Apply persona identity & system prompt.
+    if (target->agent_name && *target->agent_name) {
+        profile_set_identity(p, target->agent_name, NULL);
+    }
+    if (target->role_description && *target->role_description) {
+        profile_set_identity(p, NULL, target->role_description);
+    }
+    if (target->system_prompt && *target->system_prompt) {
+        profile_set_system_prompt(p, target->system_prompt, target->replace_system_prompt);
+    } else if (target->replace_system_prompt) {
+        p->replace_system_prompt = true;
+    }
+    if (target->has_scratch_override) {
+        p->enable_scratch = target->scratch_enabled;
+    } else if (target->is_persona) {
+        p->enable_scratch = false;
+    }
+
+    // Apply persona built-in pack preset if declared.
+    if (target->preset_packs) {
+        bool ok = true;
+        unsigned mask = profile_parse_pack_list(target->preset_packs, &ok);
+        profile_set_packs(p, mask);
+        profile_set_command_enabled(p, "report", false);
+    }
+    // Apply command-level disables before enables so explicit enables win (e.g. exec off + timer,wait on).
+    apply_command_csv(p, target->preset_disable, false);
+    apply_command_csv(p, target->preset_enable, true);
+    profile_set_pack_enabled(p, target->name, true);
+    return true;
 }
 
 void profile_set_packs(ProtocolProfile *p, unsigned pack_mask) {
@@ -577,6 +782,11 @@ bool profile_set_command_enabled(ProtocolProfile *p, const char *name, bool enab
         if (!enabled) {
             p->require_final_say = false;
         }
+    } else if (g_str_equal(name, "final")) {
+        p->require_final_say = enabled;
+        if (enabled) {
+            p->enable_say = true;
+        }
     } else if (g_str_equal(name, "plan")) {
         p->enable_plan = enabled;
     } else if (g_str_equal(name, "todo")) {
@@ -663,6 +873,94 @@ PackInfo *profile_upsert_custom_pack(ProtocolProfile *p, const char *name, const
     return pk;
 }
 
+void profile_set_pack_persona(PackInfo *pk, bool is_persona, const char *agent_name,
+                              const char *role_description, const char *system_prompt,
+                              bool replace_system_prompt, bool has_scratch_override,
+                              bool scratch_enabled, const char *preset_packs,
+                              const char *preset_enable, const char *preset_disable,
+                              int wake_interval_sec, const char *wake_prompt, bool has_watcher,
+                              int watch_interval_sec) {
+    if (!pk || pk->builtin) {
+        return;
+    }
+    pk->is_persona = is_persona;
+    g_free(pk->agent_name);
+    pk->agent_name = (agent_name && *agent_name) ? g_strdup(agent_name) : NULL;
+    g_free(pk->role_description);
+    pk->role_description =
+        (role_description && *role_description) ? g_strdup(role_description) : NULL;
+    g_free(pk->system_prompt);
+    pk->system_prompt = (system_prompt && *system_prompt) ? g_strdup(system_prompt) : NULL;
+    pk->replace_system_prompt = replace_system_prompt;
+    pk->has_scratch_override = has_scratch_override;
+    pk->scratch_enabled = scratch_enabled;
+    g_free(pk->preset_packs);
+    pk->preset_packs = preset_packs ? g_strdup(preset_packs) : NULL;
+    g_free(pk->preset_enable);
+    pk->preset_enable = (preset_enable && *preset_enable) ? g_strdup(preset_enable) : NULL;
+    g_free(pk->preset_disable);
+    pk->preset_disable = (preset_disable && *preset_disable) ? g_strdup(preset_disable) : NULL;
+    pk->wake_interval_sec = wake_interval_sec > 0 ? wake_interval_sec : 0;
+    g_free(pk->wake_prompt);
+    pk->wake_prompt = (wake_prompt && *wake_prompt) ? g_strdup(wake_prompt) : NULL;
+    pk->has_watcher = has_watcher;
+    pk->watch_interval_sec = watch_interval_sec > 0 ? watch_interval_sec : (has_watcher ? 30 : 0);
+}
+
+void profile_add_addon_skill(ProtocolProfile *p, const char *pack_name, const char *name,
+                             const char *summary, const char *body) {
+    if (!p || !p->addon_skills || !name || !*name || !body || !*body) {
+        return;
+    }
+    const char *pname = (pack_name && *pack_name) ? pack_name : "custom";
+    for (guint i = 0; i < p->addon_skills->len; i++) {
+        AddonSkill *ex = p->addon_skills->pdata[i];
+        if (g_str_equal(ex->name, name)) {
+            g_free(ex->summary);
+            g_free(ex->body);
+            g_free(ex->pack_name);
+            ex->summary = g_strdup(summary ? summary : "");
+            ex->body = g_strdup(body);
+            ex->pack_name = g_strdup(pname);
+            return;
+        }
+    }
+    AddonSkill *sk = g_new0(AddonSkill, 1);
+    sk->name = g_strdup(name);
+    sk->summary = g_strdup(summary ? summary : "");
+    sk->body = g_strdup(body);
+    sk->pack_name = g_strdup(pname);
+    g_ptr_array_add(p->addon_skills, sk);
+}
+
+void profile_clear_pack_skills(ProtocolProfile *p, const char *pack_name) {
+    if (!p || !p->addon_skills || !pack_name || !*pack_name) {
+        return;
+    }
+    for (gint i = (gint)p->addon_skills->len - 1; i >= 0; i--) {
+        AddonSkill *sk = p->addon_skills->pdata[i];
+        if (sk->pack_name && g_ascii_strcasecmp(sk->pack_name, pack_name) == 0) {
+            g_ptr_array_remove_index(p->addon_skills, (guint)i);
+        }
+    }
+}
+
+const AddonSkill *profile_find_addon_skill(const ProtocolProfile *p, const char *name) {
+    if (!p || !p->addon_skills || !name || !*name) {
+        return NULL;
+    }
+    for (guint i = 0; i < p->addon_skills->len; i++) {
+        const AddonSkill *sk = p->addon_skills->pdata[i];
+        if (g_str_equal(sk->name, name)) {
+            PackInfo *pk = profile_find_pack(p, sk->pack_name);
+            if (!pk || pk->enabled) {
+                return sk;
+            }
+        }
+    }
+    return NULL;
+}
+
 void profile_clear_pack_commands(ProtocolProfile *p, const char *pack_name) {
     if (!p || !pack_name || !*pack_name) {
         return;
@@ -718,6 +1016,11 @@ bool profile_delete_custom_pack(ProtocolProfile *p, const char *pack_name, bool 
                 }
             }
             profile_clear_pack_commands(p, pk->name);
+            profile_clear_pack_skills(p, pk->name);
+            if (p->active_mode && g_ascii_strcasecmp(p->active_mode, pk->name) == 0) {
+                g_free(p->active_mode);
+                p->active_mode = g_strdup("custom");
+            }
             g_ptr_array_remove_index(p->packs, i);
             return true;
         }
@@ -868,6 +1171,7 @@ static void parse_command_group(GKeyFile *kf, const char *group, const char *cna
     g_autofree char *lua_code = g_key_file_get_string(kf, group, "lua", NULL);
     g_autofree char *lua_file = g_key_file_get_string(kf, group, "lua_file", NULL);
     g_autofree char *handler = g_key_file_get_string(kf, group, "handler", NULL);
+    g_autofree char *reply = g_key_file_get_string(kf, group, "reply", NULL);
     bool hdr = g_key_file_has_key(kf, group, "header", NULL)
                    ? g_key_file_get_boolean(kf, group, "header", NULL)
                    : true;
@@ -903,9 +1207,17 @@ static void parse_command_group(GKeyFile *kf, const char *group, const char *cna
     } else if (webhook && *webhook) {
         hkind = CMD_HANDLER_WEBHOOK;
         htarget = webhook;
+    } else if (handler && (g_ascii_strcasecmp(handler, "event") == 0 ||
+                           g_ascii_strcasecmp(handler, "log") == 0 ||
+                           g_ascii_strcasecmp(handler, "none") == 0)) {
+        hkind = CMD_HANDLER_EVENT;
+        htarget = (reply && *reply) ? reply : "";
     } else if (handler && g_ascii_strcasecmp(handler, "external") == 0) {
         hkind = CMD_HANDLER_EXTERNAL;
         htarget = "";
+    } else if (reply && *reply) {
+        hkind = CMD_HANDLER_EVENT;
+        htarget = reply;
     }
 
     const char *pname = (cpack && *cpack) ? cpack : default_pack;
@@ -986,23 +1298,66 @@ bool profile_load_pack_file(ProtocolProfile *p, const char *path, char *err, siz
 
     g_autofree char *desc = g_key_file_get_string(kf, "pack", "description", NULL);
     g_autofree char *instr = g_key_file_get_string(kf, "pack", "instructions", NULL);
+    bool is_persona = g_key_file_has_key(kf, "pack", "persona", NULL)
+                          ? g_key_file_get_boolean(kf, "pack", "persona", NULL)
+                          : false;
     bool enabled = g_key_file_has_key(kf, "pack", "enabled", NULL)
                        ? g_key_file_get_boolean(kf, "pack", "enabled", NULL)
-                       : true;
+                       : !is_persona;
 
-    profile_upsert_custom_pack(p, name, desc ? desc : "", instr ? instr : "", enabled, path);
+    PackInfo *pk =
+        profile_upsert_custom_pack(p, name, desc ? desc : "", instr ? instr : "", enabled, path);
+    if (pk) {
+        g_autofree char *aname = g_key_file_get_string(kf, "pack", "agent_name", NULL);
+        g_autofree char *arole = g_key_file_get_string(kf, "pack", "role", NULL);
+        g_autofree char *sprompt = g_key_file_get_string(kf, "pack", "system_prompt", NULL);
+        bool rprompt = g_key_file_has_key(kf, "pack", "replace_prompt", NULL)
+                           ? g_key_file_get_boolean(kf, "pack", "replace_prompt", NULL)
+                           : false;
+        bool has_scr = g_key_file_has_key(kf, "pack", "scratch", NULL);
+        bool scr_en = has_scr ? g_key_file_get_boolean(kf, "pack", "scratch", NULL) : false;
+        g_autofree char *ppacks = g_key_file_get_string(kf, "pack", "packs", NULL);
+        g_autofree char *penable = g_key_file_get_string(kf, "pack", "enable", NULL);
+        g_autofree char *pdisable = g_key_file_get_string(kf, "pack", "disable", NULL);
+        int wake_iv = g_key_file_has_key(kf, "pack", "wake_interval", NULL)
+                          ? g_key_file_get_integer(kf, "pack", "wake_interval", NULL)
+                          : 0;
+        g_autofree char *wprompt = g_key_file_get_string(kf, "pack", "wake_prompt", NULL);
+        profile_set_pack_persona(pk, is_persona, aname, arole, sprompt, rprompt, has_scr, scr_en,
+                                 ppacks, penable, pdisable, wake_iv, wprompt, false, 0);
+    }
     profile_clear_pack_commands(p, name);
+    profile_clear_pack_skills(p, name);
 
+    g_autofree char *pack_dir = g_path_get_dirname(path);
     g_auto(GStrv) groups = g_key_file_get_groups(kf, NULL);
     for (char **g = groups; groups && *g; g++) {
-        if (!g_str_has_prefix(*g, "command.")) {
-            continue;
+        if (g_str_has_prefix(*g, "command.")) {
+            const char *cname = *g + strlen("command.");
+            if (!*cname || !profile_valid_slug(cname)) {
+                continue;
+            }
+            parse_command_group(kf, *g, cname, p, name, enabled);
+        } else if (g_str_has_prefix(*g, "skill.")) {
+            const char *sname = *g + strlen("skill.");
+            if (!*sname || !profile_valid_slug(sname)) {
+                continue;
+            }
+            g_autofree char *sum = g_key_file_get_string(kf, *g, "summary", NULL);
+            g_autofree char *sbody = g_key_file_get_string(kf, *g, "body", NULL);
+            g_autofree char *sfile = g_key_file_get_string(kf, *g, "file", NULL);
+            if ((!sbody || !*sbody) && sfile && *sfile) {
+                g_autofree char *fp =
+                    g_path_is_absolute(sfile) ? g_strdup(sfile)
+                                              : g_build_filename(pack_dir, sfile, NULL);
+                g_free(sbody);
+                sbody = NULL;
+                g_file_get_contents(fp, &sbody, NULL, NULL);
+            }
+            if (sbody && *sbody) {
+                profile_add_addon_skill(p, name, sname, sum ? sum : "", sbody);
+            }
         }
-        const char *cname = *g + strlen("command.");
-        if (!*cname || !profile_valid_slug(cname)) {
-            continue;
-        }
-        parse_command_group(kf, *g, cname, p, name, enabled);
     }
     return true;
 }
@@ -1044,6 +1399,39 @@ bool profile_save_pack_file(ProtocolProfile *p, const char *pack_name, const cha
         g_key_file_set_string(kf, "pack", "instructions", pk->instructions);
     }
     g_key_file_set_boolean(kf, "pack", "enabled", pk->enabled);
+    if (pk->is_persona) {
+        g_key_file_set_boolean(kf, "pack", "persona", TRUE);
+    }
+    if (pk->agent_name && *pk->agent_name) {
+        g_key_file_set_string(kf, "pack", "agent_name", pk->agent_name);
+    }
+    if (pk->role_description && *pk->role_description) {
+        g_key_file_set_string(kf, "pack", "role", pk->role_description);
+    }
+    if (pk->system_prompt && *pk->system_prompt) {
+        g_key_file_set_string(kf, "pack", "system_prompt", pk->system_prompt);
+    }
+    if (pk->replace_system_prompt) {
+        g_key_file_set_boolean(kf, "pack", "replace_prompt", TRUE);
+    }
+    if (pk->has_scratch_override) {
+        g_key_file_set_boolean(kf, "pack", "scratch", pk->scratch_enabled);
+    }
+    if (pk->preset_packs) {
+        g_key_file_set_string(kf, "pack", "packs", pk->preset_packs);
+    }
+    if (pk->preset_enable && *pk->preset_enable) {
+        g_key_file_set_string(kf, "pack", "enable", pk->preset_enable);
+    }
+    if (pk->preset_disable && *pk->preset_disable) {
+        g_key_file_set_string(kf, "pack", "disable", pk->preset_disable);
+    }
+    if (pk->wake_interval_sec > 0) {
+        g_key_file_set_integer(kf, "pack", "wake_interval", pk->wake_interval_sec);
+    }
+    if (pk->wake_prompt && *pk->wake_prompt) {
+        g_key_file_set_string(kf, "pack", "wake_prompt", pk->wake_prompt);
+    }
 
     for (guint i = 0; i < p->commands->len; i++) {
         const CommandSpec *c = p->commands->pdata[i];
@@ -1070,9 +1458,25 @@ bool profile_save_pack_file(ProtocolProfile *p, const char *pack_name, const cha
         } else if (c->handler_kind == CMD_HANDLER_WEBHOOK && c->handler_target &&
                    *c->handler_target) {
             g_key_file_set_string(kf, grp, "webhook", c->handler_target);
+        } else if (c->handler_kind == CMD_HANDLER_EVENT) {
+            g_key_file_set_string(kf, grp, "handler", "event");
+            if (c->handler_target && *c->handler_target) {
+                g_key_file_set_string(kf, grp, "reply", c->handler_target);
+            }
         } else {
             g_key_file_set_string(kf, grp, "handler", "external");
         }
+    }
+    for (guint i = 0; p->addon_skills && i < p->addon_skills->len; i++) {
+        const AddonSkill *sk = p->addon_skills->pdata[i];
+        if (!sk->pack_name || g_ascii_strcasecmp(sk->pack_name, pk->name) != 0) {
+            continue;
+        }
+        g_autofree char *grp = g_strdup_printf("skill.%s", sk->name);
+        if (sk->summary && *sk->summary) {
+            g_key_file_set_string(kf, grp, "summary", sk->summary);
+        }
+        g_key_file_set_string(kf, grp, "body", sk->body ? sk->body : "");
     }
 
     g_autoptr(GError) gerr = NULL;
@@ -1414,9 +1818,20 @@ bool profile_load_file(ProtocolProfile *p, const char *path, char *err, size_t e
         return false;
     }
     if (g_key_file_has_group(kf, "profile")) {
+        g_autofree char *mode = g_key_file_get_string(kf, "profile", "mode", NULL);
+        if (mode && *mode) {
+            profile_set_mode(p, mode);
+        }
         g_autofree char *name = g_key_file_get_string(kf, "profile", "name", NULL);
         g_autofree char *role = g_key_file_get_string(kf, "profile", "role", NULL);
         profile_set_identity(p, name, role);
+        g_autofree char *sprompt = g_key_file_get_string(kf, "profile", "system_prompt", NULL);
+        bool rprompt = g_key_file_has_key(kf, "profile", "replace_prompt", NULL)
+                           ? g_key_file_get_boolean(kf, "profile", "replace_prompt", NULL)
+                           : p->replace_system_prompt;
+        if (sprompt || g_key_file_has_key(kf, "profile", "replace_prompt", NULL)) {
+            profile_set_system_prompt(p, sprompt, rprompt);
+        }
 
         g_autofree char *packs = g_key_file_get_string(kf, "profile", "packs", NULL);
         if (packs) {

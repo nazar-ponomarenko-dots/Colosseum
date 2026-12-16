@@ -347,7 +347,8 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
             diagnostic(b, "truncated", line, "message did not finish");
         }
         if (current) {
-            if (g_str_equal(last, "say") || g_str_equal(last, "status")) {
+            if (g_str_equal(last, "say") || g_str_equal(last, "final") ||
+                g_str_equal(last, "status")) {
                 const char *fragment = *current->argument ? current->argument : current->body->str;
                 b->partial = g_strdup_printf("&%s %s", last, fragment);
                 g_strchomp(b->partial);
@@ -378,7 +379,7 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
         if (first_action >= 0) {
             for (guint i = (guint)first_action + 1; i < b->blocks->len; i++) {
                 Block *blk = b->blocks->pdata[i];
-                if (g_str_equal(blk->name, "say")) {
+                if (g_str_equal(blk->name, "say") || g_str_equal(blk->name, "final")) {
                     gpointer moved = g_ptr_array_steal_index(b->blocks, i);
                     g_ptr_array_insert(b->blocks, first_action, moved);
                     first_action++;

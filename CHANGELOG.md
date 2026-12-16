@@ -2,6 +2,24 @@
 
 All notable changes to Colosseum (`colo`) are documented in this file.
 
+## [1.6.0] - 2026-12-16
+
+### Added
+- Modes: `Agent Coding` (default), pure `Chat` (no packs, no `&` protocol, verbatim system prompt), `Custom`, and persona addons (`colo mode`, `--mode`, `--chat`, `--system-prompt`, `/mode`, `/prompt`, WebUI Packs Studio).
+- Persona addons: identity, replaced prompt, pack toggles, bundled skills, wake intervals and zero-token Lua `watch(ctx)` with `colo.state_get/set`.
+- Scriptless `event` commands; custom vision commands via `colo.attach_image` / `colo.attach_image_bytes` / `images` return (analog of `&look`).
+- `colo daemon` autonomous headless loop; `POST /api/event`, `GET/PATCH /api/profile`; `colo serve --api-only --host --port --token`.
+- Docs (`docs/customization.md`, `docs/addons.md`, `docs/themes.md`) and runnable `examples/`.
+- WebUI: `+ Add Provider` modal.
+
+### Changed
+- Protocol: `&say` (mid-task message) no longer ends the turn; `&final` ends it.
+- Windows installer is now a ~350 KB online downloader that verifies SHA-256.
+- Branding simplified to "Colosseum Harness".
+
+### Fixed
+- Windows WebUI auto-update failing at the restart step.
+- `.colosseum` folder appearing on the Desktop (spill/undo data moved to temp/state dirs; shortcut working dir fixed).
 ## [1.5.1] - 2026-12-15
 
 ### Fixed

@@ -16,6 +16,8 @@ const Command commands[] = {
     {"/models", "Pick main, subagent (explore/work/review) & title models", false},
     {"/effort", "Set reasoning effort (off, low, medium, high)", false},
     {"/packs", "List, enable, disable, install, or reload command packs", false},
+    {"/mode", "Switch mode: agent-coding, chat (no protocol), custom, or <persona>", false},
+    {"/prompt", "Set or clear custom system prompt (/prompt <text|clear>)", false},
     {"/mcp", "Manage & test Model Context Protocol (MCP) servers", false},
     {"/cd", "Change active workspace directory", true},
     {"/dir", "Change active workspace directory (alias for /cd)", true},
@@ -3018,6 +3020,91 @@ void submit(UI *u) {
                            "Usage: /mcp [list | reload | test <name> | enable|disable|remove <name> "
                            "| add <name> stdio <cmd> [args...] | add <name> http <url>]");
                 }
+            }
+        } else if (!strcmp(copy, "/mode")) {
+            ProtocolProfile *prof = u->agent ? u->agent->profile : NULL;
+            if (!prof) {
+                notice(u, "No active profile.");
+            } else if (!arg || !*arg) {
+                g_autoptr(GString) msg = g_string_new(NULL);
+                g_string_append_printf(msg, "Mode: %s (options: agent-coding, chat, custom",
+                                       (prof->active_mode && *prof->active_mode)
+                                           ? prof->active_mode
+                                           : "agent-coding");
+                for (guint i = 0; prof->packs && i < prof->packs->len; i++) {
+                    const PackInfo *pk = prof->packs->pdata[i];
+                    if (!pk->builtin && pk->is_persona) {
+                        g_string_append_printf(msg, ", %s", pk->name);
+                    }
+                }
+                g_string_append(msg, "). Use /mode <name>.");
+                notice(u, msg->str);
+            } else {
+                bool prev_plain = prof->plain_chat;
+                if (!profile_set_mode(prof, arg)) {
+                    g_autofree char *e = g_strdup_printf(
+                        "Unknown mode '%s'. Expected agent-coding, chat, custom, or persona name.",
+                        arg);
+                    notice(u, e);
+                } else {
+                    if (u->config) {
+                        config_set_agent_mode(u->config, prof->active_mode);
+                        if (g_str_equal(prof->active_mode, "agent-coding")) {
+                            config_set_agent_identity(u->config, "", "");
+                            config_set_system_prompt(u->config, "", false);
+                            config_set_disabled_packs(u->config, "");
+                            config_set_disabled_commands(u->config, "");
+                            config_set_enabled_commands(u->config, "");
+                            if (config_is_gladius(u->config)) {
+                                profile_set_pack_enabled(prof, "vision", false);
+                            }
+                        }
+                        config_save(u->config, NULL);
+                    }
+                    if (prev_plain != prof->plain_chat && !u->work) {
+                        agent_rebuild_from_session(u->agent);
+                    } else {
+                        agent_refresh_system_prompt(u->agent);
+                    }
+                    g_autofree char *okm = g_strdup_printf(
+                        "Switched mode to '%s'%s.", prof->active_mode,
+                        prof->plain_chat ? " (plain LLM chat, zero &-protocol)" : "");
+                    notice(u, okm);
+                }
+            }
+        } else if (!strcmp(copy, "/prompt")) {
+            ProtocolProfile *prof = u->agent ? u->agent->profile : NULL;
+            if (!prof) {
+                notice(u, "No active profile.");
+            } else if (!arg || !*arg) {
+                if (prof->custom_system_prompt && *prof->custom_system_prompt) {
+                    g_autofree char *msg = g_strdup_printf(
+                        "Custom prompt (%s, %zu chars): %.120s",
+                        prof->plain_chat ? "chat"
+                                         : (prof->replace_system_prompt ? "replace" : "append"),
+                        strlen(prof->custom_system_prompt), prof->custom_system_prompt);
+                    notice(u, msg);
+                } else {
+                    notice(u, "No custom prompt set. Usage: /prompt <text> or /prompt clear");
+                }
+            } else if (g_ascii_strcasecmp(arg, "clear") == 0 ||
+                       g_ascii_strcasecmp(arg, "off") == 0) {
+                profile_set_system_prompt(prof, "", false);
+                if (u->config) {
+                    config_set_system_prompt(u->config, "", false);
+                    config_save(u->config, NULL);
+                }
+                agent_refresh_system_prompt(u->agent);
+                notice(u, "Cleared custom system prompt.");
+            } else {
+                bool rep = prof->plain_chat || prof->replace_system_prompt;
+                profile_set_system_prompt(prof, arg, rep);
+                if (u->config) {
+                    config_set_system_prompt(u->config, arg, rep);
+                    config_save(u->config, NULL);
+                }
+                agent_refresh_system_prompt(u->agent);
+                notice(u, "Updated custom system prompt.");
             }
         } else if (!strcmp(copy, "/packs")) {
             ProtocolProfile *prof = u->agent ? u->agent->profile : NULL;

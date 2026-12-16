@@ -1510,7 +1510,8 @@ static char *do_rm(ToolContext *tc, const char *arg, const char **kind) {
     }
     notify_before_mutate(tc, abs);
     g_autofree char *trash_dir =
-        g_strdup_printf("%s/.colosseum/trash/%d", tc->root_path, tc->step);
+        g_strdup_printf("%s%ccolosseum-trash%c%d-%d", g_get_tmp_dir(), G_DIR_SEPARATOR,
+                        G_DIR_SEPARATOR, (int)getpid(), tc->step);
     if (g_mkdir_with_parents(trash_dir, 0700) < 0) {
         *kind = "err";
         return g_strdup_printf("rm io: %s", g_strerror(errno));
@@ -1690,11 +1691,20 @@ static char *format_bash_output(ToolContext *tc, const char *raw, int max_lines,
     if (!need_spill) {
         return g_strdup(valid);
     }
-    g_autofree char *out_dir = g_build_filename(tc->root_path, ".colosseum", "out", NULL);
+    g_autofree char *out_dir =
+        g_build_filename(g_get_tmp_dir(), "colosseum-out", NULL);
     if (g_mkdir_with_parents(out_dir, 0700) == 0) {
-        g_autofree char *spill_abs = g_strdup_printf("%s/%d.log", out_dir, tc->step);
+        g_autofree char *spill_abs =
+            g_strdup_printf("%s%cstep-%d-%d.log", out_dir, G_DIR_SEPARATOR, (int)getpid(),
+                            tc->step);
         if (g_file_set_contents(spill_abs, valid, -1, NULL)) {
-            *spill_rel_out = g_strdup_printf(".colosseum/out/%d.log", tc->step);
+            g_autofree char *norm = g_strdup(spill_abs);
+            for (char *p = norm; *p; p++) {
+                if (*p == '\\') {
+                    *p = '/';
+                }
+            }
+            *spill_rel_out = g_steal_pointer(&norm);
         }
     }
     GString *s = g_string_new(NULL);
@@ -1953,9 +1963,10 @@ static char *do_bg(ToolContext *tc, const char *arg, const char *body, const cha
     if (g_hash_table_contains(tc->bg_jobs, name)) {
         g_hash_table_remove(tc->bg_jobs, name);
     }
-    g_autofree char *run_dir = g_build_filename(tc->root_path, ".colosseum", "run", NULL);
+    g_autofree char *run_dir = g_build_filename(g_get_tmp_dir(), "colosseum-run", NULL);
     g_mkdir_with_parents(run_dir, 0700);
-    g_autofree char *log_path = g_strdup_printf("%s/%s.log", run_dir, name);
+    g_autofree char *log_path =
+        g_strdup_printf("%s%cbg-%d-%s.log", run_dir, G_DIR_SEPARATOR, (int)getpid(), name);
     GPid child_pid = (GPid)0;
     int display_pid = 0;
 #ifdef _WIN32
@@ -2003,7 +2014,8 @@ static char *do_bg(ToolContext *tc, const char *arg, const char *body, const cha
     j->name = g_strdup(name);
     j->pid = child_pid;
     j->log_path = g_strdup(log_path);
-    j->display_log = g_strdup_printf(".colosseum/run/%s.log", name);
+    j->display_log = g_strdup(log_path);
+    j->temp_log = true;
     g_hash_table_insert(tc->bg_jobs, g_strdup(name), j);
 
     bool matched_ready = !ready;
@@ -2030,10 +2042,10 @@ static char *do_bg(ToolContext *tc, const char *arg, const char *body, const cha
     }
     *kind = "out";
     if (j->exited) {
-        return g_strdup_printf("bg %s: exited early (code %d); log=.colosseum/run/%s.log", name,
+        return g_strdup_printf("bg %s: exited early (code %d); read with &bglog %s", name,
                                j->exit_code, name);
     }
-    return g_strdup_printf("bg %s: started (pid %d)%s; log=.colosseum/run/%s.log", name,
+    return g_strdup_printf("bg %s: started (pid %d)%s; read output with &bglog %s", name,
                            display_pid, matched_ready && ready ? " [ready]" : "", name);
 }
 
@@ -2118,20 +2130,88 @@ static const char *detect_image_mime(const char *path, const unsigned char *data
     if (len >= 12 && !memcmp(data, "RIFF", 4) && !memcmp(data + 8, "WEBP", 4)) {
         return "image/webp";
     }
-    g_autofree char *low = g_ascii_strdown(path, -1);
-    if (g_str_has_suffix(low, ".png")) {
-        return "image/png";
-    }
-    if (g_str_has_suffix(low, ".jpg") || g_str_has_suffix(low, ".jpeg")) {
-        return "image/jpeg";
-    }
-    if (g_str_has_suffix(low, ".webp")) {
-        return "image/webp";
-    }
-    if (g_str_has_suffix(low, ".gif")) {
-        return "image/gif";
+    if (path && *path) {
+        g_autofree char *low = g_ascii_strdown(path, -1);
+        if (g_str_equal(low, "image/png") || g_str_has_suffix(low, ".png")) {
+            return "image/png";
+        }
+        if (g_str_equal(low, "image/jpeg") || g_str_equal(low, "image/jpg") ||
+            g_str_has_suffix(low, ".jpg") || g_str_has_suffix(low, ".jpeg")) {
+            return "image/jpeg";
+        }
+        if (g_str_equal(low, "image/webp") || g_str_has_suffix(low, ".webp")) {
+            return "image/webp";
+        }
+        if (g_str_equal(low, "image/gif") || g_str_has_suffix(low, ".gif")) {
+            return "image/gif";
+        }
     }
     return NULL;
+}
+
+bool tool_context_attach_image_bytes(ToolContext *tc, const unsigned char *bytes, size_t len,
+                                     const char *hint_name_or_mime, const char *detail, char *err,
+                                     size_t err_size) {
+    if (!tc || !tc->pending_images) {
+        if (err && err_size) snprintf(err, err_size, "missing tool context");
+        return false;
+    }
+    if (!bytes || len == 0) {
+        if (err && err_size) snprintf(err, err_size, "empty image payload");
+        return false;
+    }
+    if (len > 8 * 1024 * 1024) {
+        if (err && err_size) snprintf(err, err_size, "image exceeds 8 MiB limit");
+        return false;
+    }
+    const char *mime = detect_image_mime(hint_name_or_mime ? hint_name_or_mime : "", bytes, len);
+    if (!mime) {
+        if (err && err_size) {
+            snprintf(err, err_size, "unsupported image format (expected PNG, JPEG, GIF, or WebP)");
+        }
+        return false;
+    }
+    g_autofree char *b64 = g_base64_encode((const guchar *)bytes, len);
+    ToolImage *img = g_new0(ToolImage, 1);
+    img->url = g_strdup_printf("data:%s;base64,%s", mime, b64);
+    img->detail = (detail && *detail) ? g_strdup(detail) : NULL;
+    g_ptr_array_add(tc->pending_images, img);
+    return true;
+}
+
+bool tool_context_attach_image(ToolContext *tc, const char *path_or_url, const char *detail,
+                               char *err, size_t err_size) {
+    if (!tc || !tc->pending_images || !path_or_url || !*path_or_url) {
+        if (err && err_size) snprintf(err, err_size, "missing image path or URL");
+        return false;
+    }
+    if (g_str_has_prefix(path_or_url, "data:image/") ||
+        g_str_has_prefix(path_or_url, "https://") ||
+        g_str_has_prefix(path_or_url, "http://")) {
+        ToolImage *img = g_new0(ToolImage, 1);
+        img->url = g_strdup(path_or_url);
+        img->detail = (detail && *detail) ? g_strdup(detail) : NULL;
+        g_ptr_array_add(tc->pending_images, img);
+        return true;
+    }
+    g_autofree char *abs = NULL;
+    if (path_or_url[0] == '~' &&
+        (path_or_url[1] == '\0' || path_or_url[1] == '/' || path_or_url[1] == '\\')) {
+        const char *home = g_get_home_dir();
+        abs = (home && *home) ? g_strconcat(home, path_or_url + 1, NULL) : g_strdup(path_or_url);
+    } else if (g_path_is_absolute(path_or_url)) {
+        abs = g_strdup(path_or_url);
+    } else {
+        abs = g_build_filename(tc->root_path ? tc->root_path : ".", path_or_url, NULL);
+    }
+    g_autofree char *bytes = NULL;
+    gsize len = 0;
+    if (!g_file_get_contents(abs, &bytes, &len, NULL)) {
+        if (err && err_size) snprintf(err, err_size, "image file not found: %s", path_or_url);
+        return false;
+    }
+    return tool_context_attach_image_bytes(tc, (const unsigned char *)bytes, len, abs, detail, err,
+                                           err_size);
 }
 
 static char *do_look(ToolContext *tc, const char *arg, const char **kind) {
@@ -2721,7 +2801,8 @@ static char *do_digest(ToolContext *tc, const char *arg, const char *body, const
     return g_string_free(fb, false);
 }
 
-static char *do_skill(ToolContext *tc, const char *arg, const char **kind) {
+static char *do_skill(ToolContext *tc, const ProtocolProfile *prof, const char *arg,
+                      const char **kind) {
     g_autoptr(GPtrArray) toks = tools_tokenize(arg);
     if (!toks->len || !valid_job_name(toks->pdata[0])) {
         *kind = "err";
@@ -2736,6 +2817,14 @@ static char *do_skill(ToolContext *tc, const char *arg, const char **kind) {
         *kind = "out";
         return g_strdup_printf("skill %s\n%s", name, data);
     }
+    if (prof) {
+        const AddonSkill *ask = profile_find_addon_skill(prof, name);
+        if (ask && ask->body) {
+            record_loaded_skill(tc, name);
+            *kind = "out";
+            return g_strdup_printf("skill %s\n%s", name, ask->body);
+        }
+    }
     if (g_str_equal(name, "design-review")) {
         record_loaded_skill(tc, name);
         *kind = "out";
@@ -2745,44 +2834,72 @@ static char *do_skill(ToolContext *tc, const char *arg, const char **kind) {
     return g_strdup_printf("skill notfound: %s", name);
 }
 
-char *tools_list_skills(const char *root_path) {
+char *tools_list_skills_for_profile(const char *root_path, const ProtocolProfile *prof) {
     GString *out = g_string_new(NULL);
+    g_autoptr(GHashTable) seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     bool has_design_review = false;
-    g_autofree char *dir_path = g_build_filename(root_path, ".colosseum", "skills", NULL);
-    DIR *d = opendir(dir_path);
-    if (d) {
-        struct dirent *e;
-        while ((e = readdir(d)) != NULL) {
-            if (!g_str_has_suffix(e->d_name, ".md")) {
+    bool include_ws = !prof || profile_has_pack_enabled(prof, PACK_FS) ||
+                      (prof->active_mode && g_str_equal(prof->active_mode, "agent-coding"));
+    if (include_ws && root_path && *root_path) {
+        g_autofree char *dir_path = g_build_filename(root_path, ".colosseum", "skills", NULL);
+        DIR *d = opendir(dir_path);
+        if (d) {
+            struct dirent *e;
+            while ((e = readdir(d)) != NULL) {
+                if (!g_str_has_suffix(e->d_name, ".md")) {
+                    continue;
+                }
+                g_autofree char *name = g_strndup(e->d_name, strlen(e->d_name) - 3);
+                if (g_str_equal(name, "design-review")) {
+                    has_design_review = true;
+                }
+                g_autofree char *full = g_build_filename(dir_path, e->d_name, NULL);
+                g_autofree char *data = NULL;
+                const char *desc = "";
+                g_autofree char *first_line = NULL;
+                if (g_file_get_contents(full, &data, NULL, NULL)) {
+                    char *nl = strchr(data, '\n');
+                    first_line = g_strndup(data, nl ? (size_t)(nl - data) : strlen(data));
+                    desc = g_strstrip(first_line);
+                    while (*desc == '#' || *desc == ' ') {
+                        desc++;
+                    }
+                }
+                g_hash_table_add(seen, g_strdup(name));
+                g_string_append_printf(out, "%s%s: %s", out->len ? "\n" : "", name,
+                                       *desc ? desc : "workspace skill");
+            }
+            closedir(d);
+        }
+    }
+    if (prof && prof->addon_skills) {
+        for (guint i = 0; i < prof->addon_skills->len; i++) {
+            const AddonSkill *sk = prof->addon_skills->pdata[i];
+            PackInfo *pk = profile_find_pack(prof, sk->pack_name);
+            if (pk && !pk->enabled) {
                 continue;
             }
-            g_autofree char *name = g_strndup(e->d_name, strlen(e->d_name) - 3);
-            if (g_str_equal(name, "design-review")) {
+            if (g_hash_table_contains(seen, sk->name)) {
+                continue;
+            }
+            if (g_str_equal(sk->name, "design-review")) {
                 has_design_review = true;
             }
-            g_autofree char *full = g_build_filename(dir_path, e->d_name, NULL);
-            g_autofree char *data = NULL;
-            const char *desc = "";
-            g_autofree char *first_line = NULL;
-            if (g_file_get_contents(full, &data, NULL, NULL)) {
-                char *nl = strchr(data, '\n');
-                first_line = g_strndup(data, nl ? (size_t)(nl - data) : strlen(data));
-                desc = g_strstrip(first_line);
-                while (*desc == '#' || *desc == ' ') {
-                    desc++;
-                }
-            }
-            g_string_append_printf(out, "%s%s: %s", out->len ? "\n" : "", name,
-                                   *desc ? desc : "workspace skill");
+            g_hash_table_add(seen, g_strdup(sk->name));
+            const char *sum = (sk->summary && *sk->summary) ? sk->summary : "addon skill";
+            g_string_append_printf(out, "%s%s: %s", out->len ? "\n" : "", sk->name, sum);
         }
-        closedir(d);
     }
-    if (!has_design_review) {
+    if (!has_design_review && include_ws) {
         g_string_append_printf(
             out, "%sdesign-review: 3-layer UI/design critique rubric (measurements, conventions, taste)",
             out->len ? "\n" : "");
     }
     return g_string_free(out, false);
+}
+
+char *tools_list_skills(const char *root_path) {
+    return tools_list_skills_for_profile(root_path, NULL);
 }
 
 static char *do_custom_exec(ToolContext *tc, const CommandSpec *spec, const char *arg,
@@ -3042,6 +3159,38 @@ static char *do_custom_webhook(ToolContext *tc, const CommandSpec *spec, const c
                        !json_object_get_null_member(obj, "error")) {
                 output = g_strdup(json_object_get_string_member(obj, "error"));
             }
+            // Optional vision images array: "images": ["https://..." | "data:image/..." | {"url":"...", "detail":"high"}]
+            if (ok && json_object_has_member(obj, "images") &&
+                !json_object_get_null_member(obj, "images")) {
+                JsonNode *in = json_object_get_member(obj, "images");
+                if (in && JSON_NODE_HOLDS_ARRAY(in)) {
+                    JsonArray *arr = json_node_get_array(in);
+                    guint n = MIN(json_array_get_length(arr), 4u);
+                    for (guint i = 0; i < n; i++) {
+                        JsonNode *el = json_array_get_element(arr, i);
+                        if (JSON_NODE_HOLDS_VALUE(el) &&
+                            json_node_get_value_type(el) == G_TYPE_STRING) {
+                            tool_context_attach_image(tc, json_node_get_string(el), NULL, NULL, 0);
+                        } else if (JSON_NODE_HOLDS_OBJECT(el)) {
+                            JsonObject *io = json_node_get_object(el);
+                            const char *u = json_object_has_member(io, "url") &&
+                                                    !json_object_get_null_member(io, "url")
+                                                ? json_object_get_string_member(io, "url")
+                                                : (json_object_has_member(io, "path") &&
+                                                           !json_object_get_null_member(io, "path")
+                                                       ? json_object_get_string_member(io, "path")
+                                                       : NULL);
+                            const char *det = json_object_has_member(io, "detail") &&
+                                                      !json_object_get_null_member(io, "detail")
+                                                  ? json_object_get_string_member(io, "detail")
+                                                  : NULL;
+                            if (u && *u) {
+                                tool_context_attach_image(tc, u, det, NULL, 0);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     if (!output) {
@@ -3071,13 +3220,20 @@ char *tool_execute_with_profile(ToolContext *tc, const ProtocolProfile *prof, co
                 return g_strdup_printf("%s unavailable: custom command is disabled", n);
             }
             if (spec->handler_kind == CMD_HANDLER_LUA) {
-                return lua_pack_execute(spec, tc->root_path, arg, body, tc->cancel_flag, kind);
+                return lua_pack_execute(tc, spec, tc->root_path, arg, body, tc->cancel_flag, kind);
             }
             if (spec->handler_kind == CMD_HANDLER_EXEC) {
                 return do_custom_exec(tc, spec, arg, body, kind);
             }
             if (spec->handler_kind == CMD_HANDLER_WEBHOOK) {
                 return do_custom_webhook(tc, spec, arg, body, kind);
+            }
+            if (spec->handler_kind == CMD_HANDLER_EVENT) {
+                *kind = "out";
+                if (spec->handler_target && *spec->handler_target) {
+                    return g_strdup_printf("%s\n%s", n, spec->handler_target);
+                }
+                return g_strdup_printf("%s ok (recorded)", n);
             }
             if (tc->on_external_tool) {
                 return tc->on_external_tool(spec, arg, body, kind, tc->external_userdata);
@@ -3140,7 +3296,7 @@ char *tool_execute_with_profile(ToolContext *tc, const ProtocolProfile *prof, co
         return do_digest(tc, arg, body, kind);
     }
     if (g_str_equal(n, "skill")) {
-        return do_skill(tc, arg, kind);
+        return do_skill(tc, prof, arg, kind);
     }
     *kind = "err";
     return g_strdup_printf("%s unavailable: command is not enabled in this runtime", n);

@@ -1861,7 +1861,7 @@ static gpointer mock_gladius_thread(gpointer data) {
             g_mutex_unlock(&srv->lock);
             const char *sse =
                 "event: status\ndata: {\"phase\":\"recovering\",\"message\":\"Recovered\"}\n\n"
-                "event: text\ndata: {\"text\":\"\\n&say RECOVERED_OK\\n&end\\n\"}\n\n"
+                "event: text\ndata: {\"text\":\"\\n&final RECOVERED_OK\\n&end\\n\"}\n\n"
                 "event: done\ndata: {\"finishReason\":\"stop\",\"recovered\":true}\n\n";
             resp = g_strdup_printf(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: %zu\r\n"
@@ -1885,7 +1885,7 @@ static gpointer mock_gladius_thread(gpointer data) {
                            : "event: text\ndata: {\"text\":\"discarded-bid-text\"}\n\n"
                              "event: reset\ndata: {\"reason\":\"bid_skipped\"}\n\n"
                              "event: text\ndata: {\"text\":\"&thoughts\\nchecked ok\\n&status Building game\\n"
-                             "&todo\\n[~] Step one\\n[ ] Step two\\n&say\\nGLADIUS_OK\\n&end\\n\"}\n\n"
+                             "&todo\\n[~] Step one\\n[ ] Step two\\n&final\\nGLADIUS_OK\\n&end\\n\"}\n\n"
                              "event: done\ndata: {\"finishReason\":\"stop\","
                              "\"quota\":{\"remainingPercent\":91.0}}\n\n");
             resp = g_strdup_printf(

@@ -8,13 +8,17 @@
 </p>
 
 <p align="center">
-  A native C23 coding agent harness, local Web UI, and embeddable backend for OpenAI, Anthropic, and Google Gemini APIs.<br>
+  Colosseum Harness: an open, scriptable platform for LLM agents with a TUI, local Web UI, and headless daemon. Ships with Agent Coding and plain Chat; extend with addons, personas and themes.<br>
   Plain-text <code>&amp;</code> protocol · warm KV-cache epochs · LuaJIT addons · MCP · custom themes · zero JS/Python runtime.
 </p>
 
 <p align="center">
   <a href="#install">Install</a>&nbsp;&nbsp;·&nbsp;
   <a href="#quickstart">Quickstart</a>&nbsp;&nbsp;·&nbsp;
+  <a href="docs/customization.md">Customize</a>&nbsp;&nbsp;�&nbsp;
+  <a href="docs/addons.md">Addons</a>&nbsp;&nbsp;�&nbsp;
+  <a href="docs/themes.md">Themes</a>&nbsp;&nbsp;�&nbsp;
+  <a href="examples/">Examples</a>&nbsp;&nbsp;�&nbsp;
   <a href="docs/server.md">Web UI &amp; Backend</a>&nbsp;&nbsp;·&nbsp;
   <a href="docs/benchmark.md">Benchmark vs OpenCode</a>&nbsp;&nbsp;·&nbsp;
   <a href="docs/tui.md">TUI &amp; Keys</a>&nbsp;&nbsp;·&nbsp;

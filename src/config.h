@@ -48,6 +48,13 @@ typedef struct ColoConfig {
     bool use_primer;
     bool auto_title;
     char *disabled_packs;     // CSV of pack names disabled by default (e.g. "web,vision")
+    char *agent_mode;         // "agent-coding" (default), "custom", or persona addon name
+    char *agent_name;         // optional custom agent name override
+    char *agent_role;         // optional custom role override
+    char *system_prompt;      // optional custom system prompt override
+    bool replace_system_prompt;
+    char *disabled_commands;  // CSV of explicitly disabled commands
+    char *enabled_commands;   // CSV of explicitly enabled commands
     GPtrArray *recent_models; // char* (synced with active provider)
     GPtrArray *providers;     // ProviderConfig*
     char *active_provider;    // ProviderConfig.id
@@ -86,6 +93,11 @@ bool config_set_effort(ColoConfig *cfg, const char *effort);
 void config_set_disabled_packs(ColoConfig *cfg, const char *csv);
 bool config_is_pack_disabled(const ColoConfig *cfg, const char *pack_name);
 void config_set_pack_disabled(ColoConfig *cfg, const char *pack_name, bool disabled);
+void config_set_agent_mode(ColoConfig *cfg, const char *mode);
+void config_set_agent_identity(ColoConfig *cfg, const char *name, const char *role);
+void config_set_system_prompt(ColoConfig *cfg, const char *prompt, bool replace);
+void config_set_disabled_commands(ColoConfig *cfg, const char *csv);
+void config_set_enabled_commands(ColoConfig *cfg, const char *csv);
 bool config_is_anthropic(const ColoConfig *cfg);
 bool config_is_google(const ColoConfig *cfg);
 bool config_is_gladius(const ColoConfig *cfg);

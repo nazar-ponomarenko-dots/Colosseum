@@ -13,8 +13,10 @@
 #include <string.h>
 
 typedef struct {
+    ToolContext *tc;
     const char *root_path;
     const char *pack_dir;
+    const char *pack_name;
     gint64 deadline_us;
     volatile gint *cancel_flag;
 } LuaExecCtx;
@@ -463,6 +465,140 @@ static int l_colo_json_decode(lua_State *L) {
     return 1;
 }
 
+static char *pack_state_path(const LuaExecCtx *ctx) {
+    const char *pname = (ctx && ctx->pack_name && *ctx->pack_name) ? ctx->pack_name : "default";
+    g_autofree char *safe = g_strdup(pname);
+    for (char *p = safe; *p; p++) {
+        if (!g_ascii_isalnum(*p) && *p != '_' && *p != '-') {
+            *p = '_';
+        }
+    }
+    g_autofree char *dir = g_build_filename(g_get_user_state_dir(), "colosseum", "pack-state", NULL);
+    g_mkdir_with_parents(dir, 0700);
+    return g_strdup_printf("%s/%s.json", dir, safe);
+}
+
+static int l_colo_state_get(lua_State *L) {
+    LuaExecCtx *ctx = get_exec_ctx(L);
+    const char *key = luaL_checkstring(L, 1);
+    g_autofree char *path = pack_state_path(ctx);
+    g_autofree char *data = NULL;
+    gsize len = 0;
+    if (!g_file_get_contents(path, &data, &len, NULL) || !data || !len) {
+        lua_pushnil(L);
+        return 1;
+    }
+    g_autoptr(JsonParser) parser = json_parser_new();
+    if (!json_parser_load_from_data(parser, data, (gssize)len, NULL)) {
+        lua_pushnil(L);
+        return 1;
+    }
+    JsonNode *root = json_parser_get_root(parser);
+    if (!root || !JSON_NODE_HOLDS_OBJECT(root)) {
+        lua_pushnil(L);
+        return 1;
+    }
+    JsonObject *obj = json_node_get_object(root);
+    if (!json_object_has_member(obj, key)) {
+        lua_pushnil(L);
+        return 1;
+    }
+    push_json_node(L, json_object_get_member(obj, key));
+    return 1;
+}
+
+static int l_colo_state_set(lua_State *L) {
+    LuaExecCtx *ctx = get_exec_ctx(L);
+    const char *key = luaL_checkstring(L, 1);
+    g_autofree char *path = pack_state_path(ctx);
+
+    g_autoptr(JsonParser) parser = json_parser_new();
+    JsonObject *obj = NULL;
+    g_autofree char *data = NULL;
+    gsize len = 0;
+    if (g_file_get_contents(path, &data, &len, NULL) && data && len > 0 &&
+        json_parser_load_from_data(parser, data, (gssize)len, NULL)) {
+        JsonNode *root = json_parser_get_root(parser);
+        if (root && JSON_NODE_HOLDS_OBJECT(root)) {
+            obj = json_object_ref(json_node_get_object(root));
+        }
+    }
+    if (!obj) {
+        obj = json_object_new();
+    }
+
+    if (lua_isnoneornil(L, 2)) {
+        json_object_remove_member(obj, key);
+    } else {
+        g_autoptr(JsonBuilder) vb = json_builder_new();
+        lua_to_json_builder(L, 2, vb, 0);
+        JsonNode *vnode = json_builder_get_root(vb);
+        if (vnode) {
+            json_object_set_member(obj, key, vnode);
+        }
+    }
+
+    JsonNode *out_root = json_node_new(JSON_NODE_OBJECT);
+    json_node_take_object(out_root, obj);
+    g_autoptr(JsonGenerator) gen = json_generator_new();
+    json_generator_set_root(gen, out_root);
+    g_autofree char *serialized = json_generator_to_data(gen, NULL);
+    json_node_free(out_root);
+
+    bool ok = serialized && g_file_set_contents_full(path, serialized, -1,
+                                                     G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL);
+    lua_pushboolean(L, ok ? 1 : 0);
+    return 1;
+}
+
+static int l_colo_attach_image(lua_State *L) {
+    LuaExecCtx *ctx = get_exec_ctx(L);
+    const char *src = luaL_checkstring(L, 1);
+    const char *detail = lua_isstring(L, 2) ? lua_tostring(L, 2) : NULL;
+    if (!ctx || !ctx->tc) {
+        lua_pushnil(L);
+        lua_pushstring(L, "image attachment unavailable in this context");
+        return 2;
+    }
+    g_autofree char *resolved = NULL;
+    const char *target = src;
+    if (!g_str_has_prefix(src, "data:image/") && !g_str_has_prefix(src, "https://") &&
+        !g_str_has_prefix(src, "http://")) {
+        resolved = resolve_lua_path(ctx, src);
+        target = resolved;
+    }
+    char err[256] = {0};
+    if (!tool_context_attach_image(ctx->tc, target, detail, err, sizeof err)) {
+        lua_pushnil(L);
+        lua_pushstring(L, *err ? err : "failed to attach image");
+        return 2;
+    }
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+static int l_colo_attach_image_bytes(lua_State *L) {
+    LuaExecCtx *ctx = get_exec_ctx(L);
+    size_t len = 0;
+    const char *data = luaL_checklstring(L, 1, &len);
+    const char *hint = lua_isstring(L, 2) ? lua_tostring(L, 2) : "image/png";
+    const char *detail = lua_isstring(L, 3) ? lua_tostring(L, 3) : NULL;
+    if (!ctx || !ctx->tc) {
+        lua_pushnil(L);
+        lua_pushstring(L, "image attachment unavailable in this context");
+        return 2;
+    }
+    char err[256] = {0};
+    if (!tool_context_attach_image_bytes(ctx->tc, (const unsigned char *)data, len, hint, detail,
+                                         err, sizeof err)) {
+        lua_pushnil(L);
+        lua_pushstring(L, *err ? err : "failed to attach image bytes");
+        return 2;
+    }
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
 static void register_colo_lib(lua_State *L, LuaExecCtx *ctx) {
     lua_pushlightuserdata(L, (void *)&REG_CTX_KEY);
     lua_pushlightuserdata(L, ctx);
@@ -480,6 +616,10 @@ static void register_colo_lib(lua_State *L, LuaExecCtx *ctx) {
         {"http", l_colo_http},
         {"json_encode", l_colo_json_encode},
         {"json_decode", l_colo_json_decode},
+        {"state_get", l_colo_state_get},
+        {"state_set", l_colo_state_set},
+        {"attach_image", l_colo_attach_image},
+        {"attach_image_bytes", l_colo_attach_image_bytes},
         {NULL, NULL},
     };
     lua_newtable(L);
@@ -543,6 +683,38 @@ static int lua_field_int(lua_State *L, int tbl_idx, const char *field, int def) 
     return res;
 }
 
+static char *lua_field_csv_or_str(lua_State *L, int tbl_idx, const char *field) {
+    lua_getfield(L, tbl_idx, field);
+    char *out = NULL;
+    if (lua_isstring(L, -1)) {
+        out = g_strdup(lua_tostring(L, -1));
+    } else if (lua_istable(L, -1)) {
+        int tidx = lua_gettop(L);
+        GString *s = g_string_new(NULL);
+        size_t n = lua_objlen(L, tidx);
+        for (size_t i = 1; i <= n; i++) {
+            lua_rawgeti(L, tidx, (int)i);
+            if (lua_isstring(L, -1)) {
+                const char *v = lua_tostring(L, -1);
+                if (v && *v) {
+                    g_string_append_printf(s, "%s%s", s->len ? "," : "", v);
+                }
+            }
+            lua_pop(L, 1);
+        }
+        out = g_string_free(s, false);
+    }
+    lua_pop(L, 1);
+    return out;
+}
+
+static bool lua_field_present(lua_State *L, int tbl_idx, const char *field) {
+    lua_getfield(L, tbl_idx, field);
+    bool present = !lua_isnil(L, -1);
+    lua_pop(L, 1);
+    return present;
+}
+
 static void register_lua_cmd_from_table(lua_State *L, int cmd_idx, const char *cname,
                                         ProtocolProfile *p, const char *pack_name,
                                         const char *pack_file, bool pack_enabled) {
@@ -551,6 +723,10 @@ static void register_lua_cmd_from_table(lua_State *L, int cmd_idx, const char *c
     }
     g_autofree char *sig = lua_field_dup_str(L, cmd_idx, "signature");
     g_autofree char *desc = lua_field_dup_str(L, cmd_idx, "description");
+    g_autofree char *handler = lua_field_dup_str(L, cmd_idx, "handler");
+    g_autofree char *webhook = lua_field_dup_str(L, cmd_idx, "webhook");
+    g_autofree char *exec_cmd = lua_field_dup_str(L, cmd_idx, "exec");
+    g_autofree char *reply = lua_field_dup_str(L, cmd_idx, "reply");
     bool hdr = lua_field_bool(L, cmd_idx, "header", true);
     bool body = lua_field_bool(L, cmd_idx, "body", false);
     bool en = pack_enabled && lua_field_bool(L, cmd_idx, "enabled", true);
@@ -558,9 +734,36 @@ static void register_lua_cmd_from_table(lua_State *L, int cmd_idx, const char *c
     if (timeout <= 0 || timeout > 600) {
         timeout = 30;
     }
-    g_autofree char *target = g_strdup_printf("file:%s#%s", pack_file, cname);
-    profile_add_pack_command(p, pack_name, cname, sig, desc, hdr, body, CMD_HANDLER_LUA, target,
-                             timeout, en);
+
+    lua_getfield(L, cmd_idx, "run");
+    bool has_run = lua_isfunction(L, -1);
+    lua_pop(L, 1);
+
+    CustomCommandHandler hkind = CMD_HANDLER_LUA;
+    g_autofree char *target = NULL;
+    if (webhook && *webhook) {
+        hkind = CMD_HANDLER_WEBHOOK;
+        target = g_strdup(webhook);
+    } else if (exec_cmd && *exec_cmd) {
+        hkind = CMD_HANDLER_EXEC;
+        target = g_strdup(exec_cmd);
+    } else if (handler && (g_ascii_strcasecmp(handler, "event") == 0 ||
+                           g_ascii_strcasecmp(handler, "log") == 0 ||
+                           g_ascii_strcasecmp(handler, "none") == 0)) {
+        hkind = CMD_HANDLER_EVENT;
+        target = g_strdup(reply ? reply : "");
+    } else if (handler && g_ascii_strcasecmp(handler, "external") == 0) {
+        hkind = CMD_HANDLER_EXTERNAL;
+        target = g_strdup("");
+    } else if (!has_run) {
+        // Scriptless declarative command inside a Lua pack (no run() function required).
+        hkind = CMD_HANDLER_EVENT;
+        target = g_strdup(reply ? reply : "");
+    } else {
+        hkind = CMD_HANDLER_LUA;
+        target = g_strdup_printf("file:%s#%s", pack_file, cname);
+    }
+    profile_add_pack_command(p, pack_name, cname, sig, desc, hdr, body, hkind, target, timeout, en);
 }
 
 bool lua_pack_load_file(ProtocolProfile *p, const char *path, char *err, size_t err_size) {
@@ -640,10 +843,34 @@ bool lua_pack_load_file(ProtocolProfile *p, const char *path, char *err, size_t 
 
     g_autofree char *desc = lua_field_dup_str(L, root_idx, "description");
     g_autofree char *instr = lua_field_dup_str(L, root_idx, "instructions");
-    bool enabled = lua_field_bool(L, root_idx, "enabled", true);
+    bool is_persona = lua_field_bool(L, root_idx, "persona", false);
+    bool enabled = lua_field_present(L, root_idx, "enabled")
+                       ? lua_field_bool(L, root_idx, "enabled", !is_persona)
+                       : !is_persona;
 
-    profile_upsert_custom_pack(p, name, desc ? desc : "", instr ? instr : "", enabled, path);
+    PackInfo *pk =
+        profile_upsert_custom_pack(p, name, desc ? desc : "", instr ? instr : "", enabled, path);
+    if (pk) {
+        g_autofree char *aname = lua_field_dup_str(L, root_idx, "agent_name");
+        g_autofree char *arole = lua_field_dup_str(L, root_idx, "role");
+        g_autofree char *sprompt = lua_field_dup_str(L, root_idx, "system_prompt");
+        bool rprompt = lua_field_bool(L, root_idx, "replace_prompt", false);
+        bool has_scr = lua_field_present(L, root_idx, "scratch");
+        bool scr_en = has_scr ? lua_field_bool(L, root_idx, "scratch", false) : false;
+        g_autofree char *ppacks = lua_field_csv_or_str(L, root_idx, "packs");
+        g_autofree char *penable = lua_field_csv_or_str(L, root_idx, "enable");
+        g_autofree char *pdisable = lua_field_csv_or_str(L, root_idx, "disable");
+        int wake_iv = lua_field_int(L, root_idx, "wake_interval", 0);
+        g_autofree char *wprompt = lua_field_dup_str(L, root_idx, "wake_prompt");
+        lua_getfield(L, root_idx, "watch");
+        bool has_watch = lua_isfunction(L, -1);
+        lua_pop(L, 1);
+        int watch_iv = lua_field_int(L, root_idx, "watch_interval", has_watch ? 30 : 0);
+        profile_set_pack_persona(pk, is_persona, aname, arole, sprompt, rprompt, has_scr, scr_en,
+                                 ppacks, penable, pdisable, wake_iv, wprompt, has_watch, watch_iv);
+    }
     profile_clear_pack_commands(p, name);
+    profile_clear_pack_skills(p, name);
 
     lua_getfield(L, root_idx, "commands");
     if (lua_istable(L, -1)) {
@@ -660,6 +887,46 @@ bool lua_pack_load_file(ProtocolProfile *p, const char *path, char *err, size_t 
                 }
                 if (cname && *cname) {
                     register_lua_cmd_from_table(L, val_idx, cname, p, name, path, enabled);
+                }
+            }
+            lua_pop(L, 1);
+        }
+    }
+    lua_pop(L, 1);
+
+    // Optional bundled skills: skills = { ["risk-rules"] = { summary = "...", body = "..." } }
+    // or skills = { ["risk-rules"] = "markdown..." }
+    lua_getfield(L, root_idx, "skills");
+    if (lua_istable(L, -1)) {
+        int skills_idx = lua_gettop(L);
+        lua_pushnil(L);
+        while (lua_next(L, skills_idx) != 0) {
+            int val_idx = lua_gettop(L);
+            if (lua_type(L, -2) == LUA_TSTRING) {
+                const char *sname = lua_tostring(L, -2);
+                if (sname && profile_valid_slug(sname)) {
+                    if (lua_isstring(L, val_idx)) {
+                        const char *sbody = lua_tostring(L, val_idx);
+                        if (sbody && *sbody) {
+                            profile_add_addon_skill(p, name, sname, "", sbody);
+                        }
+                    } else if (lua_istable(L, val_idx)) {
+                        g_autofree char *sum = lua_field_dup_str(L, val_idx, "summary");
+                        g_autofree char *sbody = lua_field_dup_str(L, val_idx, "body");
+                        g_autofree char *sfile = lua_field_dup_str(L, val_idx, "file");
+                        if ((!sbody || !*sbody) && sfile && *sfile) {
+                            g_autofree char *fp =
+                                g_path_is_absolute(sfile)
+                                    ? g_strdup(sfile)
+                                    : g_build_filename(pack_dir, sfile, NULL);
+                            g_free(sbody);
+                            sbody = NULL;
+                            g_file_get_contents(fp, &sbody, NULL, NULL);
+                        }
+                        if (sbody && *sbody) {
+                            profile_add_addon_skill(p, name, sname, sum ? sum : "", sbody);
+                        }
+                    }
                 }
             }
             lua_pop(L, 1);
@@ -694,6 +961,66 @@ bool lua_pack_set_file_enabled(const char *path, bool enabled) {
 
 // ---------- Lua Command Execution ----------
 
+static void attach_lua_images_field(lua_State *L, int tbl_idx, LuaExecCtx *ctx) {
+    if (!ctx || !ctx->tc) {
+        return;
+    }
+    lua_getfield(L, tbl_idx, "images");
+    if (!lua_istable(L, -1)) {
+        lua_pop(L, 1);
+        return;
+    }
+    int arr_idx = lua_gettop(L);
+    size_t n = MIN(lua_objlen(L, arr_idx), (size_t)4);
+    for (size_t i = 1; i <= n; i++) {
+        lua_rawgeti(L, arr_idx, (int)i);
+        if (lua_isstring(L, -1)) {
+            const char *s = lua_tostring(L, -1);
+            if (s && *s) {
+                g_autofree char *res = NULL;
+                const char *tgt = s;
+                if (!g_str_has_prefix(s, "data:image/") && !g_str_has_prefix(s, "https://") &&
+                    !g_str_has_prefix(s, "http://")) {
+                    res = resolve_lua_path(ctx, s);
+                    tgt = res;
+                }
+                tool_context_attach_image(ctx->tc, tgt, NULL, NULL, 0);
+            }
+        } else if (lua_istable(L, -1)) {
+            int item_idx = lua_gettop(L);
+            g_autofree char *detail = lua_field_dup_str(L, item_idx, "detail");
+            lua_getfield(L, item_idx, "bytes");
+            if (lua_isstring(L, -1)) {
+                size_t blen = 0;
+                const char *bdata = lua_tolstring(L, -1, &blen);
+                g_autofree char *mime = lua_field_dup_str(L, item_idx, "mime");
+                tool_context_attach_image_bytes(ctx->tc, (const unsigned char *)bdata, blen,
+                                                mime ? mime : "image/png", detail, NULL, 0);
+                lua_pop(L, 1);
+            } else {
+                lua_pop(L, 1);
+                g_autofree char *url = lua_field_dup_str(L, item_idx, "url");
+                if (!url) {
+                    url = lua_field_dup_str(L, item_idx, "path");
+                }
+                if (url && *url) {
+                    g_autofree char *res = NULL;
+                    const char *tgt = url;
+                    if (!g_str_has_prefix(url, "data:image/") &&
+                        !g_str_has_prefix(url, "https://") &&
+                        !g_str_has_prefix(url, "http://")) {
+                        res = resolve_lua_path(ctx, url);
+                        tgt = res;
+                    }
+                    tool_context_attach_image(ctx->tc, tgt, detail, NULL, 0);
+                }
+            }
+        }
+        lua_pop(L, 1);
+    }
+    lua_pop(L, 1);
+}
+
 static char *extract_lua_return(lua_State *L, int base_top, const char **kind) {
     int nret = lua_gettop(L) - base_top;
     if (nret <= 0) {
@@ -701,8 +1028,9 @@ static char *extract_lua_return(lua_State *L, int base_top, const char **kind) {
         return g_strdup("");
     }
     int first = base_top + 1;
-    // Form 1: colo.ok("...") / colo.err("...") table { ok = bool, output = string }
+    // Form 1: colo.ok("...") / colo.err("...") table { ok = bool, output = string, images = {...} }
     if (lua_istable(L, first)) {
+        attach_lua_images_field(L, first, get_exec_ctx(L));
         lua_getfield(L, first, "ok");
         bool has_ok = !lua_isnil(L, -1);
         bool ok_val = lua_toboolean(L, -1) != 0;
@@ -756,8 +1084,9 @@ static char *extract_lua_return(lua_State *L, int base_top, const char **kind) {
     return s ? g_strndup(s, len) : g_strdup("");
 }
 
-char *lua_pack_execute(const CommandSpec *spec, const char *root_path, const char *argument,
-                       const char *body, volatile gint *cancel_flag, const char **kind) {
+char *lua_pack_execute(ToolContext *tc, const CommandSpec *spec, const char *root_path,
+                       const char *argument, const char *body, volatile gint *cancel_flag,
+                       const char **kind) {
     *kind = "err";
     const char *cname = (spec && spec->name) ? spec->name : "lua";
     const char *target = (spec && spec->handler_target) ? spec->handler_target : "";
@@ -785,8 +1114,10 @@ char *lua_pack_execute(const CommandSpec *spec, const char *root_path, const cha
 
     int timeout_sec = (spec && spec->timeout_sec > 0) ? spec->timeout_sec : 30;
     LuaExecCtx ctx = {
+        .tc = tc,
         .root_path = (root_path && *root_path) ? root_path : ".",
         .pack_dir = pack_dir,
+        .pack_name = (spec && spec->pack_name) ? spec->pack_name : cname,
         .deadline_us = g_get_monotonic_time() + (gint64)timeout_sec * G_USEC_PER_SEC,
         .cancel_flag = cancel_flag,
     };
@@ -914,4 +1245,72 @@ finish:
         return g_strdup_printf("%s\n%s", cname, escaped);
     }
     return g_strdup_printf("%s ok", cname);
+}
+
+char *lua_pack_run_watcher(const char *pack_path, const char *pack_name, const char *root_path,
+                           volatile gint *cancel_flag) {
+    if (!pack_path || !*pack_path || !g_str_has_suffix(pack_path, ".lua")) {
+        return NULL;
+    }
+    lua_State *L = luaL_newstate();
+    if (!L) {
+        return NULL;
+    }
+    luaL_openlibs(L);
+    g_autofree char *pack_dir = g_path_get_dirname(pack_path);
+    LuaExecCtx ctx = {
+        .root_path = (root_path && *root_path) ? root_path : ".",
+        .pack_dir = pack_dir,
+        .pack_name = (pack_name && *pack_name) ? pack_name : "watch",
+        .deadline_us = g_get_monotonic_time() + 15 * G_USEC_PER_SEC,
+        .cancel_flag = cancel_flag,
+    };
+    register_colo_lib(L, &ctx);
+    lua_sethook(L, lua_watchdog_hook, LUA_MASKCOUNT, 10000);
+
+    char *trigger = NULL;
+    if (luaL_loadfile(L, pack_path) != 0 || lua_pcall(L, 0, 1, 0) != 0) {
+        goto done;
+    }
+    if (!lua_istable(L, -1)) {
+        goto done;
+    }
+    lua_getfield(L, -1, "watch");
+    if (!lua_isfunction(L, -1)) {
+        goto done;
+    }
+    lua_createtable(L, 0, 3);
+    lua_pushstring(L, ctx.pack_name);
+    lua_setfield(L, -2, "pack");
+    lua_pushstring(L, ctx.root_path);
+    lua_setfield(L, -2, "root");
+    lua_pushnumber(L, (lua_Number)(g_get_real_time() / G_USEC_PER_SEC));
+    lua_setfield(L, -2, "now");
+    if (lua_pcall(L, 1, 1, 0) != 0) {
+        goto done;
+    }
+    if (lua_isstring(L, -1)) {
+        const char *s = lua_tostring(L, -1);
+        if (s && *s) {
+            trigger = g_strstrip(g_strdup(s));
+            if (!*trigger) {
+                g_clear_pointer(&trigger, g_free);
+            }
+        }
+    } else if (lua_istable(L, -1)) {
+        bool wake = lua_field_bool(L, -1, "wake", true);
+        if (wake) {
+            g_autofree char *msg = lua_field_dup_str(L, -1, "message");
+            if (msg && *msg) {
+                trigger = g_strstrip(g_strdup(msg));
+                if (!*trigger) {
+                    g_clear_pointer(&trigger, g_free);
+                }
+            }
+        }
+    }
+
+done:
+    lua_close(L);
+    return trigger;
 }

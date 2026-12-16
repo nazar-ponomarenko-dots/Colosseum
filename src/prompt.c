@@ -21,7 +21,12 @@ static void append_order_list(GString *out, const ProtocolProfile *p) {
         any = true;
     }
     if (p->enable_say) {
-        g_string_append_printf(out, "%s`&say` (if speaking to the user)", any ? ", " : "");
+        if (p->require_final_say) {
+            g_string_append_printf(out, "%s`&say` (mid-task note) or `&final` (final answer)",
+                                   any ? ", " : "");
+        } else {
+            g_string_append_printf(out, "%s`&say` (if speaking to the user)", any ? ", " : "");
+        }
         any = true;
     }
     g_string_append_printf(out, "%saction commands, then `&end`", any ? ", then " : "");
@@ -38,6 +43,11 @@ static const CommandSpec *first_enabled_action(const ProtocolProfile *p) {
 }
 
 char *prompt_build(const ProtocolProfile *p) {
+    if (p && p->plain_chat) {
+        return g_strdup((p->custom_system_prompt && *p->custom_system_prompt)
+                            ? p->custom_system_prompt
+                            : "");
+    }
     GString *out = g_string_new(NULL);
     bool has_fs = profile_has_pack_enabled(p, PACK_FS);
     bool has_exec = profile_has_pack_enabled(p, PACK_EXEC);
@@ -45,12 +55,19 @@ char *prompt_build(const ProtocolProfile *p) {
     bool has_skills = profile_has_command(p, "skill");
     bool has_look = profile_has_command(p, "look");
 
+    bool has_custom_prompt = p->custom_system_prompt && *p->custom_system_prompt;
+    bool replace_prompt = p->replace_system_prompt && has_custom_prompt;
+
     // Opening
-    g_string_append_printf(
-        out,
-        "You are an AI agent running in %s, %s. Help the user accomplish their goals using "
-        "plain-text `&` commands executed by the harness.\n\n",
-        p->agent_name, p->role_description);
+    if (replace_prompt) {
+        g_string_append_printf(out, "%s\n\n", p->custom_system_prompt);
+    } else {
+        g_string_append_printf(
+            out,
+            "You are an AI agent running in %s, %s. Help the user accomplish their goals using "
+            "plain-text `&` commands executed by the harness.\n\n",
+            p->agent_name, p->role_description);
+    }
 
     // # Message format
     g_string_append(out, "# Message format\n");
@@ -95,9 +112,16 @@ char *prompt_build(const ProtocolProfile *p) {
         "command output before the harness returns it.\n"
         "- **No closing or XML/DSML tags:** Blocks end at the next `&` command or `&end`. Never "
         "output `</&bash>`, `</parameter>`, `<invoke>`, `<tool_call>`, or `<｜DSML｜>`.\n"
-        "- **No narration between commands:** Text after a command line becomes part of its body.");
+        "- **No preamble or narration between commands:** Never write bare prose before the first "
+        "`&` command — start immediately on line 1 with `&` at column 0. Text after a command line "
+        "becomes part of its body.");
     if (p->enable_say) {
-        g_string_append(out, " Text for the user goes only in `&say` before action commands.\n");
+        if (p->require_final_say) {
+            g_string_append(out, " Text for the user goes only in `&say` (mid-task, before action "
+                                 "commands) or `&final` (final answer that ends your turn).\n");
+        } else {
+            g_string_append(out, " Text for the user goes only in `&say` before action commands.\n");
+        }
     } else {
         g_string_append(out, "\n");
     }
@@ -118,7 +142,7 @@ char *prompt_build(const ProtocolProfile *p) {
         }
         g_string_append(out, ") are English; user-facing blocks (");
         bool first_u = true;
-        const char *u_cmds[] = {"say", "todo", "ask", "status"};
+        const char *u_cmds[] = {"say", "final", "todo", "ask", "status"};
         for (size_t i = 0; i < G_N_ELEMENTS(u_cmds); i++) {
             if (profile_has_command(p, u_cmds[i])) {
                 g_string_append_printf(out, "%s`&%s`", first_u ? "" : ", ", u_cmds[i]);
@@ -129,25 +153,38 @@ char *prompt_build(const ProtocolProfile *p) {
     }
     g_string_append(out, "\n");
 
-    // # Identity
-    g_string_append_printf(
-        out,
-        "# Identity\n"
-        "Your harness name is %s (keep it untranslated). If asked who you are, answer briefly: "
-        "your name, the active model from `§env` (never guess it), and your capabilities from the "
-        "command list below. Do not claim capabilities not present here.\n\n",
-        p->agent_name);
+    // # Identity & Custom system instructions
+    if (!replace_prompt) {
+        g_string_append_printf(
+            out,
+            "# Identity\n"
+            "Your harness name is %s (keep it untranslated). If asked who you are, answer briefly: "
+            "your name, the active model from `§env` (never guess it), and your capabilities from "
+            "the command list below. Do not claim capabilities not present here.\n\n",
+            p->agent_name);
+        if (has_custom_prompt) {
+            g_string_append_printf(out, "# System instructions\n%s\n\n", p->custom_system_prompt);
+        }
+    }
 
     // # Communication & work style
-    if (p->enable_say || p->enable_status || p->enable_ask) {
+    if (!replace_prompt && (p->enable_say || p->enable_status || p->enable_ask)) {
         g_string_append(out, "# Communication & work style\n");
         if (p->enable_say) {
-            g_string_append(
+            g_string_append_printf(
                 out,
                 "- **Concise and direct:** Lead final answers with the outcome, not a step-by-step "
-                "log. Cite `file_path:line_number` when referring to code.\n"
-                "- **Intermediate `&say`:** Send mid-task `&say` only for real information "
-                "(discovery, tradeoff, or blocker). Do not narrate routine tool calls.\n");
+                "log.%s\n",
+                has_fs ? " Cite `file_path:line_number` when referring to code." : "");
+            if (p->require_final_say) {
+                g_string_append_printf(
+                    out,
+                    "- **Progress vs. Final (`&say` vs. `&final`):** %sSend `&say` mid-task only "
+                    "for real discoveries, tradeoffs, or blockers, and pair it with your next "
+                    "action commands — `&say` NEVER ends your turn. Use `&final` only once the "
+                    "entire request is genuinely complete.\n",
+                    p->enable_status ? "Use `&status` for short progress labels. " : "");
+            }
         }
         g_string_append(
             out,
@@ -176,14 +213,19 @@ char *prompt_build(const ProtocolProfile *p) {
 
     // # Final report
     if (p->enable_say && p->require_final_say) {
-        g_string_append(
+        g_string_append_printf(
             out,
             "# Final report\n"
-            "A message without action commands ends your turn. At depth 0, your final message "
-            "**MUST** contain `&say` followed by `&end`, stating concisely: the outcome and "
-            "changed files, checks actually run and their results, and any caveats or questions. "
-            "If you created a `&todo`, include the updated `&todo` with completed items marked "
-            "`[x]` right before `&say`.\n\n");
+            "Only `&final` (with no action commands) ends your turn at depth 0. Never send an "
+            "actionless `&say` intending to continue later — pair progress notes with your next "
+            "commands, or run the commands directly. Once the entire request is finished, "
+            "send `&final` followed by `&end`, stating concisely: the outcome%s, "
+            "checks actually run and their results, and any caveats or questions.%s\n\n",
+            has_fs ? " and changed files" : "",
+            p->enable_todo
+                ? " If you created a `&todo`, include the updated `&todo` with all completed items "
+                  "marked `[x]` right before `&final`."
+                : "");
     } else if (!p->enable_say) {
         g_string_append(
             out,
@@ -208,7 +250,7 @@ char *prompt_build(const ProtocolProfile *p) {
             "whenever major discoveries change the approach. Keep `&todo` concise in the user's "
             "language with at most one `[~]` item, include an updated `&todo` in the same batch "
             "whenever a step finishes and the next begins so live progress stays accurate, and "
-            "mark all items `[x]` before final `&say`.\n\n");
+            "mark all items `[x]` before `&final`.\n\n");
     }
 
     // # Commands
@@ -243,12 +285,12 @@ char *prompt_build(const ProtocolProfile *p) {
         g_string_append(
             out,
             "# Workspace scratch & sketchpad\n"
-            "Two paths inside `.colosseum/` are writable for your own use without cluttering the "
-            "project repository:\n"
-            "- `.colosseum/tmp/`: temporary scratch scripts, smoke tests, screenshots, and "
-            "throwaway artifacts (prefer this over `/tmp` so temp artifacts stay tidy).\n"
-            "- `.colosseum/sketchpad/`: persistent working notes, design sketches, and findings "
-            "across turns and compactions (e.g. `.colosseum/sketchpad/notes.md`).\n"
+            "- Prefer the OS temp directory (`temp:` in `§env`) for throwaway downloads, browser "
+            "profiles, and temporary test output so you never leave `.colosseum/` folders inside "
+            "the user's Desktop or clean directories.\n"
+            "- Inside a project repository, two workspace-local paths inside `.colosseum/` are "
+            "also writable when needed: `.colosseum/tmp/` (project-local scratch scripts/shots) "
+            "and `.colosseum/sketchpad/` (persistent notes across compactions).\n"
             "All other `.colosseum/` paths are reserved for the harness.\n\n");
     }
 
@@ -293,7 +335,7 @@ char *prompt_build(const ProtocolProfile *p) {
                 "parallel edits (`role=work owns=<globs>`), or independent critique "
                 "(`role=review`, no `fork`) with a self-contained English brief. Use `&wait` to "
                 "collect `§from` reports, `&submsg` to follow up, and `&subfree <name1>,<name2>` "
-                "to free finished subagents once no longer needed (before your final `&say`). "
+                "to free finished subagents once no longer needed (before `&final`). "
                 "Subagents (depth >= 1) already know protocol syntax and `&report` — put all "
                 "findings directly inside the `&report` body (never empty, never write "
                 "`.colosseum/reports/` manually) and do not put unescaped `&report` or `&end` "
@@ -338,7 +380,15 @@ char *prompt_build(const ProtocolProfile *p) {
         g_string_append(out, "&end\n\n");
     }
     if (p->enable_say) {
-        g_string_append(out, "Final report:\n&say\nDone. Updated `file.ext:10` and verified.\n&end\n\n");
+        if (p->require_final_say) {
+            g_string_append_printf(
+                out, "Final report (ends turn):\n&final\n%s\n&end\n\n",
+                has_fs ? "Done. Updated `file.ext:10` and verified." : "Done. Task completed.");
+        } else {
+            g_string_append_printf(
+                out, "Final report:\n&say\n%s\n&end\n\n",
+                has_fs ? "Done. Updated `file.ext:10` and verified." : "Done. Task completed.");
+        }
     }
 
     // # End of message

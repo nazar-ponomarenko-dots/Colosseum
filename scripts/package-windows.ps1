@@ -1,5 +1,5 @@
 param(
-  [string]$Version = "1.5.1",
+  [string]$Version = "1.6.0",
   [string]$Tag = "",
   [string]$BuildDir = "build-release",
   [switch]$SkipTests,
@@ -108,34 +108,27 @@ Remove-Item -Force -ErrorAction SilentlyContinue $ZipPath
 Compress-Archive -Path $StageDir -DestinationPath $ZipPath -CompressionLevel Optimal
 Write-Host "Created portable archive: $ZipPath"
 
-# Build Native Vesper-Themed Windows Setup Installer (.exe)
+# Build Native Lightweight Online Windows Setup Installer (.exe, ~250 KB, downloads latest GitHub release)
 $SetupPath = Join-Path $DistRoot "$StageName-setup.exe"
 if (-not $NoInstaller) {
-  Write-Host "Building native Vesper-themed Windows Setup Installer..."
+  Write-Host "Building native lightweight online Windows Setup Installer..."
   $InstBuildDir = Join-Path $BuildPath "installer"
   New-Item -ItemType Directory -Force -Path $InstBuildDir | Out-Null
   $InstRes = Join-Path $InstBuildDir "installer.res"
-  $InstStub = Join-Path $InstBuildDir "colosseum-installer-stub.exe"
   $InstRc = Join-Path $RepoRoot "packaging\windows\installer\installer.rc"
   $InstSrc = Join-Path $RepoRoot "packaging\windows\installer\installer.c"
 
   & "$MsysPrefix\bin\windres.exe" $InstRc -O coff -o $InstRes
   if ($LASTEXITCODE -ne 0) { throw "windres failed for installer.rc" }
 
+  Remove-Item -Force -ErrorAction SilentlyContinue $SetupPath
   $CcBin = if (Test-Path "$MsysPrefix\bin\cc.exe") { "$MsysPrefix\bin\cc.exe" } else { "$MsysPrefix\bin\gcc.exe" }
   & $CcBin -O2 -Wall -Wextra -municode -mwindows "-DAPP_VERSION_RAW=$Version" `
-    $InstSrc $InstRes -o $InstStub `
+    $InstSrc $InstRes -o $SetupPath `
     "-Wl,-Bstatic" -lz "-Wl,-Bdynamic" `
-    -lgdiplus -ldwmapi -lcomctl32 -lole32 -lshell32 -luuid -ladvapi32 -lgdi32 -luser32
-  if ($LASTEXITCODE -ne 0) { throw "Installer stub compilation failed" }
-
-  # Assemble self-extracting setup.exe = [stub] + [portable zip] + [24-byte COLOSFX1 footer]
-  Remove-Item -Force -ErrorAction SilentlyContinue $SetupPath
-  $packProc = Start-Process -FilePath $InstStub -ArgumentList @("--pack-sfx", $ZipPath, $SetupPath) -Wait -PassThru
-  if ($packProc.ExitCode -ne 0 -or -not (Test-Path $SetupPath)) {
-    throw "Installer SFX packing failed (exit $($packProc.ExitCode))"
-  }
-  Write-Host "Created Vesper-themed native Windows Setup installer: $SetupPath ($([math]::Round((Get-Item $SetupPath).Length / 1MB, 2)) MB)"
+    -lwinhttp -lbcrypt -lgdiplus -ldwmapi -lcomctl32 -lole32 -lshell32 -luuid -ladvapi32 -lgdi32 -luser32
+  if ($LASTEXITCODE -ne 0) { throw "Online installer compilation failed" }
+  Write-Host "Created lightweight online Windows Setup installer: $SetupPath ($([math]::Round((Get-Item $SetupPath).Length / 1KB, 1)) KB)"
 }
 
 # Generate SHA256SUMS.txt

@@ -3,6 +3,7 @@
 
   const state = {
     status: null,
+    profile: null,
     sessions: [],
     activeSession: null,
     themes: [],
@@ -826,7 +827,10 @@
     document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${name}`));
     setSidebarOpen(false);
     if (name === "chat") $("composer-input").focus();
-    if (name === "packs") loadPacks();
+    if (name === "packs") {
+      loadProfile();
+      loadPacks();
+    }
     if (name === "mcp") loadMcpServers();
     if (name === "themes") renderThemesGallery();
     if (name === "providers") loadProviders();
@@ -2162,7 +2166,180 @@
     }
   }
 
-  // ---------- Packs Studio ----------
+  // ---------- Agent Mode, Profile & Packs Studio ----------
+
+  function modeDisplayLabel(mode) {
+    if (!mode || mode === "agent-coding") return "Agent Coding";
+    if (mode === "chat") return "Chat";
+    if (mode === "custom") return "Custom";
+    return mode;
+  }
+
+  function renderProfileStudio() {
+    const prof = state.profile;
+    if (!prof) return;
+    const mode = prof.mode || "agent-coding";
+    const isChat = !!prof.plain_chat;
+    const isCoding = mode === "agent-coding";
+
+    const modeChip = $("composer-mode-chip");
+    if (modeChip) {
+      modeChip.textContent = modeDisplayLabel(mode);
+      modeChip.title = isChat
+        ? "Pure LLM Chat mode (zero &-protocol) — click to switch"
+        : `Active mode: ${modeDisplayLabel(mode)} — click to configure`;
+    }
+    const packsChip = $("composer-packs-chip");
+    if (packsChip) packsChip.hidden = isChat;
+
+    const hintEl = $("active-mode-hint");
+    if (hintEl) {
+      hintEl.textContent = isChat
+        ? "Pure LLM Chat (no &-protocol, no packs)"
+        : isCoding
+        ? "Agent Coding (default coding harness)"
+        : mode === "custom"
+        ? "Custom (full manual control)"
+        : `Persona: ${mode}`;
+    }
+
+    // Build mode cards: Agent Coding, Chat, Custom, plus installed Persona addons
+    const grid = $("mode-cards-grid");
+    if (grid) {
+      const cards = [
+        {
+          id: "agent-coding",
+          name: "Agent Coding",
+          badge: "default",
+          desc: "Standard coding agent with & protocol, filesystem, shell, web, vision, subagents & MCP.",
+        },
+        {
+          id: "chat",
+          name: "Chat",
+          badge: "plain LLM",
+          desc: "Pure conversation with any system prompt — zero packs and zero &-protocol overhead.",
+        },
+        {
+          id: "custom",
+          name: "Custom",
+          badge: "manual",
+          desc: "Unlock full manual control over packs, individual commands, identity & system prompt.",
+        },
+      ];
+      (prof.personas || []).forEach((ps) => {
+        cards.push({
+          id: ps.name,
+          name: ps.agent_name || ps.name,
+          badge: ps.has_watcher ? "persona · watch" : "persona",
+          desc: ps.description || `Custom persona addon (${ps.name})`,
+        });
+      });
+      grid.innerHTML = cards
+        .map(
+          (c) => `
+          <button type="button" class="mode-card ${mode === c.id ? "active" : ""}" data-mode="${esc(c.id)}">
+            <div class="mode-card-top">
+              <span class="mode-card-name">${esc(c.name)}</span>
+              <span class="mode-card-badge">${mode === c.id ? "active" : esc(c.badge)}</span>
+            </div>
+            <div class="mode-card-desc">${esc(c.desc)}</div>
+          </button>`
+        )
+        .join("");
+      grid.querySelectorAll(".mode-card").forEach((btn) => {
+        btn.addEventListener("click", () => switchAgentMode(btn.dataset.mode));
+      });
+    }
+
+    // Populate Identity & System Prompt editor
+    const idRow = $("prof-identity-row");
+    const protoOpts = $("prof-protocol-opts");
+    const coreToggles = $("prof-core-toggles");
+    const chatBanner = $("chat-mode-banner");
+    const packsWrap = $("packs-lists-wrap");
+    if (idRow) idRow.hidden = isChat;
+    if (protoOpts) protoOpts.hidden = isChat;
+    if (coreToggles) coreToggles.hidden = isCoding || isChat;
+    if (chatBanner) chatBanner.hidden = !isChat;
+    if (packsWrap) packsWrap.hidden = isChat;
+
+    const pTitle = $("profile-editor-title");
+    const pSub = $("profile-editor-sub");
+    const pLbl = $("prof-prompt-label");
+    if (pTitle) pTitle.textContent = isChat ? "Chat System Prompt" : "Identity & System Prompt";
+    if (pSub) {
+      pSub.textContent = isChat
+        ? "Sent directly as the model's system message (leave empty for no system prompt)."
+        : isCoding
+        ? "Add extra system instructions on top of Agent Coding, or switch to Custom / Chat above."
+        : "Full control over agent identity, custom system prompt, and core protocol commands.";
+    }
+    if (pLbl) pLbl.textContent = isChat ? "System Prompt (sent verbatim)" : "Custom System Prompt";
+
+    if ($("prof-agent-name")) $("prof-agent-name").value = prof.agent_name || "";
+    if ($("prof-agent-role")) $("prof-agent-role").value = prof.role_description || "";
+    if ($("prof-system-prompt")) $("prof-system-prompt").value = prof.system_prompt || "";
+    if ($("prof-replace-prompt")) $("prof-replace-prompt").checked = !!prof.replace_system_prompt;
+    if ($("prof-en-status")) $("prof-en-status").checked = !!prof.enable_status;
+    if ($("prof-en-ask")) $("prof-en-ask").checked = !!prof.enable_ask;
+    if ($("prof-en-plan")) $("prof-en-plan").checked = !!prof.enable_plan;
+    if ($("prof-en-todo")) $("prof-en-todo").checked = !!prof.enable_todo;
+    if ($("prof-en-say")) $("prof-en-say").checked = !!prof.enable_say;
+    if ($("prof-en-final")) $("prof-en-final").checked = !!prof.require_final_say;
+  }
+
+  async function loadProfile() {
+    try {
+      const res = await api("/api/profile");
+      state.profile = res.profile || null;
+      renderProfileStudio();
+    } catch (_) {}
+  }
+
+  async function switchAgentMode(mode) {
+    try {
+      const res = await api("/api/profile", { method: "PATCH", body: { mode } });
+      state.profile = res.profile || null;
+      renderProfileStudio();
+      await loadPacks();
+      if (!$("prompt-preview-card").hidden) await loadPromptPreview();
+      toast(`Switched mode to ${modeDisplayLabel(mode)}`);
+    } catch (e) {
+      toast(e.message, "err");
+    }
+  }
+
+  async function saveProfileEditor() {
+    if (!state.profile) return;
+    const isChat = !!state.profile.plain_chat;
+    const isCoding = (state.profile.mode || "agent-coding") === "agent-coding";
+    const body = {
+      system_prompt: $("prof-system-prompt").value,
+    };
+    if (!isChat) {
+      body.agent_name = $("prof-agent-name").value.trim();
+      body.role_description = $("prof-agent-role").value.trim();
+      body.replace_system_prompt = $("prof-replace-prompt").checked;
+      if (!isCoding) {
+        body.enable_status = $("prof-en-status").checked;
+        body.enable_ask = $("prof-en-ask").checked;
+        body.enable_plan = $("prof-en-plan").checked;
+        body.enable_todo = $("prof-en-todo").checked;
+        body.enable_say = $("prof-en-say").checked;
+        body.require_final_say = $("prof-en-final").checked;
+      }
+    }
+    try {
+      const res = await api("/api/profile", { method: "PATCH", body });
+      state.profile = res.profile || null;
+      renderProfileStudio();
+      await loadPacks();
+      if (!$("prompt-preview-card").hidden) await loadPromptPreview();
+      toast("Profile & system prompt saved");
+    } catch (e) {
+      toast(e.message, "err");
+    }
+  }
 
   async function loadPacks() {
     const res = await api("/api/packs");
@@ -2194,7 +2371,9 @@
         <div class="pack-card-hdr">
           <div class="pack-title-row">
             <span class="pack-name">${esc(pk.name)}</span>
-            <span class="pack-kind ${pk.builtin ? "" : "custom"}">${pk.builtin ? "built-in" : "custom"}</span>
+            <span class="pack-kind ${pk.builtin ? "" : "custom"}">${pk.builtin ? "built-in" : pk.is_persona ? "persona" : "custom"}</span>
+            ${pk.has_watcher ? `<span class="pack-kind">watch · ${pk.watch_interval_sec || 30}s</span>` : ""}
+            ${(pk.skills && pk.skills.length) ? `<span class="pack-kind">${pk.skills.length} skill${pk.skills.length === 1 ? "" : "s"}</span>` : ""}
           </div>
           <label class="switch" title="Toggle ${esc(pk.name)} pack">
             <input type="checkbox" class="pack-toggle" data-pack="${esc(pk.name)}" ${pk.enabled ? "checked" : ""}>
@@ -2294,7 +2473,7 @@
         if (!confirm(`Delete custom pack '${b.dataset.pack}'?`)) return;
         try {
           await api(`/api/packs/${encodeURIComponent(b.dataset.pack)}`, { method: "DELETE" });
-          await loadPacks();
+          await Promise.all([loadProfile(), loadPacks()]);
           toast(`Deleted pack '${b.dataset.pack}'`);
         } catch (e) {
           toast(e.message, "err");
@@ -2312,18 +2491,33 @@
     $("prompt-meta").textContent = `${(res.chars || 0).toLocaleString()} chars · ~${(res.approx_tokens || 0).toLocaleString()} tokens`;
   }
 
-  const LUA_ADDON_TEMPLATE = `-- Colosseum LuaJIT Pack Addon
+  const LUA_ADDON_TEMPLATE = `-- Colosseum Harness LuaJIT Addon / Persona
 -- Available globals:
 --   ctx  = { command, pack, arg, body, root }
 --   colo = { ok(msg), err(msg), read(path), write(path, data), exists(path),
 --            list_dir(path), exec(cmd), http(method, url, body, headers),
---            json_encode(tbl), json_decode(str), env(name) }
+--            json_encode(tbl), json_decode(str), env(name),
+--            state_get(key), state_set(key, val),
+--            attach_image(path_or_url, detail), attach_image_bytes(bytes, mime, detail) }
 
 return {
   name = "mytools",
   description = "Custom LuaJIT tools for this agent",
   enabled = true,
-  instructions = "Use &hello <name> when asked for a custom greeting, or &count_lines <path> to count lines quickly.",
+  -- Set persona = true to turn this addon into a selectable Agent Mode:
+  -- persona = true,
+  -- agent_name = "My Specialist",
+  -- role = "a focused autonomous assistant",
+  -- system_prompt = "You are ...",
+  -- replace_prompt = true,
+  -- packs = { "web", "skills" },
+  -- enable = { "timer", "wait", "say", "final" },
+  -- disable = { "status", "ask", "plan", "todo" },
+  -- wake_interval = 300,
+  -- watch_interval = 30,
+  -- watch = function(ctx) return nil end,
+  -- skills = { ["guide"] = { summary = "Domain guide", body = "# Guide\\n..." } },
+  instructions = "Use &hello <name> when asked for a custom greeting.",
   commands = {
     hello = {
       signature = "&hello <name>",
@@ -2337,19 +2531,13 @@ return {
         return colo.ok("Hello, " .. ctx.arg .. "! Workspace: " .. ctx.root)
       end
     },
-    count_lines = {
-      signature = "&count_lines <path>",
-      description = "Count lines in a workspace file using LuaJIT.",
+    note = {
+      signature = "&note <topic>",
+      description = "Scriptless declarative command (records structured note without running any script).",
+      handler = "event",
+      reply = "Note recorded.",
       header = true,
-      body = false,
-      run = function(ctx)
-        if ctx.arg == "" then return colo.err("missing <path>") end
-        local text, err = colo.read(ctx.arg)
-        if not text then return colo.err(err or "failed to read file") end
-        local lines = 0
-        for _ in text:gmatch("[^\\n]+") do lines = lines + 1 end
-        return colo.ok(ctx.arg .. ": " .. tostring(lines) .. " non-empty lines (" .. tostring(#text) .. " bytes)")
-      end
+      body = true
     }
   }
 }
@@ -2379,15 +2567,16 @@ return {
         <label>Handler Type
           <select class="field-input cmd-handler">
             <option value="lua" ${h === "lua" ? "selected" : ""}>lua (LuaJIT script)</option>
-            <option value="exec" ${h === "exec" ? "selected" : ""}>exec (shell command)</option>
+            <option value="event" ${h === "event" ? "selected" : ""}>event (no script — declarative log/reply)</option>
             <option value="webhook" ${h === "webhook" ? "selected" : ""}>webhook (HTTP POST JSON)</option>
+            <option value="exec" ${h === "exec" ? "selected" : ""}>exec (shell command)</option>
             <option value="external" ${h === "external" ? "selected" : ""}>external (SSE + /api/tool-calls)</option>
           </select>
         </label>
         <label>Timeout (sec)<input type="number" class="field-input cmd-timeout" value="${esc(cmd.timeout || 30)}" min="1" max="600"></label>
       </div>
-      <label><span class="cmd-target-lbl">${isLua ? "LuaJIT Script (receives global ctx &amp; colo)" : "Target (shell command or URL)"}</span>
-        <textarea class="field-input mono-textarea cmd-target" rows="${isLua ? 4 : 1}" spellcheck="false" placeholder="${isLua ? 'if ctx.arg == "" then return colo.err("missing arg") end\nreturn colo.ok("Got: " .. ctx.arg)' : 'echo $COLO_ARG  OR  http://127.0.0.1:9000/hook'}">${esc(cmd.target || "")}</textarea>
+      <label><span class="cmd-target-lbl">${isLua ? "LuaJIT Script (receives global ctx &amp; colo)" : h === "event" ? "Optional static confirmation reply (leave blank for default ok)" : "Target (shell command or URL)"}</span>
+        <textarea class="field-input mono-textarea cmd-target" rows="${isLua ? 4 : 1}" spellcheck="false" placeholder="${isLua ? 'if ctx.arg == "" then return colo.err("missing arg") end\nreturn colo.ok("Got: " .. ctx.arg)' : h === "event" ? 'Recorded in journal.' : 'echo $COLO_ARG  OR  http://127.0.0.1:9000/hook'}">${esc(cmd.target || "")}</textarea>
       </label>
       <div class="lua-test-out" hidden></div>
       <div class="section-row">
@@ -2407,10 +2596,17 @@ return {
     const testOut = row.querySelector(".lua-test-out");
     hSel.addEventListener("change", () => {
       const luaNow = hSel.value === "lua";
-      tLbl.textContent = luaNow ? "LuaJIT Script (receives global ctx & colo)" : "Target (shell command or URL)";
+      const evNow = hSel.value === "event";
+      tLbl.textContent = luaNow
+        ? "LuaJIT Script (receives global ctx & colo)"
+        : evNow
+        ? "Optional static confirmation reply (leave blank for default ok)"
+        : "Target (shell command or URL)";
       tArea.rows = luaNow ? 4 : 1;
       tArea.placeholder = luaNow
         ? 'if ctx.arg == "" then return colo.err("missing arg") end\nreturn colo.ok("Got: " .. ctx.arg)'
+        : evNow
+        ? "Recorded in journal."
         : "echo $COLO_ARG  OR  http://127.0.0.1:9000/hook";
       testBtn.hidden = !luaNow;
       if (!luaNow) testOut.hidden = true;
@@ -2750,7 +2946,8 @@ return {
   }
 
   function getProvidersDirtyInfo() {
-    const provDirty = state.provSnapshot !== null && captureProviderFormState() !== state.provSnapshot;
+    const modalOpen = $("provider-modal") && !$("provider-modal").hidden;
+    const provDirty = modalOpen && state.provSnapshot !== null && captureProviderFormState() !== state.provSnapshot;
     const routingDirty =
       state.routingSnapshot !== null && captureRoutingFormState() !== state.routingSnapshot;
     return { provDirty, routingDirty, any: provDirty || routingDirty };
@@ -2888,6 +3085,22 @@ return {
     }, 500);
   }
 
+  function openProviderModal(p = null) {
+    if (p) {
+      editProviderInForm(p);
+    } else {
+      resetProviderForm();
+    }
+    $("provider-modal").hidden = false;
+    $("prov-name").focus();
+  }
+
+  function closeProviderModal() {
+    $("provider-modal").hidden = true;
+    if ($("prov-model-menu")) $("prov-model-menu").hidden = true;
+    resetProviderForm();
+  }
+
   function resetProviderForm() {
     $("prov-id").value = "";
     $("prov-name").value = "";
@@ -2897,7 +3110,6 @@ return {
     $("prov-model").value = "";
     $("prov-form-title").textContent = "Add Provider";
     $("btn-prov-submit").textContent = "Save & Select Provider";
-    $("btn-prov-cancel-edit").hidden = true;
     state.provFormModels = [];
     state.provModelsError = "";
     if ($("prov-models-status")) $("prov-models-status").textContent = "";
@@ -2936,10 +3148,10 @@ return {
     $("prov-model").value = p.model || "";
     $("prov-form-title").textContent = `Edit Provider: ${p.name || p.id}`;
     $("btn-prov-submit").textContent = "Update Provider";
-    $("btn-prov-cancel-edit").hidden = false;
     syncProviderKindPlaceholder();
     state.provSnapshot = captureProviderFormState();
     syncProvidersUnsavedUI();
+    $("provider-modal").hidden = false;
     $("prov-name").focus();
     if (p.has_key || p.kind === "gladius" || /^https?:\/\/(127\.0\.0\.1|localhost)/i.test(p.base_url || "")) {
       fetchModelsForProviderForm(true);
@@ -3084,7 +3296,7 @@ return {
     state.providers = res.providers || [];
     const list = $("providers-list");
     list.innerHTML = !state.providers.length
-      ? `<p class="muted-text">No providers configured yet. Add one below.</p>`
+      ? `<p class="muted-text">No providers configured yet. Click <strong>+ Add Provider</strong> above.</p>`
       : state.providers
           .map((p) => {
             const ep = providerEndpointLabel(p);
@@ -3170,22 +3382,25 @@ return {
     const base = window.location.origin;
     $("api-base-badge").textContent = base;
     const snippets = {
-      curl: `# 1. Start headless API-only backend (no web UI)
-colo serve --api-only --host 127.0.0.1 --port 4096 --token my-secret
+      curl: `# 1. Start headless API-only server on any IP/port with auth token
+colo serve --api-only --host 0.0.0.0 --port 8080 --token my-secret
 
-# 2. Run a stateless task with selected packs
+# 2. Switch mode (agent-coding | chat | custom | <persona>)
+curl -sS -X PATCH ${base}/api/profile \\
+  -H "Authorization: Bearer my-secret" \\
+  -H "Content-Type: application/json" \\
+  -d '{"mode":"chat","system_prompt":"Be concise and factual."}'
+
+# 3. Wake an autonomous agent with an external event
+curl -sS -X POST ${base}/api/event \\
+  -H "X-API-Key: my-secret" \\
+  -H "Content-Type: application/json" \\
+  -d '{"source":"webhook","message":"BTC crossed $70,000"}'
+
+# 4. Run a stateless task with selected packs
 curl -sS ${base}/api/run \\
   -H "Content-Type: application/json" \\
-  -d '{
-    "prompt": "Summarize README.md in 3 bullets",
-    "packs": ["core", "fs"],
-    "effort": "low"
-  }'
-
-# 3. Toggle a pack dynamically
-curl -sS -X PATCH ${base}/api/packs/web \\
-  -H "Content-Type: application/json" \\
-  -d '{"enabled": false}'`,
+  -d '{"prompt":"Summarize README.md","packs":["core","fs"]}'`,
 
       python: `import requests
 
@@ -3329,6 +3544,10 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       state.activeThemeIdx = st.theme.index;
       applyTheme(st.theme);
     }
+    if (st.profile) {
+      state.profile = st.profile;
+      renderProfileStudio();
+    }
     updateBusyUI(!!st.busy, st.live_status || "Working...");
     if (st.queue_len > 0) {
       $("queue-chip").hidden = false;
@@ -3372,7 +3591,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     $("badge-themes").textContent = String(state.themes.length);
     if (state.themes[state.activeThemeIdx]) applyTheme(state.themes[state.activeThemeIdx]);
     state.sessions = sessRes.sessions || [];
-    await Promise.all([loadPacks(), loadMcpServers(), loadProviders()]);
+    await Promise.all([loadProfile(), loadPacks(), loadMcpServers(), loadProviders()]);
     await loadSession(sessRes.active_id || (state.sessions[0] && state.sessions[0].id) || 1);
   }
 
@@ -3719,7 +3938,9 @@ webhook = http://127.0.0.1:9000/ops/notify`,
         closeProviderPopover();
       }
     });
+    $("composer-mode-chip").addEventListener("click", () => switchView("packs"));
     $("composer-packs-chip").addEventListener("click", () => switchView("packs"));
+    $("btn-save-profile").addEventListener("click", () => saveProfileEditor());
     $("composer-theme-chip").addEventListener("click", () => switchView("themes"));
 
     $("btn-cycle-theme").addEventListener("click", () => {
@@ -3890,7 +4111,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     });
     $("btn-packs-reload").addEventListener("click", async () => {
       await api("/api/packs/reload", { method: "POST" });
-      await loadPacks();
+      await Promise.all([loadProfile(), loadPacks()]);
       toast("Reloaded packs from disk");
     });
     $("btn-pack-install").addEventListener("click", () => openPackInstallModal());
@@ -3941,7 +4162,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
           body: source ? { source, scope } : { filename, content, scope },
         });
         $("pack-install-modal").hidden = true;
-        await loadPacks();
+        await Promise.all([loadProfile(), loadPacks()]);
         if (!$("prompt-preview-card").hidden) await loadPromptPreview();
         toast(`Installed pack addon '${res.name || filename}'`);
       } catch (err) {
@@ -3960,6 +4181,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
         closeProviderPopover();
         if ($("prov-model-menu")) $("prov-model-menu").hidden = true;
         for (const mid of [
+          "provider-modal",
           "pack-modal",
           "pack-install-modal",
           "workspace-modal",
@@ -4003,7 +4225,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
           },
         });
         $("pack-modal").hidden = true;
-        await loadPacks();
+        await Promise.all([loadProfile(), loadPacks()]);
         if (!$("prompt-preview-card").hidden) await loadPromptPreview();
         toast("Custom pack saved");
       } catch (err) {
@@ -4244,7 +4466,12 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       }
     });
 
-    $("btn-prov-cancel-edit").addEventListener("click", resetProviderForm);
+    $("btn-prov-add").addEventListener("click", () => openProviderModal(null));
+    $("prov-modal-close").addEventListener("click", closeProviderModal);
+    $("btn-prov-cancel-edit").addEventListener("click", closeProviderModal);
+    $("provider-modal").addEventListener("click", (e) => {
+      if (e.target === $("provider-modal")) closeProviderModal();
+    });
     document.querySelectorAll("[data-preset]").forEach((b) => {
       b.addEventListener("click", () => {
         const pr = presets[b.dataset.preset];
@@ -4255,7 +4482,6 @@ webhook = http://127.0.0.1:9000/ops/notify`,
         $("prov-model").value = pr.model;
         $("prov-form-title").textContent = "Add Provider";
         $("btn-prov-submit").textContent = "Save & Select Provider";
-        $("btn-prov-cancel-edit").hidden = true;
         syncProviderKindPlaceholder();
         syncProvidersUnsavedUI();
         scheduleProvModelFetch();
@@ -4281,7 +4507,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
           model: $("prov-model").value.trim(),
         },
       });
-      resetProviderForm();
+      closeProviderModal();
       await Promise.all([refreshStatus(), loadProviders(), loadPacks()]);
       toast("Provider saved and selected");
       return true;

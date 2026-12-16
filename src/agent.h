@@ -161,6 +161,15 @@ void agent_set_external_tool_hook(Agent *a, ToolExternalFn fn, void *userdata);
 // &ask pause, cancellation, or error.
 AgentOutcome agent_run_user(Agent *a, const char *user_text, const AgentCallbacks *cb);
 
+// Trigger an autonomous agent turn from an external/timer/watcher event (persisted in session).
+AgentOutcome agent_run_event(Agent *a, const char *source, const char *message,
+                             const AgentCallbacks *cb);
+
+// Inspect armed &timer deadlines across turns (returns earliest monotonic us or 0 if none).
+gint64 agent_next_timer_us(Agent *a);
+// Pop any fired &timer wakeups as newly allocated strings ("<label>"), or empty array.
+GPtrArray *agent_pop_fired_timers(Agent *a);
+
 // Feed an answer to a pending &ask question and resume the agent loop.
 AgentOutcome agent_resume_ask(Agent *a, const char *question_title, const char *answer,
                               const AgentCallbacks *cb);
@@ -189,6 +198,8 @@ char *agent_exec_runtime_command(Agent *a, const Block *blk, const AgentCallback
 
 // Build a clean default runtime profile for colo (all implemented spec tools enabled).
 ProtocolProfile *agent_default_profile(const ColoConfig *cfg);
+// Apply persisted agent mode/persona/prompt/command overrides from ColoConfig onto a loaded profile.
+void agent_apply_config_mode(ProtocolProfile *p, const ColoConfig *cfg);
 
 // Decide whether a prior failed command in the same batch should abort a subsequent command.
 bool agent_batch_should_abort(const char *failed_cmd, const char *failed_arg, const char *err_body,

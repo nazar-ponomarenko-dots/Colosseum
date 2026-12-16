@@ -54,6 +54,11 @@ void tool_context_share_hashes(ToolContext *tc, GHashTable *shared_hashes, GMute
 void tool_context_set_owns(ToolContext *tc, const char *csv_globs);
 bool tools_glob_match(const char *pattern, const char *path);
 GPtrArray *tool_context_take_images(ToolContext *tc);
+bool tool_context_attach_image(ToolContext *tc, const char *path_or_url, const char *detail,
+                               char *err, size_t err_size);
+bool tool_context_attach_image_bytes(ToolContext *tc, const unsigned char *bytes, size_t len,
+                                     const char *hint_name_or_mime, const char *detail, char *err,
+                                     size_t err_size);
 // Poll background jobs for newly exited ones (returns array of char* messages, or NULL).
 GPtrArray *tool_context_poll_bg_exits(ToolContext *tc);
 bool tool_context_has_running_bg(ToolContext *tc);
@@ -68,8 +73,9 @@ char *tool_execute(ToolContext *tc, const Block *block, const char **kind);
 char *tool_execute_with_profile(ToolContext *tc, const ProtocolProfile *prof, const Block *block,
                                 const char **kind);
 
-// List available skills from .colosseum/skills/*.md + built-in skills, or NULL if none.
+// List available skills from .colosseum/skills/*.md + addon skills + built-in skills, or NULL if none.
 char *tools_list_skills(const char *root_path);
+char *tools_list_skills_for_profile(const char *root_path, const ProtocolProfile *prof);
 
 // Escape protocol sigils at column 0 in tool output body.
 char *tools_escape_sigils(const char *text);
@@ -88,3 +94,6 @@ void tool_event_free(gpointer data);
 bool session_commit_agent_turn(Session *s, const char *raw, const Batch *batch, Finish finish,
                                const char *reasoning, GPtrArray *tool_events, gint64 elapsed_us,
                                bool *accepted);
+// Commit a plain-chat assistant turn (zero &-protocol) atomically into SQLite.
+bool session_commit_plain_turn(Session *s, const char *content, Finish finish,
+                               const char *reasoning, gint64 elapsed_us);

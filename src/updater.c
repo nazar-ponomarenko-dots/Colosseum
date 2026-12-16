@@ -17,7 +17,7 @@
 #endif
 
 #ifndef COLOSSEUM_VERSION
-#define COLOSSEUM_VERSION "1.5.1"
+#define COLOSSEUM_VERSION "1.6.0"
 #endif
 
 #define COLOSSEUM_RELEASES_API "https://api.github.com/repos/pka-human/Colosseum/releases/latest"
@@ -879,25 +879,32 @@ bool updater_execute_restart(const char *stage_dir, bool strip_open, bool is_tui
     g_string_append_printf(
         ps,
         "$ErrorActionPreference = 'SilentlyContinue'\n"
+        "$logPath = Join-Path $env:TEMP 'colosseum-update.log'\n"
         "$parentPid = %lu\n"
         "for ($i = 0; $i -lt 120; $i++) {\n"
         "  if (-not (Get-Process -Id $parentPid -ErrorAction SilentlyContinue)) { break }\n"
         "  Start-Sleep -Milliseconds 125\n"
         "}\n"
-        "Start-Sleep -Milliseconds 200\n"
+        "Start-Sleep -Milliseconds 250\n"
         "$srcBin = %s\n"
         "$dstBin = %s\n"
-        "for ($try = 0; $try -lt 20; $try++) {\n"
+        "$lastErr = ''\n"
+        "$copyOk = $false\n"
+        "for ($try = 0; $try -lt 30; $try++) {\n"
         "  $failed = $false\n"
         "  Get-ChildItem -LiteralPath $srcBin -File | ForEach-Object {\n"
         "    try {\n"
         "      Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $dstBin $_.Name) -Force -ErrorAction Stop\n"
         "    } catch {\n"
         "      $failed = $true\n"
+        "      $lastErr = \"$($_.Name): $($_.Exception.Message)\"\n"
         "    }\n"
         "  }\n"
-        "  if (-not $failed) { break }\n"
+        "  if (-not $failed) { $copyOk = $true; break }\n"
         "  Start-Sleep -Milliseconds 250\n"
+        "}\n"
+        "if (-not $copyOk) {\n"
+        "  Set-Content -LiteralPath $logPath -Value \"Update copy failed: $lastErr\" -Encoding UTF8\n"
         "}\n",
         (unsigned long)GetCurrentProcessId(), q_src_bin, q_dst_bin);
 
@@ -913,6 +920,20 @@ bool updater_execute_restart(const char *stage_dir, bool strip_open, bool is_tui
             q_sp, q_dp);
     }
 
+    // Keep Windows Installed Apps DisplayVersion in sync after in-place auto-update.
+    g_string_append_printf(
+        ps,
+        "$regKey = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Colosseum'\n"
+        "if ($copyOk -and (Test-Path -LiteralPath $regKey)) {\n"
+        "  $verOut = (& %s --version 2>$null | Select-Object -First 1)\n"
+        "  if ($verOut -match '([0-9]+\\.[0-9]+\\.[0-9]+)') {\n"
+        "    $nv = $matches[1]\n"
+        "    Set-ItemProperty -LiteralPath $regKey -Name DisplayVersion -Value $nv -ErrorAction SilentlyContinue\n"
+        "    Set-ItemProperty -LiteralPath $regKey -Name DisplayName -Value \"Colosseum $nv\" -ErrorAction SilentlyContinue\n"
+        "  }\n"
+        "}\n",
+        q_exe);
+
     if (is_tui) {
         g_string_append_printf(
             ps,
@@ -925,12 +946,16 @@ bool updater_execute_restart(const char *stage_dir, bool strip_open, bool is_tui
         g_string_append_printf(
             ps,
             "$argsList = %s\n"
-            "if ($argsList.Count -gt 0) {\n"
-            "  Start-Process -FilePath %s -ArgumentList $argsList -WorkingDirectory %s -WindowStyle Hidden\n"
-            "} else {\n"
-            "  Start-Process -FilePath %s -WorkingDirectory %s -WindowStyle Hidden\n"
+            "try {\n"
+            "  if ($argsList.Count -gt 0) {\n"
+            "    Start-Process -FilePath %s -ArgumentList $argsList -WorkingDirectory %s -WindowStyle Hidden -ErrorAction Stop\n"
+            "  } else {\n"
+            "    Start-Process -FilePath %s -WorkingDirectory %s -WindowStyle Hidden -ErrorAction Stop\n"
+            "  }\n"
+            "} catch {\n"
+            "  Add-Content -LiteralPath $logPath -Value \"Restart failed: $($_.Exception.Message)\" -Encoding UTF8\n"
             "}\n"
-            "Start-Sleep -Milliseconds 400\n"
+            "Start-Sleep -Milliseconds 500\n"
             "Remove-Item -LiteralPath %s -Recurse -Force -ErrorAction SilentlyContinue\n",
             arg_arr->str, q_exe, q_cwd, q_exe, q_cwd, q_stage);
     }
@@ -945,18 +970,34 @@ bool updater_execute_restart(const char *stage_dir, bool strip_open, bool is_tui
         return false;
     }
 
+    const char *sysroot = g_getenv("SystemRoot");
+    g_autofree char *ps_full =
+        sysroot ? g_build_filename(sysroot, "System32", "WindowsPowerShell", "v1.0",
+                                   "powershell.exe", NULL)
+                : NULL;
+    const char *ps_exe = (ps_full && g_file_test(ps_full, G_FILE_TEST_IS_REGULAR))
+                             ? ps_full
+                             : "powershell.exe";
     g_autofree char *cmdline = g_strdup_printf(
-        "powershell.exe -NoProfile -ExecutionPolicy Bypass%s -File \"%s\"",
+        "\"%s\" -NoProfile -ExecutionPolicy Bypass%s -File \"%s\"", ps_exe,
         is_tui ? "" : " -WindowStyle Hidden", script_path);
     g_autofree gunichar2 *wcmd = g_utf8_to_utf16(cmdline, -1, NULL, NULL, NULL);
     STARTUPINFOW si = {.cb = sizeof si};
+    if (!is_tui) {
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+    }
     PROCESS_INFORMATION pi = {0};
-    DWORD flags = is_tui ? CREATE_NEW_PROCESS_GROUP : (CREATE_NO_WINDOW | DETACHED_PROCESS);
+    // Note: CREATE_NO_WINDOW and DETACHED_PROCESS are mutually exclusive in Win32 CreateProcessW!
+    DWORD flags = is_tui ? CREATE_NEW_PROCESS_GROUP
+                         : (CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     BOOL ok = CreateProcessW(NULL, (LPWSTR)wcmd, NULL, NULL, is_tui ? TRUE : FALSE, flags, NULL,
                              NULL, &si, &pi);
     if (!ok) {
+        DWORD le = GetLastError();
         if (err_out) {
-            *err_out = g_strdup("Failed to launch update helper process");
+            *err_out = g_strdup_printf("Failed to launch update helper process (Win32 error %lu)",
+                                       (unsigned long)le);
         }
         return false;
     }

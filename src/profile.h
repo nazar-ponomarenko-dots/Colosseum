@@ -32,7 +32,8 @@ typedef enum {
     CMD_HANDLER_EXEC,
     CMD_HANDLER_WEBHOOK,
     CMD_HANDLER_EXTERNAL,
-    CMD_HANDLER_LUA
+    CMD_HANDLER_LUA,
+    CMD_HANDLER_EVENT
 } CustomCommandHandler;
 
 typedef enum { THOUGHTS_OFF = 0, THOUGHTS_OPTIONAL, THOUGHTS_REQUIRED } ThoughtsMode;
@@ -41,12 +42,34 @@ typedef enum { PARSE_STRICT = 0, PARSE_LENIENT } ParseMode;
 
 typedef struct {
     char *name;
+    char *summary;
+    char *body;
+    char *pack_name;
+} AddonSkill;
+
+typedef struct {
+    char *name;
     char *description;
     char *instructions; // Optional prompt instructions included when pack is enabled.
-    char *source_path;  // Disk .ini file path for custom packs (NULL for builtins / in-memory).
+    char *source_path;  // Disk .ini/.lua file path for custom packs (NULL for builtins / in-memory).
     unsigned builtin_bit;
     bool builtin;
     bool enabled;
+    // Optional Persona / Autonomous Addon metadata
+    bool is_persona;
+    char *agent_name;
+    char *role_description;
+    char *system_prompt;
+    bool replace_system_prompt;
+    bool has_scratch_override;
+    bool scratch_enabled;
+    char *preset_packs;   // Optional CSV of built-in packs to keep on ("none" disables all)
+    char *preset_enable;  // Optional CSV of commands to force on
+    char *preset_disable; // Optional CSV of commands to force off
+    int wake_interval_sec;
+    char *wake_prompt;
+    bool has_watcher;
+    int watch_interval_sec;
 } PackInfo;
 
 typedef struct {
@@ -66,8 +89,12 @@ typedef struct {
 } CommandSpec;
 
 typedef struct {
+    char *active_mode;           // "agent-coding" (default), "chat", "custom", or persona pack name
+    bool plain_chat;             // true = pure LLM chat (zero &-protocol, zero packs, custom prompt)
     char *agent_name;
     char *role_description;
+    char *custom_system_prompt;  // Optional custom system prompt (appended or replacing defaults)
+    bool replace_system_prompt;  // true = replace default coding harness opening/identity/style
     ThoughtsMode thoughts;
     bool enable_status;
     bool enable_say;
@@ -80,8 +107,9 @@ typedef struct {
     ParseMode parse_mode;
     bool end_required;
     bool warn_trailing;
-    GPtrArray *commands; // CommandSpec*
-    GPtrArray *packs;    // PackInfo* (built-in + custom packs)
+    GPtrArray *commands;     // CommandSpec*
+    GPtrArray *packs;        // PackInfo* (built-in + custom packs)
+    GPtrArray *addon_skills; // AddonSkill* (bundled skills from installed addons)
 } ProtocolProfile;
 
 // Full customizable coding profile (thoughts=off, vision=native, scratch=on, lenient).
@@ -95,6 +123,8 @@ ProtocolProfile *profile_clone(const ProtocolProfile *src);
 void profile_free(ProtocolProfile *p);
 
 void profile_set_identity(ProtocolProfile *p, const char *name, const char *role);
+void profile_set_system_prompt(ProtocolProfile *p, const char *prompt, bool replace);
+bool profile_set_mode(ProtocolProfile *p, const char *mode_name);
 void profile_set_packs(ProtocolProfile *p, unsigned pack_mask);
 bool profile_set_pack_enabled(ProtocolProfile *p, const char *pack_name, bool enabled);
 PackInfo *profile_find_pack(const ProtocolProfile *p, const char *pack_name);
@@ -117,6 +147,19 @@ void profile_add_pack_command(ProtocolProfile *p, const char *pack_name, const c
 PackInfo *profile_upsert_custom_pack(ProtocolProfile *p, const char *name, const char *description,
                                      const char *instructions, bool enabled,
                                      const char *source_path);
+// Configure persona / autonomous metadata on an existing custom pack.
+void profile_set_pack_persona(PackInfo *pk, bool is_persona, const char *agent_name,
+                              const char *role_description, const char *system_prompt,
+                              bool replace_system_prompt, bool has_scratch_override,
+                              bool scratch_enabled, const char *preset_packs,
+                              const char *preset_enable, const char *preset_disable,
+                              int wake_interval_sec, const char *wake_prompt, bool has_watcher,
+                              int watch_interval_sec);
+// Addon-bundled skills (automatically exposed in §env and loadable via &skill <name>).
+void profile_add_addon_skill(ProtocolProfile *p, const char *pack_name, const char *name,
+                             const char *summary, const char *body);
+void profile_clear_pack_skills(ProtocolProfile *p, const char *pack_name);
+const AddonSkill *profile_find_addon_skill(const ProtocolProfile *p, const char *name);
 // Remove all commands belonging to a custom pack (used before replacing its commands).
 void profile_clear_pack_commands(ProtocolProfile *p, const char *pack_name);
 // Delete a custom pack from the profile (and optionally unlink its .ini file).

@@ -1,6 +1,7 @@
 #include "agent.h"
 #include "config.h"
 #include "gladius.h"
+#include "lua_pack.h"
 #include "mcp.h"
 #include "server.h"
 #include "themes.h"
@@ -10,13 +11,17 @@
 #include <getopt.h>
 #include <json-glib/json-glib.h>
 #include <locale.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #ifndef COLOSSEUM_VERSION
-#define COLOSSEUM_VERSION "1.5.1"
+#define COLOSSEUM_VERSION "1.6.0"
 #endif
 
 static int replay(Session *s, const char *path, Finish finish, bool verbose) {
@@ -450,18 +455,379 @@ static int run_stdio_backend(Session *s, ColoConfig *cfg, ProtocolProfile *prof)
     return 0;
 }
 
-static ProtocolProfile *build_profile_from_cli(const ColoConfig *cfg, bool for_print_prompt,
-                                               const char *workspace_root, bool load_default_packs,
-                                               GPtrArray *pack_dirs, GPtrArray *pack_files,
-                                               const char *profile_path, const char *agent_name,
-                                               const char *agent_role, const char *packs_csv,
-                                               const char *enable_packs_csv,
-                                               const char *disable_packs_csv,
-                                               const char *enable_csv, const char *disable_csv,
-                                               int thoughts_opt, int status_opt, int say_opt,
-                                               char *err, size_t err_size) {
+// ---------- Autonomous Long-Lived CLI Daemon Mode (`colo daemon`) ----------
+
+static volatile gint g_daemon_stop = 0;
+
+#ifdef _WIN32
+static BOOL WINAPI daemon_ctrl_handler(DWORD type) {
+    (void)type;
+    g_atomic_int_set(&g_daemon_stop, 1);
+    return TRUE;
+}
+#else
+static void daemon_sig_handler(int sig) {
+    (void)sig;
+    g_atomic_int_set(&g_daemon_stop, 1);
+}
+#endif
+
+static int parse_duration_seconds(const char *s) {
+    if (!s || !*s) {
+        return 0;
+    }
+    char *end = NULL;
+    double v = g_ascii_strtod(s, &end);
+    if (!end || end == s || v <= 0) {
+        return 0;
+    }
+    while (*end == ' ' || *end == '\t') {
+        end++;
+    }
+    char u = g_ascii_tolower(*end);
+    if (u == 'd') {
+        return (int)(v * 86400.0);
+    }
+    if (u == 'h') {
+        return (int)(v * 3600.0);
+    }
+    if (u == 'm') {
+        return (int)(v * 60.0);
+    }
+    return (int)v;
+}
+
+static char *daemon_timestamp(void) {
+    g_autoptr(GDateTime) dt = g_date_time_new_now_local();
+    return g_date_time_format(dt, "%Y-%m-%d %H:%M:%S");
+}
+
+static void daemon_on_status(const char *st, void *ud) {
+    bool verbose = *(bool *)ud;
+    if (verbose && st && *st) {
+        g_autofree char *ts = daemon_timestamp();
+        fprintf(stderr, "[%s] · %s...\n", ts, st);
+        fflush(stderr);
+    }
+}
+
+static void daemon_on_tool_start(const char *name, const char *arg, const char *body, void *ud) {
+    (void)body;
+    bool verbose = *(bool *)ud;
+    if (verbose) {
+        g_autofree char *ts = daemon_timestamp();
+        fprintf(stderr, "[%s] > &%s %s\n", ts, name ? name : "", arg ? arg : "");
+        fflush(stderr);
+    }
+}
+
+static void daemon_on_tool_result(const char *name, const char *arg, const char *kind,
+                                  const char *output, void *ud) {
+    (void)arg;
+    bool verbose = *(bool *)ud;
+    if (verbose) {
+        g_autofree char *ts = daemon_timestamp();
+        g_autofree char *first = g_strndup(output ? output : "", 180);
+        char *nl = strchr(first, '\n');
+        if (nl) {
+            *nl = '\0';
+        }
+        fprintf(stderr, "[%s] < §%s %s: %s\n", ts, kind ? kind : "out", name ? name : "", first);
+        fflush(stderr);
+    }
+}
+
+typedef struct {
+    GMutex lock;
+    GPtrArray *lines;
+    Agent *agent;
+    ColoServer *srv;
+    bool active;
+} DaemonStdinCtx;
+
+static gpointer daemon_stdin_thread(gpointer data) {
+    DaemonStdinCtx *ctx = data;
+    char buf[16384];
+    while (!g_atomic_int_get(&g_daemon_stop) && fgets(buf, sizeof buf, stdin)) {
+        g_strstrip(buf);
+        if (!*buf) {
+            continue;
+        }
+        if (g_str_equal(buf, "/quit") || g_str_equal(buf, "/exit")) {
+            g_atomic_int_set(&g_daemon_stop, 1);
+            if (ctx->agent) {
+                agent_cancel(ctx->agent);
+            }
+            if (ctx->srv) {
+                colo_server_stop(ctx->srv);
+            }
+            break;
+        }
+        if (ctx->srv) {
+            colo_server_trigger_event(ctx->srv, "user", buf, NULL);
+        } else {
+            g_mutex_lock(&ctx->lock);
+            g_ptr_array_add(ctx->lines, g_strdup(buf));
+            g_mutex_unlock(&ctx->lock);
+            if (ctx->agent) {
+                agent_queue_push(ctx->agent, buf);
+            }
+        }
+    }
+    return NULL;
+}
+
+static int run_daemon(Session *s, ColoConfig *cfg, ProtocolProfile *prof, GPtrArray *kickoff,
+                      int wake_interval_sec, const char *wake_prompt, bool no_stdin, bool verbose,
+                      bool with_http, const ColoServerConfig *http_opts) {
+    g_atomic_int_set(&g_daemon_stop, 0);
+#ifdef _WIN32
+    SetConsoleCtrlHandler(daemon_ctrl_handler, TRUE);
+#else
+    signal(SIGINT, daemon_sig_handler);
+    signal(SIGTERM, daemon_sig_handler);
+#endif
+
+    // If `--port` was requested on `colo daemon`, run the unified ColoServer with scheduler + stdin!
+    if (with_http && http_opts) {
+        ColoServerConfig sopts = *http_opts;
+        sopts.enable_scheduler = true;
+        sopts.wake_interval_sec = wake_interval_sec;
+        sopts.wake_prompt = wake_prompt;
+        char serr[256] = {0};
+        ColoServer *srv = colo_server_new(s, cfg, prof, &sopts, serr, sizeof serr);
+        if (!srv) {
+            fprintf(stderr, "colo daemon: %s\n", serr);
+            return 1;
+        }
+        DaemonStdinCtx sctx = {.srv = srv};
+        GThread *sth = NULL;
+        if (!no_stdin) {
+            sth = g_thread_new("colo-d-stdin", daemon_stdin_thread, &sctx);
+        }
+        for (guint i = 0; kickoff && i < kickoff->len; i++) {
+            colo_server_trigger_event(srv, "startup", kickoff->pdata[i], NULL);
+        }
+        int code = colo_server_run(srv);
+        g_atomic_int_set(&g_daemon_stop, 1);
+        colo_server_free(srv);
+        if (sth) {
+            g_thread_unref(sth);
+        }
+        return code;
+    }
+
+    Agent *agent = agent_new(s, cfg, prof);
+    AgentCallbacks cb = {
+        .on_status = daemon_on_status,
+        .on_tool_start = daemon_on_tool_start,
+        .on_tool_result = daemon_on_tool_result,
+        .userdata = &verbose,
+    };
+
+    DaemonStdinCtx sctx = {.agent = agent};
+    g_mutex_init(&sctx.lock);
+    sctx.lines = g_ptr_array_new_with_free_func(g_free);
+    GThread *sth = NULL;
+    if (!no_stdin) {
+        sth = g_thread_new("colo-d-stdin", daemon_stdin_thread, &sctx);
+    }
+
+    g_autofree char *ts0 = daemon_timestamp();
+    fprintf(stderr, "[%s] Colosseum Harness %s daemon started (mode=%s, model=%s)\n", ts0,
+            COLOSSEUM_VERSION,
+            (prof->active_mode && *prof->active_mode) ? prof->active_mode : "agent-coding",
+            (cfg->model && *cfg->model) ? cfg->model : "none");
+    if (!no_stdin) {
+        fprintf(stderr, "[%s] Type a message + Enter to steer/message the agent, or Ctrl+C to stop.\n",
+                ts0);
+    }
+    fflush(stderr);
+
+    // Optional kickoff prompt(s)
+    for (guint i = 0; kickoff && i < kickoff->len && !g_atomic_int_get(&g_daemon_stop); i++) {
+        const char *kp = kickoff->pdata[i];
+        AgentOutcome out = agent_run_event(agent, "startup", kp, &cb);
+        g_autofree char *say = session_latest(s, "say");
+        g_autofree char *ts = daemon_timestamp();
+        if (say && *say) {
+            printf("[%s] %s\n", ts, say);
+            fflush(stdout);
+        }
+        if (out == AGENT_ERROR && agent->last_error) {
+            fprintf(stderr, "[%s] error: %s\n", ts, agent->last_error);
+            fflush(stderr);
+        }
+    }
+
+    g_autoptr(GHashTable) watcher_last = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    gint64 last_wake_us = g_get_monotonic_time();
+
+    while (!g_atomic_int_get(&g_daemon_stop)) {
+        // 1. Drain any pending stdin user messages
+        g_autofree char *user_line = NULL;
+        g_mutex_lock(&sctx.lock);
+        if (sctx.lines->len > 0) {
+            user_line = g_steal_pointer(&sctx.lines->pdata[0]);
+            g_ptr_array_remove_index(sctx.lines, 0);
+        }
+        g_mutex_unlock(&sctx.lock);
+        // Clear duplicate queue push if agent was idle when stdin arrived
+        if (user_line && *user_line) {
+            agent_queue_clear(agent);
+            session_note(s, user_line);
+            AgentOutcome out = agent_run_user(agent, user_line, &cb);
+            g_autofree char *say = session_latest(s, "say");
+            g_autofree char *ts = daemon_timestamp();
+            if (say && *say) {
+                printf("[%s] %s\n", ts, say);
+                fflush(stdout);
+            }
+            if (out == AGENT_ERROR && agent->last_error) {
+                fprintf(stderr, "[%s] error: %s\n", ts, agent->last_error);
+                fflush(stderr);
+            }
+            continue;
+        }
+
+        // 2. Check armed &timer wakeups
+        g_autoptr(GPtrArray) fired = agent_pop_fired_timers(agent);
+        if (fired && fired->len > 0) {
+            g_autoptr(GString) msg = g_string_new(NULL);
+            for (guint i = 0; i < fired->len; i++) {
+                g_string_append_printf(msg, "%s§wake %s", i ? "\n" : "",
+                                       (const char *)fired->pdata[i]);
+            }
+            AgentOutcome out = agent_run_event(agent, "timer", msg->str, &cb);
+            g_autofree char *say = session_latest(s, "say");
+            g_autofree char *ts = daemon_timestamp();
+            if (say && *say) {
+                printf("[%s] [timer] %s\n", ts, say);
+                fflush(stdout);
+            }
+            if (out == AGENT_ERROR && agent->last_error) {
+                fprintf(stderr, "[%s] error: %s\n", ts, agent->last_error);
+                fflush(stderr);
+            }
+            continue;
+        }
+
+        // 3. Check periodic wake interval (CLI or active persona) + Lua watchers
+        gint64 now = g_get_monotonic_time();
+        int eff_wake = wake_interval_sec;
+        const char *eff_prompt = (wake_prompt && *wake_prompt) ? wake_prompt : NULL;
+        bool triggered = false;
+
+        for (guint i = 0; agent->profile->packs && i < agent->profile->packs->len &&
+                          !g_atomic_int_get(&g_daemon_stop);
+             i++) {
+            const PackInfo *pk = agent->profile->packs->pdata[i];
+            if (pk->builtin || !pk->enabled) {
+                continue;
+            }
+            if (!eff_wake && pk->wake_interval_sec > 0) {
+                eff_wake = pk->wake_interval_sec;
+            }
+            if (!eff_prompt && pk->wake_prompt && *pk->wake_prompt) {
+                eff_prompt = pk->wake_prompt;
+            }
+            if (pk->has_watcher && pk->source_path && *pk->source_path) {
+                int wiv = pk->watch_interval_sec > 0 ? pk->watch_interval_sec : 30;
+                gint64 *last = g_hash_table_lookup(watcher_last, pk->name);
+                if (!last || (now - *last) >= (gint64)wiv * G_USEC_PER_SEC) {
+                    if (!last) {
+                        last = g_new0(gint64, 1);
+                        g_hash_table_insert(watcher_last, g_strdup(pk->name), last);
+                    }
+                    *last = now;
+                    g_autofree char *alert =
+                        lua_pack_run_watcher(pk->source_path, pk->name, s->path, &g_daemon_stop);
+                    if (alert && *alert) {
+                        g_autofree char *src = g_strdup_printf("watch:%s", pk->name);
+                        AgentOutcome out = agent_run_event(agent, src, alert, &cb);
+                        g_autofree char *say = session_latest(s, "say");
+                        g_autofree char *ts = daemon_timestamp();
+                        if (say && *say) {
+                            printf("[%s] [%s] %s\n", ts, src, say);
+                            fflush(stdout);
+                        }
+                        if (out == AGENT_ERROR && agent->last_error) {
+                            fprintf(stderr, "[%s] error: %s\n", ts, agent->last_error);
+                            fflush(stderr);
+                        }
+                        triggered = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (triggered) {
+            continue;
+        }
+
+        if (eff_wake > 0 && (now - last_wake_us) >= (gint64)eff_wake * G_USEC_PER_SEC) {
+            last_wake_us = now;
+            const char *wp =
+                eff_prompt
+                    ? eff_prompt
+                    : "Scheduled periodic check. Inspect current state, act if needed, or confirm status.";
+            AgentOutcome out = agent_run_event(agent, "schedule", wp, &cb);
+            g_autofree char *say = session_latest(s, "say");
+            g_autofree char *ts = daemon_timestamp();
+            if (say && *say) {
+                printf("[%s] [schedule] %s\n", ts, say);
+                fflush(stdout);
+            }
+            if (out == AGENT_ERROR && agent->last_error) {
+                fprintf(stderr, "[%s] error: %s\n", ts, agent->last_error);
+                fflush(stderr);
+            }
+            continue;
+        }
+
+        g_usleep(250000);
+    }
+
+    g_autofree char *tse = daemon_timestamp();
+    fprintf(stderr, "[%s] Colosseum Harness daemon stopped.\n", tse);
+    if (sth) {
+        g_thread_unref(sth);
+    }
+    g_mutex_clear(&sctx.lock);
+    g_ptr_array_unref(sctx.lines);
+    agent_free(agent);
+    return 0;
+}
+
+static char *load_text_or_at_file(const char *arg, char *err, size_t err_size) {
+    if (!arg || !*arg) {
+        return g_strdup("");
+    }
+    if (arg[0] == '@' && arg[1]) {
+        g_autofree char *data = NULL;
+        g_autoptr(GError) gerr = NULL;
+        if (!g_file_get_contents(arg + 1, &data, NULL, &gerr)) {
+            if (err && err_size) {
+                snprintf(err, err_size, "failed to read '%s': %s", arg + 1,
+                         gerr ? gerr->message : "read error");
+            }
+            return NULL;
+        }
+        return g_steal_pointer(&data);
+    }
+    return g_strdup(arg);
+}
+
+static ProtocolProfile *build_profile_from_cli(
+    const ColoConfig *cfg, bool for_print_prompt, const char *workspace_root,
+    bool load_default_packs, GPtrArray *pack_dirs, GPtrArray *pack_files, const char *profile_path,
+    const char *cli_mode, const char *agent_name, const char *agent_role,
+    const char *cli_system_prompt, int replace_prompt_opt, const char *packs_csv,
+    const char *enable_packs_csv, const char *disable_packs_csv, const char *enable_csv,
+    const char *disable_csv, int thoughts_opt, int status_opt, int say_opt, int ask_opt,
+    int plan_opt, int todo_opt, int scratch_opt, char *err, size_t err_size) {
     ProtocolProfile *prof = for_print_prompt ? profile_new_default() : agent_default_profile(cfg);
-    if (load_default_packs && !for_print_prompt) {
+    if (load_default_packs) {
         profile_load_default_packs(prof, workspace_root);
     }
     for (guint i = 0; pack_dirs && i < pack_dirs->len; i++) {
@@ -473,6 +839,18 @@ static ProtocolProfile *build_profile_from_cli(const ColoConfig *cfg, bool for_p
             return NULL;
         }
     }
+    if (!for_print_prompt) {
+        agent_apply_config_mode(prof, cfg);
+    }
+    if (cli_mode && *cli_mode) {
+        if (!profile_set_mode(prof, cli_mode)) {
+            snprintf(err, err_size, "unknown mode or persona '%s' (expected agent-coding, chat, "
+                                    "custom, or installed persona name)",
+                     cli_mode);
+            profile_free(prof);
+            return NULL;
+        }
+    }
     if (profile_path) {
         if (!profile_load_file(prof, profile_path, err, err_size)) {
             profile_free(prof);
@@ -480,6 +858,18 @@ static ProtocolProfile *build_profile_from_cli(const ColoConfig *cfg, bool for_p
         }
     }
     profile_set_identity(prof, agent_name, agent_role);
+    if (cli_system_prompt || replace_prompt_opt >= 0) {
+        g_autofree char *sp = NULL;
+        if (cli_system_prompt) {
+            sp = load_text_or_at_file(cli_system_prompt, err, err_size);
+            if (!sp) {
+                profile_free(prof);
+                return NULL;
+            }
+        }
+        bool rep = replace_prompt_opt >= 0 ? (replace_prompt_opt != 0) : prof->replace_system_prompt;
+        profile_set_system_prompt(prof, sp, rep);
+    }
     if (packs_csv) {
         // Support built-in pack names (all, none, core, fs, ...) AND loaded custom pack names!
         bool has_all = false;
@@ -558,6 +948,18 @@ static ProtocolProfile *build_profile_from_cli(const ColoConfig *cfg, bool for_p
     }
     if (say_opt == 0) {
         profile_set_say(prof, false, false);
+    }
+    if (ask_opt == 0) {
+        profile_set_command_enabled(prof, "ask", false);
+    }
+    if (plan_opt == 0) {
+        profile_set_plan(prof, false);
+    }
+    if (todo_opt == 0) {
+        profile_set_todo(prof, false);
+    }
+    if (scratch_opt == 0) {
+        prof->enable_scratch = false;
     }
     if (disable_csv) {
         g_auto(GStrv) parts = g_strsplit(disable_csv, ",", -1);
@@ -641,6 +1043,7 @@ int main(int argc, char **argv) {
     updater_set_launch_args(argc, argv);
     const char *root = ".", *file = NULL, *db = NULL;
     const char *profile_path = NULL, *agent_name = NULL, *agent_role = NULL;
+    const char *cli_mode = NULL, *cli_system_prompt = NULL;
     const char *packs_csv = NULL, *enable_packs_csv = NULL, *disable_packs_csv = NULL;
     const char *enable_csv = NULL, *disable_csv = NULL;
     const char *cli_url = NULL, *cli_key = NULL, *cli_model = NULL, *cli_effort = NULL;
@@ -653,14 +1056,18 @@ int main(int argc, char **argv) {
     Finish finish = COMPLETE;
     bool verbose = false, print_prompt = false, compact_between = false;
     bool json_out = false, stdio_mode = false, load_default_packs = true;
-    bool serve_mode = false, api_only = false, open_browser = false;
+    bool serve_mode = false, daemon_mode = false, api_only = false, open_browser = false;
+    bool daemon_with_http = false, daemon_no_stdin = false;
     const char *srv_host = "127.0.0.1";
     int srv_port = 4096;
     const char *srv_token = getenv("COLOSSEUM_SERVER_TOKEN");
     const char *srv_cors = "*";
     const char *srv_web_dir = NULL;
+    int wake_interval_sec = 0;
+    const char *wake_prompt = NULL;
 
     int thoughts_opt = -1, status_opt = -1, say_opt = -1, auto_title_opt = -1;
+    int ask_opt = -1, plan_opt = -1, todo_opt = -1, scratch_opt = -1, replace_prompt_opt = -1;
     g_autoptr(GPtrArray) prompts = g_ptr_array_new();
     g_autoptr(GPtrArray) pack_files = g_ptr_array_new();
     g_autoptr(GPtrArray) pack_dirs = g_ptr_array_new();
@@ -723,11 +1130,67 @@ int main(int argc, char **argv) {
             printf("Global packs dir: %s\n", gdir);
             for (guint i = 0; prof->packs && i < prof->packs->len; i++) {
                 const PackInfo *pk = prof->packs->pdata[i];
-                printf("  %-14s [%s, %s]  %s\n", pk->name, pk->builtin ? "builtin" : "custom",
+                const char *kind_s = pk->builtin ? "builtin" : (pk->is_persona ? "persona" : "custom");
+                printf("  %-14s [%s, %s]  %s\n", pk->name, kind_s,
                        pk->enabled ? "on" : "off", pk->description ? pk->description : "");
             }
             profile_free(prof);
             return 0;
+        } else if (g_str_equal(argv[1], "mode") || g_str_equal(argv[1], "modes")) {
+            g_autofree char *cwd = g_get_current_dir();
+            ColoConfig *mcfg = config_load();
+            ProtocolProfile *mprof = agent_default_profile(mcfg);
+            profile_load_default_packs(mprof, cwd);
+            if (argc >= 3 && !g_str_equal(argv[2], "list")) {
+                const char *target = g_str_equal(argv[2], "set") && argc >= 4 ? argv[3] : argv[2];
+                if (!profile_set_mode(mprof, target)) {
+                    fprintf(stderr, "Unknown mode or persona '%s'\n", target);
+                    profile_free(mprof);
+                    config_free(mcfg);
+                    return 1;
+                }
+                config_set_agent_mode(mcfg, mprof->active_mode);
+                if (g_str_equal(mprof->active_mode, "agent-coding")) {
+                    config_set_agent_identity(mcfg, "", "");
+                    config_set_system_prompt(mcfg, "", false);
+                    config_set_disabled_packs(mcfg, "");
+                    config_set_disabled_commands(mcfg, "");
+                    config_set_enabled_commands(mcfg, "");
+                }
+                config_save(mcfg, NULL);
+                printf("Active mode set to '%s'\n", mprof->active_mode);
+            } else {
+                const char *cur = (mcfg->agent_mode && *mcfg->agent_mode) ? mcfg->agent_mode
+                                                                          : "agent-coding";
+                printf("Active mode: %s\n\nBuilt-in modes:\n", cur);
+                printf("  %-16s Full &-protocol coding agent (default packs)\n", "agent-coding");
+                printf("  %-16s Plain LLM chat (zero &-protocol, zero packs, custom prompt)\n", "chat");
+                printf("  %-16s Manual pack, command, identity & system prompt control\n", "custom");
+                bool any_p = false;
+                for (guint i = 0; mprof->packs && i < mprof->packs->len; i++) {
+                    const PackInfo *pk = mprof->packs->pdata[i];
+                    if (!pk->builtin && pk->is_persona) {
+                        if (!any_p) {
+                            printf("\nInstalled personas:\n");
+                            any_p = true;
+                        }
+                        printf("  %-16s %s\n", pk->name, pk->description ? pk->description : "");
+                    }
+                }
+            }
+            profile_free(mprof);
+            config_free(mcfg);
+            return 0;
+        } else if (g_str_equal(argv[1], "daemon")) {
+            daemon_mode = true;
+            argv[1] = argv[0];
+            argv++;
+            argc--;
+        } else if (g_str_equal(argv[1], "chat")) {
+            cli_mode = "chat";
+            argv[1] = argv[0];
+            argv++;
+            argc--;
         } else if (g_str_equal(argv[1], "update")) {
             bool check_only = false;
             for (int i = 2; i < argc; i++) {
@@ -797,7 +1260,18 @@ int main(int argc, char **argv) {
         OPT_MODEL_EXPLORE,
         OPT_MODEL_WORK,
         OPT_MODEL_REVIEW,
-        OPT_MODEL_TITLE
+        OPT_MODEL_TITLE,
+        OPT_MODE,
+        OPT_CHAT,
+        OPT_SYSTEM_PROMPT,
+        OPT_REPLACE_PROMPT,
+        OPT_NO_ASK,
+        OPT_NO_PLAN,
+        OPT_NO_TODO,
+        OPT_NO_SCRATCH,
+        OPT_WAKE_EVERY,
+        OPT_WAKE_PROMPT,
+        OPT_NO_STDIN
     };
     const struct option options[] = {
         {"root", 1, NULL, 'r'},
@@ -834,8 +1308,13 @@ int main(int argc, char **argv) {
         {"gladius-bin", 1, NULL, OPT_GLADIUS_BIN},
         {"gladius-account", 1, NULL, OPT_GLADIUS_ACCOUNT},
         {"profile", 1, NULL, OPT_PROFILE},
+        {"mode", 1, NULL, OPT_MODE},
+        {"persona", 1, NULL, OPT_MODE},
+        {"chat", 0, NULL, OPT_CHAT},
         {"name", 1, NULL, OPT_NAME},
         {"role", 1, NULL, OPT_ROLE},
+        {"system-prompt", 1, NULL, OPT_SYSTEM_PROMPT},
+        {"replace-prompt", 0, NULL, OPT_REPLACE_PROMPT},
         {"packs", 1, NULL, OPT_PACKS},
         {"enable-pack", 1, NULL, OPT_ENABLE_PACK},
         {"disable-pack", 1, NULL, OPT_DISABLE_PACK},
@@ -848,6 +1327,13 @@ int main(int argc, char **argv) {
         {"with-thoughts", 0, NULL, OPT_WITH_THOUGHTS},
         {"no-status", 0, NULL, OPT_NO_STATUS},
         {"no-say", 0, NULL, OPT_NO_SAY},
+        {"no-ask", 0, NULL, OPT_NO_ASK},
+        {"no-plan", 0, NULL, OPT_NO_PLAN},
+        {"no-todo", 0, NULL, OPT_NO_TODO},
+        {"no-scratch", 0, NULL, OPT_NO_SCRATCH},
+        {"wake-every", 1, NULL, OPT_WAKE_EVERY},
+        {"wake-prompt", 1, NULL, OPT_WAKE_PROMPT},
+        {"no-stdin", 0, NULL, OPT_NO_STDIN},
         {"no-auto-title", 0, NULL, OPT_NO_AUTO_TITLE},
         {"auto-title", 0, NULL, OPT_AUTO_TITLE},
         {"print-prompt", 0, NULL, OPT_PRINT_PROMPT},
@@ -898,10 +1384,17 @@ int main(int argc, char **argv) {
                 fputs("Invalid --port (expected 0-65535)\n", stderr);
                 return 2;
             }
+            if (daemon_mode) {
+                daemon_with_http = true;
+            }
             break;
         case OPT_API_ONLY:
             api_only = true;
-            serve_mode = true;
+            if (daemon_mode) {
+                daemon_with_http = true;
+            } else {
+                serve_mode = true;
+            }
             break;
         case OPT_OPEN:
             open_browser = true;
@@ -960,11 +1453,48 @@ int main(int argc, char **argv) {
         case OPT_PROFILE:
             profile_path = optarg;
             break;
+        case OPT_MODE:
+            cli_mode = optarg;
+            break;
+        case OPT_CHAT:
+            cli_mode = "chat";
+            break;
         case OPT_NAME:
             agent_name = optarg;
             break;
         case OPT_ROLE:
             agent_role = optarg;
+            break;
+        case OPT_SYSTEM_PROMPT:
+            cli_system_prompt = optarg;
+            break;
+        case OPT_REPLACE_PROMPT:
+            replace_prompt_opt = 1;
+            break;
+        case OPT_NO_ASK:
+            ask_opt = 0;
+            break;
+        case OPT_NO_PLAN:
+            plan_opt = 0;
+            break;
+        case OPT_NO_TODO:
+            todo_opt = 0;
+            break;
+        case OPT_NO_SCRATCH:
+            scratch_opt = 0;
+            break;
+        case OPT_WAKE_EVERY:
+            wake_interval_sec = parse_duration_seconds(optarg);
+            if (wake_interval_sec <= 0) {
+                fputs("Invalid --wake-every duration (e.g. 60, 5m, 1h)\n", stderr);
+                return 2;
+            }
+            break;
+        case OPT_WAKE_PROMPT:
+            wake_prompt = optarg;
+            break;
+        case OPT_NO_STDIN:
+            daemon_no_stdin = true;
             break;
         case OPT_PACKS:
             packs_csv = optarg;
@@ -1012,40 +1542,48 @@ int main(int argc, char **argv) {
             print_prompt = true;
             break;
         case 'V':
-            puts("Colosseum (colo) " COLOSSEUM_VERSION);
+            puts("Colosseum Harness (colo) " COLOSSEUM_VERSION);
             return 0;
         case 'h':
-            puts("Colosseum (colo) " COLOSSEUM_VERSION " · composable AI coding agent harness\n\n"
-                 "TUI:\n"
-                 "  colo [--root DIR] [--memory] [--no-motion] [--no-auto-title] [--version]\n"
+            puts("Colosseum Harness (colo) " COLOSSEUM_VERSION "\n\n"
+                 "TUI & Chat:\n"
+                 "  colo [--mode agent-coding|chat|custom|<persona>] [--system-prompt TEXT|@FILE]\n"
+                 "       [--root DIR] [--memory] [--no-motion] [--no-auto-title] [--version]\n"
                  "       [--api openai|anthropic|google] [--base-url URL] [--api-key KEY]\n"
                  "       [--model ID] [--effort off|low|medium|high]\n"
-                 "       [--model-explore ID] [--model-work ID] [--model-review ID] [--model-title ID]\n\n"
-                 "Web Server & Headless Backend:\n"
+                 "       [--model-explore ID] [--model-work ID] [--model-review ID] [--model-title ID]\n"
+                 "  colo chat  [--system-prompt TEXT|@FILE]   (plain LLM chat, zero &-protocol)\n\n"
+                 "Server, API & Autonomous Daemon:\n"
                  "  colo serve [--host 127.0.0.1] [--port 4096] [--open] [--api-only]\n"
                  "             [--token SECRET] [--cors ORIGIN] [--web-dir DIR]\n"
-                 "  colo web   [--port 4096]            (shortcut for `colo serve --open`)\n"
-                 "  colo stdio [--root DIR]             (NDJSON stdin/stdout backend engine)\n"
+                 "             [--wake-every 5m] [--wake-prompt TEXT]\n"
+                 "  colo web   [--port 4096]                  (shortcut for `colo serve --open`)\n"
+                 "  colo daemon [--mode <persona>] [--wake-every 5m] [--prompt KICKOFF]\n"
+                 "              [--port PORT] [--host IP] [--token SECRET] [--api-only] [--no-stdin]\n"
+                 "  colo stdio [--root DIR]                   (NDJSON stdin/stdout backend engine)\n"
                  "  colo --prompt TEXT [--json] [--compact-between] [--verbose]\n"
                  "  colo --replay FILE|- [--verbose] [--finish complete|length|error|filter|unknown]\n\n"
-                 "Packs & Composable Profiles:\n"
-                 "  colo pack install <file.lua|file.ini|folder|url> [--workspace]\n"
-                 "  colo pack list | colo pack remove <name>\n"
-                 "  colo update [--check]               (check or install latest GitHub release)\n"
+                 "Modes, Personas, Packs & Updates:\n"
+                 "  colo mode  [list | agent-coding | chat | custom | <persona>]\n"
+                 "  colo pack  install <file.lua|file.ini|folder|url> [--workspace]\n"
+                 "  colo pack  list | colo pack remove <name>\n"
+                 "  colo update [--check]                     (check or install latest GitHub release)\n"
                  "  colo [--profile FILE] [--pack-file FILE] [--pack-dir DIR] [--no-default-packs]\n"
                  "       [--packs all|none|core,fs,exec,web,vision,subagents,skills,mcp,<custom>]\n"
                  "       [--enable-pack NAME,...] [--disable-pack NAME,...]\n"
                  "       [--enable CMD,...] [--disable CMD,...] [--print-prompt]\n"
-                 "       [--name NAME] [--role ROLE] [--no-thoughts|--with-thoughts] [--no-status] [--no-say]\n\n"
-                 "Inside the TUI: /cd, /connect, /providers, /model, /packs, /mcp, /plan, /todo,\n"
-                 "/theme, /effort, /compact, /undo, /help, Ctrl+Q quits.");
+                 "       [--name NAME] [--role ROLE] [--system-prompt TEXT|@FILE] [--replace-prompt]\n"
+                 "       [--no-thoughts|--with-thoughts] [--no-status] [--no-say] [--no-ask]\n"
+                 "       [--no-plan] [--no-todo] [--no-scratch]\n\n"
+                 "Inside the TUI: /mode, /cd, /connect, /providers, /model, /packs, /mcp, /plan,\n"
+                 "/todo, /theme, /effort, /compact, /undo, /help, Ctrl+Q quits.");
             return 0;
         default:
             return 2;
         }
     }
     if (optind != argc ||
-        (!file && !print_prompt && !prompts->len && !serve_mode && !stdio_mode &&
+        (!file && !print_prompt && !prompts->len && !serve_mode && !daemon_mode && !stdio_mode &&
          (finish != COMPLETE || verbose))) {
         fputs("See --help for usage\n", stderr);
         return 2;
@@ -1153,9 +1691,10 @@ int main(int argc, char **argv) {
 
     char perr[256] = {0};
     ProtocolProfile *prof = build_profile_from_cli(
-        cfg, print_prompt, root, load_default_packs, pack_dirs, pack_files, profile_path,
-        agent_name, agent_role, packs_csv, enable_packs_csv, disable_packs_csv, enable_csv,
-        disable_csv, thoughts_opt, status_opt, say_opt, perr, sizeof perr);
+        cfg, print_prompt, root, load_default_packs, pack_dirs, pack_files, profile_path, cli_mode,
+        agent_name, agent_role, cli_system_prompt, replace_prompt_opt, packs_csv, enable_packs_csv,
+        disable_packs_csv, enable_csv, disable_csv, thoughts_opt, status_opt, say_opt, ask_opt,
+        plan_opt, todo_opt, scratch_opt, perr, sizeof perr);
     if (!prof) {
         fprintf(stderr, "colo: profile error: %s\n", perr);
         config_free(cfg);
@@ -1185,6 +1724,24 @@ int main(int argc, char **argv) {
     if (file) {
         code = replay(&s, file, finish, verbose);
         profile_free(prof);
+    } else if (daemon_mode) {
+        ColoServerConfig sopts = {
+            .host = srv_host,
+            .port = srv_port,
+            .api_only = api_only,
+            .open_browser = open_browser,
+            .auth_token = srv_token,
+            .cors_origin = srv_cors,
+            .web_dir = srv_web_dir,
+            .wake_interval_sec = wake_interval_sec,
+            .wake_prompt = wake_prompt,
+            .enable_scheduler = true,
+        };
+        code = run_daemon(&s, cfg, prof, prompts, wake_interval_sec, wake_prompt, daemon_no_stdin,
+                          verbose, daemon_with_http, &sopts);
+        if (daemon_with_http) {
+            profile_free(prof);
+        }
     } else if (serve_mode) {
         ColoServerConfig sopts = {
             .host = srv_host,
@@ -1194,6 +1751,9 @@ int main(int argc, char **argv) {
             .auth_token = srv_token,
             .cors_origin = srv_cors,
             .web_dir = srv_web_dir,
+            .wake_interval_sec = wake_interval_sec,
+            .wake_prompt = wake_prompt,
+            .enable_scheduler = true,
         };
         char serr[256] = {0};
         ColoServer *srv = colo_server_new(&s, cfg, prof, &sopts, serr, sizeof serr);

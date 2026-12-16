@@ -102,6 +102,14 @@ struct ColoServer {
     UpdateStatus update;
     bool update_busy;
     GThread *update_thread;
+
+    // Autonomous scheduler (timers + Lua watchers + periodic wakeups)
+    int wake_interval_sec;
+    char *wake_prompt;
+    bool enable_scheduler;
+    GThread *scheduler_thread;
+    gint64 last_wake_us;
+    GHashTable *watcher_last_us; // pack_name -> gint64*
 };
 
 typedef struct {
@@ -404,6 +412,44 @@ static void json_add_packs_array(JsonBuilder *b, const ProtocolProfile *prof) {
         json_builder_add_boolean_value(b, pk->enabled);
         json_builder_set_member_name(b, "source_path");
         json_builder_add_string_value(b, pk->source_path ? pk->source_path : "");
+        json_builder_set_member_name(b, "is_persona");
+        json_builder_add_boolean_value(b, pk->is_persona);
+        if (pk->is_persona) {
+            json_builder_set_member_name(b, "agent_name");
+            json_builder_add_string_value(b, pk->agent_name ? pk->agent_name : "");
+            json_builder_set_member_name(b, "role_description");
+            json_builder_add_string_value(b, pk->role_description ? pk->role_description : "");
+            json_builder_set_member_name(b, "system_prompt");
+            json_builder_add_string_value(b, pk->system_prompt ? pk->system_prompt : "");
+            json_builder_set_member_name(b, "replace_system_prompt");
+            json_builder_add_boolean_value(b, pk->replace_system_prompt);
+            json_builder_set_member_name(b, "preset_packs");
+            json_builder_add_string_value(b, pk->preset_packs ? pk->preset_packs : "");
+            json_builder_set_member_name(b, "preset_enable");
+            json_builder_add_string_value(b, pk->preset_enable ? pk->preset_enable : "");
+            json_builder_set_member_name(b, "preset_disable");
+            json_builder_add_string_value(b, pk->preset_disable ? pk->preset_disable : "");
+        }
+        json_builder_set_member_name(b, "wake_interval_sec");
+        json_builder_add_int_value(b, pk->wake_interval_sec);
+        json_builder_set_member_name(b, "has_watcher");
+        json_builder_add_boolean_value(b, pk->has_watcher);
+        json_builder_set_member_name(b, "watch_interval_sec");
+        json_builder_add_int_value(b, pk->watch_interval_sec);
+        json_builder_set_member_name(b, "skills");
+        json_builder_begin_array(b);
+        for (guint j = 0; prof->addon_skills && j < prof->addon_skills->len; j++) {
+            const AddonSkill *sk = prof->addon_skills->pdata[j];
+            if (sk->pack_name && g_ascii_strcasecmp(sk->pack_name, pk->name) == 0) {
+                json_builder_begin_object(b);
+                json_builder_set_member_name(b, "name");
+                json_builder_add_string_value(b, sk->name);
+                json_builder_set_member_name(b, "summary");
+                json_builder_add_string_value(b, sk->summary ? sk->summary : "");
+                json_builder_end_object(b);
+            }
+        }
+        json_builder_end_array(b);
         json_builder_set_member_name(b, "commands");
         json_builder_begin_array(b);
         for (guint j = 0; prof->commands && j < prof->commands->len; j++) {
@@ -445,6 +491,66 @@ static void json_add_packs_array(JsonBuilder *b, const ProtocolProfile *prof) {
         json_builder_end_object(b);
     }
     json_builder_end_array(b);
+}
+
+static void json_add_profile_obj(JsonBuilder *b, const ProtocolProfile *prof) {
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "mode");
+    json_builder_add_string_value(
+        b, (prof && prof->active_mode && *prof->active_mode) ? prof->active_mode : "agent-coding");
+    json_builder_set_member_name(b, "plain_chat");
+    json_builder_add_boolean_value(b, prof ? prof->plain_chat : false);
+    json_builder_set_member_name(b, "agent_name");
+    json_builder_add_string_value(b, (prof && prof->agent_name) ? prof->agent_name : "Colosseum");
+    json_builder_set_member_name(b, "role_description");
+    json_builder_add_string_value(
+        b, (prof && prof->role_description) ? prof->role_description : "a coding agent harness");
+    json_builder_set_member_name(b, "system_prompt");
+    json_builder_add_string_value(
+        b, (prof && prof->custom_system_prompt) ? prof->custom_system_prompt : "");
+    json_builder_set_member_name(b, "replace_system_prompt");
+    json_builder_add_boolean_value(b, prof ? prof->replace_system_prompt : false);
+    json_builder_set_member_name(b, "enable_status");
+    json_builder_add_boolean_value(b, prof ? prof->enable_status : true);
+    json_builder_set_member_name(b, "enable_say");
+    json_builder_add_boolean_value(b, prof ? prof->enable_say : true);
+    json_builder_set_member_name(b, "require_final_say");
+    json_builder_add_boolean_value(b, prof ? prof->require_final_say : true);
+    json_builder_set_member_name(b, "enable_plan");
+    json_builder_add_boolean_value(b, prof ? prof->enable_plan : true);
+    json_builder_set_member_name(b, "enable_todo");
+    json_builder_add_boolean_value(b, prof ? prof->enable_todo : true);
+    json_builder_set_member_name(b, "enable_ask");
+    json_builder_add_boolean_value(b, prof ? prof->enable_ask : true);
+    json_builder_set_member_name(b, "enable_scratch");
+    json_builder_add_boolean_value(b, prof ? prof->enable_scratch : true);
+    json_builder_set_member_name(b, "thoughts");
+    json_builder_add_string_value(
+        b, !prof ? "off"
+                 : (prof->thoughts == THOUGHTS_REQUIRED
+                        ? "required"
+                        : (prof->thoughts == THOUGHTS_OPTIONAL ? "optional" : "off")));
+    json_builder_set_member_name(b, "personas");
+    json_builder_begin_array(b);
+    for (guint i = 0; prof && prof->packs && i < prof->packs->len; i++) {
+        const PackInfo *pk = prof->packs->pdata[i];
+        if (!pk->builtin && pk->is_persona) {
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "name");
+            json_builder_add_string_value(b, pk->name);
+            json_builder_set_member_name(b, "description");
+            json_builder_add_string_value(b, pk->description ? pk->description : "");
+            json_builder_set_member_name(b, "agent_name");
+            json_builder_add_string_value(b, pk->agent_name ? pk->agent_name : "");
+            json_builder_set_member_name(b, "has_watcher");
+            json_builder_add_boolean_value(b, pk->has_watcher);
+            json_builder_set_member_name(b, "wake_interval_sec");
+            json_builder_add_int_value(b, pk->wake_interval_sec);
+            json_builder_end_object(b);
+        }
+    }
+    json_builder_end_array(b);
+    json_builder_end_object(b);
 }
 
 static char *srv_external_tool_hook(const CommandSpec *spec, const char *argument, const char *body,
@@ -923,7 +1029,7 @@ static void send_response(ColoServer *srv, srv_sock_t fd, int code, const char *
                            "Cache-Control: no-cache\r\n"
                            "Access-Control-Allow-Origin: %s\r\n"
                            "Access-Control-Allow-Methods: GET, POST, PATCH, DELETE, OPTIONS\r\n"
-                           "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+                           "Access-Control-Allow-Headers: Content-Type, Authorization, X-API-Key\r\n"
                            "Connection: close\r\n\r\n",
                            code, status_text(code), ctype, len, cors);
     sock_send_all(fd, hdr->str, hdr->len);
@@ -1033,16 +1139,17 @@ static void handle_static(ColoServer *srv, srv_sock_t fd, const char *path) {
         g_autoptr(JsonBuilder) b = json_builder_new();
         json_builder_begin_object(b);
         json_builder_set_member_name(b, "name");
-        json_builder_add_string_value(b, "Colosseum Backend API");
+        json_builder_add_string_value(b, "Colosseum Harness Backend API");
         json_builder_set_member_name(b, "version");
         json_builder_add_string_value(b, COLOSSEUM_VERSION);
         json_builder_set_member_name(b, "mode");
         json_builder_add_string_value(b, "api-only");
         json_builder_set_member_name(b, "endpoints");
         json_builder_begin_array(b);
-        const char *eps[] = {"/api/health",   "/api/status",   "/api/config",   "/api/providers",
-                             "/api/models",   "/api/themes",   "/api/packs",    "/api/prompt",
-                             "/api/sessions", "/api/events",   "/api/run",      "/api/tool-calls/:id"};
+        const char *eps[] = {"/api/health",   "/api/status",   "/api/config",   "/api/profile",
+                             "/api/providers","/api/models",   "/api/themes",   "/api/packs",
+                             "/api/prompt",   "/api/sessions", "/api/events",   "/api/event",
+                             "/api/run",      "/api/tool-calls/:id"};
         for (size_t i = 0; i < G_N_ELEMENTS(eps); i++) {
             json_builder_add_string_value(b, eps[i]);
         }
@@ -1178,9 +1285,13 @@ static bool check_auth(ColoServer *srv, const HttpReq *req) {
             return true;
         }
     }
+    const char *apikey = g_hash_table_lookup(req->headers, "x-api-key");
+    if (apikey && g_str_equal(apikey, srv->auth_token)) {
+        return true;
+    }
     if (req->query && *req->query) {
-        g_autofree char *needle = g_strdup_printf("token=%s", srv->auth_token);
-        if (strstr(req->query, needle)) {
+        g_autofree char *qtok = srv_query_param(req->query, "token");
+        if (qtok && g_str_equal(qtok, srv->auth_token)) {
             return true;
         }
     }
@@ -1341,6 +1452,8 @@ static void handle_api_status(ColoServer *srv, srv_sock_t fd) {
     json_builder_add_boolean_value(b, srv->cfg->auto_title);
     json_builder_set_member_name(b, "theme");
     json_add_theme_obj(b, srv->active_theme);
+    json_builder_set_member_name(b, "profile");
+    json_add_profile_obj(b, srv->prof);
     json_builder_set_member_name(b, "stats");
     json_add_stats_obj(b, &srv->agent->stats);
     json_builder_set_member_name(b, "queue_len");
@@ -1670,8 +1783,28 @@ static void handle_api_packs_post(ColoServer *srv, srv_sock_t fd, const HttpReq 
         target_path = g_strdup_printf("%s/%s.ini", gdir, name);
     }
 
-    profile_upsert_custom_pack(srv->prof, name, desc ? desc : "", instr ? instr : "", enabled,
-                               target_path);
+    PackInfo *pk = profile_upsert_custom_pack(srv->prof, name, desc ? desc : "",
+                                              instr ? instr : "", enabled, target_path);
+    if (pk) {
+        bool is_persona = jbool(obj, "is_persona", false);
+        const char *aname = jstr(obj, "agent_name");
+        const char *arole = jstr(obj, "role_description");
+        if (!arole) {
+            arole = jstr(obj, "role");
+        }
+        const char *sprompt = jstr(obj, "system_prompt");
+        bool rprompt = jbool(obj, "replace_system_prompt", jbool(obj, "replace_prompt", false));
+        const char *ppacks = jstr(obj, "preset_packs");
+        const char *penable = jstr(obj, "preset_enable");
+        const char *pdisable = jstr(obj, "preset_disable");
+        int wake_iv = (int)jint(obj, "wake_interval_sec", jint(obj, "wake_interval", 0));
+        const char *wprompt = jstr(obj, "wake_prompt");
+        if (is_persona || aname || arole || sprompt || ppacks || penable || pdisable ||
+            wake_iv > 0) {
+            profile_set_pack_persona(pk, is_persona, aname, arole, sprompt, rprompt, false, false,
+                                     ppacks, penable, pdisable, wake_iv, wprompt, false, 0);
+        }
+    }
     profile_clear_pack_commands(srv->prof, name);
 
     if (json_object_has_member(obj, "commands") && !json_object_get_null_member(obj, "commands")) {
@@ -1704,6 +1837,10 @@ static void handle_api_packs_post(ColoServer *srv, srv_sock_t fd, const HttpReq 
                     hkind = CMD_HANDLER_EXEC;
                 } else if (hstr && g_ascii_strcasecmp(hstr, "webhook") == 0) {
                     hkind = CMD_HANDLER_WEBHOOK;
+                } else if (hstr && (g_ascii_strcasecmp(hstr, "event") == 0 ||
+                                    g_ascii_strcasecmp(hstr, "log") == 0 ||
+                                    g_ascii_strcasecmp(hstr, "none") == 0)) {
+                    hkind = CMD_HANDLER_EVENT;
                 }
                 profile_add_pack_command(srv->prof, name, cname, sig, cdesc, hdr, body, hkind,
                                          target ? target : "", timeout, cen);
@@ -1794,6 +1931,192 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         json_builder_end_object(b);
         g_autofree char *js = json_build_to_string(b);
         send_json(srv, fd, 200, js);
+        return;
+    }
+
+    // ---------- Agent Profile / Mode / System Prompt ----------
+    if (g_str_equal(m, "GET") && g_str_equal(p, "/api/profile")) {
+        g_mutex_lock(&srv->lock);
+        g_autoptr(JsonBuilder) b = json_builder_new();
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "ok");
+        json_builder_add_boolean_value(b, TRUE);
+        json_builder_set_member_name(b, "profile");
+        json_add_profile_obj(b, srv->prof);
+        json_builder_set_member_name(b, "packs");
+        json_add_packs_array(b, srv->prof);
+        json_builder_end_object(b);
+        g_autofree char *js = json_build_to_string(b);
+        g_mutex_unlock(&srv->lock);
+        send_json(srv, fd, 200, js);
+        return;
+    }
+    if ((g_str_equal(m, "PATCH") || g_str_equal(m, "POST")) && g_str_equal(p, "/api/profile")) {
+        JsonParser *parser = NULL;
+        JsonObject *obj = parse_json_obj(req->body, req->body_len, &parser);
+        if (!obj) {
+            send_json_error(srv, fd, 400, "Invalid JSON");
+            return;
+        }
+        g_mutex_lock(&srv->lock);
+        bool prev_plain = srv->prof->plain_chat;
+        const char *want_mode = jstr(obj, "mode");
+        if (want_mode && *want_mode) {
+            if (!profile_set_mode(srv->prof, want_mode)) {
+                g_mutex_unlock(&srv->lock);
+                g_object_unref(parser);
+                send_json_error(srv, fd, 404, "Unknown mode or persona");
+                return;
+            }
+            config_set_agent_mode(srv->cfg, srv->prof->active_mode);
+            if (g_str_equal(srv->prof->active_mode, "agent-coding")) {
+                config_set_agent_identity(srv->cfg, "", "");
+                config_set_system_prompt(srv->cfg, "", false);
+                config_set_disabled_packs(srv->cfg, "");
+                config_set_disabled_commands(srv->cfg, "");
+                config_set_enabled_commands(srv->cfg, "");
+                if (config_is_gladius(srv->cfg)) {
+                    profile_set_pack_enabled(srv->prof, "vision", false);
+                }
+            }
+        }
+        const char *aname = jstr(obj, "agent_name");
+        const char *arole = jstr(obj, "role_description");
+        if (!arole) {
+            arole = jstr(obj, "role");
+        }
+        if (aname || arole) {
+            profile_set_identity(srv->prof, aname, arole);
+            config_set_agent_identity(srv->cfg, aname, arole);
+        }
+        bool has_sp = json_object_has_member(obj, "system_prompt");
+        bool has_rp = json_object_has_member(obj, "replace_system_prompt") ||
+                      json_object_has_member(obj, "replace_prompt");
+        if (has_sp || has_rp) {
+            const char *sp = has_sp ? (jstr(obj, "system_prompt") ? jstr(obj, "system_prompt") : "")
+                                    : srv->prof->custom_system_prompt;
+            bool rp = json_object_has_member(obj, "replace_system_prompt")
+                          ? jbool(obj, "replace_system_prompt", srv->prof->replace_system_prompt)
+                          : (json_object_has_member(obj, "replace_prompt")
+                                 ? jbool(obj, "replace_prompt", srv->prof->replace_system_prompt)
+                                 : srv->prof->replace_system_prompt);
+            profile_set_system_prompt(srv->prof, sp, rp);
+            config_set_system_prompt(srv->cfg, sp, rp);
+        }
+        if (!srv->prof->plain_chat) {
+            if (json_object_has_member(obj, "enable_status")) {
+                profile_set_status(srv->prof, jbool(obj, "enable_status", srv->prof->enable_status));
+            }
+            if (json_object_has_member(obj, "enable_say") ||
+                json_object_has_member(obj, "require_final_say")) {
+                bool sy = jbool(obj, "enable_say", srv->prof->enable_say);
+                bool rf = jbool(obj, "require_final_say", srv->prof->require_final_say);
+                profile_set_say(srv->prof, sy, rf);
+            }
+            if (json_object_has_member(obj, "enable_plan")) {
+                profile_set_plan(srv->prof, jbool(obj, "enable_plan", srv->prof->enable_plan));
+            }
+            if (json_object_has_member(obj, "enable_todo")) {
+                profile_set_todo(srv->prof, jbool(obj, "enable_todo", srv->prof->enable_todo));
+            }
+            if (json_object_has_member(obj, "enable_ask")) {
+                profile_set_command_enabled(srv->prof, "ask",
+                                            jbool(obj, "enable_ask", srv->prof->enable_ask));
+            }
+            if (json_object_has_member(obj, "enable_scratch")) {
+                srv->prof->enable_scratch =
+                    jbool(obj, "enable_scratch", srv->prof->enable_scratch);
+            }
+            // Persist core command overrides when customized
+            if (!g_str_equal(srv->prof->active_mode, "agent-coding") &&
+                (json_object_has_member(obj, "enable_status") ||
+                 json_object_has_member(obj, "enable_say") ||
+                 json_object_has_member(obj, "require_final_say") ||
+                 json_object_has_member(obj, "enable_plan") ||
+                 json_object_has_member(obj, "enable_todo") ||
+                 json_object_has_member(obj, "enable_ask"))) {
+                g_autoptr(GString) dis = g_string_new(NULL);
+                const char *core_cmds[] = {"status", "plan", "todo", "ask", "say", "final"};
+                for (size_t i = 0; i < G_N_ELEMENTS(core_cmds); i++) {
+                    if (!profile_has_command(srv->prof, core_cmds[i])) {
+                        g_string_append_printf(dis, "%s%s", dis->len ? "," : "", core_cmds[i]);
+                    }
+                }
+                config_set_disabled_commands(srv->cfg, dis->str);
+            }
+        }
+        config_save(srv->cfg, NULL);
+        if (prev_plain != srv->prof->plain_chat && !srv->busy) {
+            agent_rebuild_from_session(srv->agent);
+        } else {
+            agent_refresh_system_prompt(srv->agent);
+        }
+        g_autoptr(JsonBuilder) b = json_builder_new();
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "ok");
+        json_builder_add_boolean_value(b, TRUE);
+        json_builder_set_member_name(b, "profile");
+        json_add_profile_obj(b, srv->prof);
+        json_builder_set_member_name(b, "packs");
+        json_add_packs_array(b, srv->prof);
+        json_builder_end_object(b);
+        g_autofree char *js = json_build_to_string(b);
+        g_mutex_unlock(&srv->lock);
+        g_object_unref(parser);
+        send_json(srv, fd, 200, js);
+        return;
+    }
+
+    // ---------- Autonomous Event Wakeup (POST /api/event) ----------
+    if (g_str_equal(m, "POST") && g_str_equal(p, "/api/event")) {
+        JsonParser *parser = NULL;
+        JsonObject *obj = parse_json_obj(req->body, req->body_len, &parser);
+        const char *msg = obj ? jstr(obj, "message") : NULL;
+        if (!msg && obj) {
+            msg = jstr(obj, "text");
+        }
+        if (!msg && obj) {
+            msg = jstr(obj, "prompt");
+        }
+        if (!msg || !*msg) {
+            g_clear_object(&parser);
+            send_json_error(srv, fd, 400, "Missing 'message' or 'text'");
+            return;
+        }
+        const char *source = obj ? jstr(obj, "source") : NULL;
+        bool wait_sync = query_has_true(req->query, "wait") || (obj && jbool(obj, "wait", false));
+        bool queued = false;
+        bool ok = colo_server_trigger_event(srv, source ? source : "api", msg, &queued);
+        g_clear_object(&parser);
+        if (!ok) {
+            send_json_error(srv, fd, 400, "Agent not connected (no LLM provider/model configured)");
+            return;
+        }
+        if (queued) {
+            send_json(srv, fd, 202, "{\"ok\":true,\"queued\":true}");
+            return;
+        }
+        if (wait_sync) {
+            g_mutex_lock(&srv->lock);
+            while (srv->busy && !g_atomic_int_get(&srv->stop_flag)) {
+                g_cond_wait(&srv->busy_cond, &srv->lock);
+            }
+            g_autofree char *say = session_latest(srv->session, "say");
+            g_autoptr(JsonBuilder) b = json_builder_new();
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "ok");
+            json_builder_add_boolean_value(b, TRUE);
+            json_builder_set_member_name(b, "say");
+            json_builder_add_string_value(b, say ? say : "");
+            json_builder_set_member_name(b, "stats");
+            json_add_stats_obj(b, &srv->agent->stats);
+            json_builder_end_object(b);
+            g_autofree char *js = json_build_to_string(b);
+            g_mutex_unlock(&srv->lock);
+            send_json(srv, fd, 200, js);
+            return;
+        }
+        send_json(srv, fd, 202, "{\"ok\":true,\"started\":true}");
         return;
     }
 
@@ -2294,7 +2617,8 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         }
         const char *rkind = "err";
         g_autofree char *out =
-            lua_pack_execute(&tmp, root_dup, arg ? arg : "", body_txt ? body_txt : "", NULL, &rkind);
+            lua_pack_execute(NULL, &tmp, root_dup, arg ? arg : "", body_txt ? body_txt : "", NULL,
+                             &rkind);
         g_free(tmp.name);
         g_free(tmp.pack_name);
         g_free(tmp.handler_target);
@@ -3530,8 +3854,13 @@ ColoServer *colo_server_new(Session *session, ColoConfig *cfg, ProtocolProfile *
     srv->auth_token = g_strdup(opts && opts->auth_token ? opts->auth_token : "");
     srv->cors_origin = g_strdup(opts && opts->cors_origin ? opts->cors_origin : "*");
     srv->web_dir = g_strdup(opts && opts->web_dir ? opts->web_dir : "");
+    srv->wake_interval_sec = opts ? opts->wake_interval_sec : 0;
+    srv->wake_prompt = g_strdup(opts && opts->wake_prompt ? opts->wake_prompt : "");
+    srv->enable_scheduler = opts ? opts->enable_scheduler : false;
     srv->listen_fd = lfd;
     srv->started_us = g_get_monotonic_time();
+    srv->last_wake_us = srv->started_us;
+    srv->watcher_last_us = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     srv->boot_id = g_strdup_printf("%" G_GINT64_FORMAT "-%d", g_get_real_time(), (int)getpid());
     srv->update.current_version = g_strdup(COLOSSEUM_VERSION);
     /* Load custom themes & MCP configs for this workspace; Web UI defaults to Vesper. */
@@ -3549,6 +3878,180 @@ ColoServer *colo_server_new(Session *session, ColoConfig *cfg, ProtocolProfile *
         srv->update_thread = g_thread_new("colo-upd-chk", srv_update_check_thread, srv);
     }
     return srv;
+}
+
+typedef struct {
+    char *name;
+    char *path;
+    int interval_sec;
+} WatcherJob;
+
+static void watcher_job_free(gpointer data) {
+    WatcherJob *w = data;
+    if (!w) {
+        return;
+    }
+    g_free(w->name);
+    g_free(w->path);
+    g_free(w);
+}
+
+bool colo_server_trigger_event(ColoServer *srv, const char *source, const char *message,
+                               bool *queued_out) {
+    if (queued_out) {
+        *queued_out = false;
+    }
+    if (!srv || !message || !*message) {
+        return false;
+    }
+    g_autofree char *formatted = (source && *source)
+                                     ? g_strdup_printf("[event:%s]\n%s", source, message)
+                                     : g_strdup(message);
+    g_mutex_lock(&srv->lock);
+    if (!config_is_connected(srv->cfg)) {
+        g_mutex_unlock(&srv->lock);
+        return false;
+    }
+    if (srv->busy) {
+        agent_queue_push(srv->agent, formatted);
+        if (queued_out) {
+            *queued_out = true;
+        }
+        g_mutex_unlock(&srv->lock);
+        return true;
+    }
+    if (srv->turn_thread) {
+        GThread *old = g_steal_pointer(&srv->turn_thread);
+        g_mutex_unlock(&srv->lock);
+        g_thread_join(old);
+        g_mutex_lock(&srv->lock);
+        if (srv->busy) {
+            agent_queue_push(srv->agent, formatted);
+            if (queued_out) {
+                *queued_out = true;
+            }
+            g_mutex_unlock(&srv->lock);
+            return true;
+        }
+    }
+    session_note(srv->session, formatted);
+    srv->busy = true;
+    srv->pending_ask_id = 0;
+    g_clear_pointer(&srv->pending_ask_question, g_free);
+    g_clear_pointer(&srv->pending_ask_body, g_free);
+    TurnJob *job = g_new0(TurnJob, 1);
+    job->srv = srv;
+    job->prompt = g_strdup(formatted);
+    srv->turn_thread = g_thread_new("colo-srv-event", run_turn_thread, job);
+    g_mutex_unlock(&srv->lock);
+    return true;
+}
+
+static gpointer srv_scheduler_thread(gpointer data) {
+    ColoServer *srv = data;
+    while (!g_atomic_int_get(&srv->stop_flag)) {
+        g_usleep(500000);
+        if (g_atomic_int_get(&srv->stop_flag)) {
+            break;
+        }
+        gint64 now = g_get_monotonic_time();
+
+        // 1. Check armed &timer wakeups when idle.
+        g_mutex_lock(&srv->lock);
+        bool is_busy = srv->busy;
+        bool connected = config_is_connected(srv->cfg);
+        g_mutex_unlock(&srv->lock);
+        if (!connected) {
+            continue;
+        }
+        if (!is_busy) {
+            g_autoptr(GPtrArray) fired = agent_pop_fired_timers(srv->agent);
+            if (fired && fired->len > 0) {
+                g_autoptr(GString) msg = g_string_new(NULL);
+                for (guint i = 0; i < fired->len; i++) {
+                    g_string_append_printf(msg, "%s§wake %s", i ? "\n" : "",
+                                           (const char *)fired->pdata[i]);
+                }
+                colo_server_trigger_event(srv, "timer", msg->str, NULL);
+                continue;
+            }
+        }
+
+        // 2. Check periodic wakeup interval (CLI override or active persona default).
+        int eff_wake = 0;
+        g_autofree char *eff_prompt = NULL;
+        g_autoptr(GPtrArray) due_watchers = g_ptr_array_new_with_free_func(watcher_job_free);
+        g_autofree char *ws_root = NULL;
+
+        g_mutex_lock(&srv->lock);
+        eff_wake = srv->wake_interval_sec;
+        if (srv->wake_prompt && *srv->wake_prompt) {
+            eff_prompt = g_strdup(srv->wake_prompt);
+        }
+        ws_root = g_strdup(srv->session && srv->session->path ? srv->session->path : ".");
+        for (guint i = 0; srv->prof && srv->prof->packs && i < srv->prof->packs->len; i++) {
+            const PackInfo *pk = srv->prof->packs->pdata[i];
+            if (pk->builtin || !pk->enabled) {
+                continue;
+            }
+            if (!eff_wake && pk->wake_interval_sec > 0) {
+                eff_wake = pk->wake_interval_sec;
+            }
+            if (!eff_prompt && pk->wake_prompt && *pk->wake_prompt) {
+                eff_prompt = g_strdup(pk->wake_prompt);
+            }
+            if (pk->has_watcher && pk->source_path && *pk->source_path) {
+                int wiv = pk->watch_interval_sec > 0 ? pk->watch_interval_sec : 30;
+                gint64 *last = g_hash_table_lookup(srv->watcher_last_us, pk->name);
+                if (!last || (now - *last) >= (gint64)wiv * G_USEC_PER_SEC) {
+                    if (!last) {
+                        last = g_new0(gint64, 1);
+                        g_hash_table_insert(srv->watcher_last_us, g_strdup(pk->name), last);
+                    }
+                    *last = now;
+                    WatcherJob *wj = g_new0(WatcherJob, 1);
+                    wj->name = g_strdup(pk->name);
+                    wj->path = g_strdup(pk->source_path);
+                    wj->interval_sec = wiv;
+                    g_ptr_array_add(due_watchers, wj);
+                }
+            }
+        }
+        bool periodic_due =
+            !srv->busy && eff_wake > 0 &&
+            (now - srv->last_wake_us) >= (gint64)eff_wake * G_USEC_PER_SEC;
+        if (periodic_due) {
+            srv->last_wake_us = now;
+        }
+        g_mutex_unlock(&srv->lock);
+
+        if (periodic_due) {
+            const char *wp =
+                (eff_prompt && *eff_prompt)
+                    ? eff_prompt
+                    : "Scheduled periodic check. Inspect current state, act if needed, or confirm status.";
+            colo_server_trigger_event(srv, "schedule", wp, NULL);
+            continue;
+        }
+
+        // 3. Run any due zero-token Lua watchers outside srv->lock.
+        for (guint i = 0; i < due_watchers->len && !g_atomic_int_get(&srv->stop_flag); i++) {
+            WatcherJob *wj = due_watchers->pdata[i];
+            g_autofree char *alert =
+                lua_pack_run_watcher(wj->path, wj->name, ws_root, &srv->stop_flag);
+            if (alert && *alert) {
+                g_autofree char *src = g_strdup_printf("watch:%s", wj->name);
+                colo_server_trigger_event(srv, src, alert, NULL);
+            }
+        }
+    }
+    return NULL;
+}
+
+static void srv_ensure_scheduler(ColoServer *srv) {
+    if (srv && srv->enable_scheduler && !srv->scheduler_thread) {
+        srv->scheduler_thread = g_thread_new("colo-srv-sched", srv_scheduler_thread, srv);
+    }
 }
 
 int colo_server_port(const ColoServer *srv) {
@@ -3590,6 +4093,7 @@ bool colo_server_start_async(ColoServer *srv) {
     if (!srv || srv->accept_thread) {
         return false;
     }
+    srv_ensure_scheduler(srv);
     srv->accept_thread = g_thread_new("colo-srv-accept", accept_loop_fn, srv);
     return srv->accept_thread != NULL;
 }
@@ -3625,19 +4129,29 @@ int colo_server_run(ColoServer *srv) {
     SetConsoleCtrlHandler(handle_ctrl_c, TRUE);
 #endif
 
+    srv_ensure_scheduler(srv);
+
     const char *disp_host = g_str_equal(srv->host, "0.0.0.0") ? "127.0.0.1" : srv->host;
-    g_autofree char *url = g_strdup_printf("http://%s:%d", disp_host, srv->port);
-    fprintf(stderr, "Colosseum %s %s listening on %s\n", COLOSSEUM_VERSION,
-            srv->api_only ? "backend API" : "web server", url);
-    fprintf(stderr, "Workspace: %s\n", srv->session->path ? srv->session->path : ".");
+    g_autofree char *open_url = g_strdup_printf("http://%s:%d", disp_host, srv->port);
+    if (g_str_equal(srv->host, "0.0.0.0") || g_str_equal(srv->host, "*")) {
+        fprintf(stderr, "Colosseum Harness %s %s listening on http://0.0.0.0:%d (local: %s)\n",
+                COLOSSEUM_VERSION, srv->api_only ? "backend API" : "web server", srv->port,
+                open_url);
+    } else {
+        fprintf(stderr, "Colosseum Harness %s %s listening on http://%s:%d\n", COLOSSEUM_VERSION,
+                srv->api_only ? "backend API" : "web server", srv->host, srv->port);
+    }
+    fprintf(stderr, "Mode: %s · Workspace: %s\n",
+            (srv->prof && srv->prof->active_mode) ? srv->prof->active_mode : "agent-coding",
+            srv->session->path ? srv->session->path : ".");
     if (srv->auth_token && *srv->auth_token) {
-        fprintf(stderr, "Auth: Bearer token required\n");
+        fprintf(stderr, "Auth: Bearer / X-API-Key token required\n");
     }
     fprintf(stderr, "Press Ctrl+C to stop.\n");
     fflush(stderr);
 
     if (srv->open_browser && !srv->api_only) {
-        colo_open_browser(url);
+        colo_open_browser(open_url);
     }
 
     accept_loop_fn(srv);
@@ -3683,6 +4197,10 @@ void colo_server_free(ColoServer *srv) {
         srv_sock_close(srv->listen_fd);
         srv->listen_fd = SRV_INVALID_SOCK;
     }
+    if (srv->scheduler_thread) {
+        g_thread_join(srv->scheduler_thread);
+        srv->scheduler_thread = NULL;
+    }
     if (srv->accept_thread) {
         g_thread_join(srv->accept_thread);
         srv->accept_thread = NULL;
@@ -3697,6 +4215,8 @@ void colo_server_free(ColoServer *srv) {
     }
     update_status_clear(&srv->update);
     g_free(srv->boot_id);
+    g_free(srv->wake_prompt);
+    g_clear_pointer(&srv->watcher_last_us, g_hash_table_unref);
     agent_free(srv->agent);
     g_hash_table_unref(srv->ext_calls);
     g_ptr_array_unref(srv->sse_clients);

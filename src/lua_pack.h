@@ -1,5 +1,6 @@
 #pragma once
 #include "profile.h"
+#include "tools.h"
 #include <glib.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -17,5 +18,11 @@ bool lua_pack_set_file_enabled(const char *path, bool enabled);
 //   "script:<path.lua>"              (loads external script returning function(ctx) or running with global ctx)
 //   "<inline lua code>"              (evaluates inline LuaJIT chunk with global `ctx` and `colo`)
 // Sets *kind to "out" or "err" and returns a g_malloc'd result string (already sigil-escaped).
-char *lua_pack_execute(const CommandSpec *spec, const char *root_path, const char *argument,
-                       const char *body, volatile gint *cancel_flag, const char **kind);
+char *lua_pack_execute(ToolContext *tc, const CommandSpec *spec, const char *root_path,
+                       const char *argument, const char *body, volatile gint *cancel_flag,
+                       const char **kind);
+
+// Run an addon's optional `watch(ctx)` function (zero LLM tokens).
+// Returns a newly allocated trigger message string if an alert fired, or NULL to stay asleep.
+char *lua_pack_run_watcher(const char *pack_path, const char *pack_name, const char *root_path,
+                           volatile gint *cancel_flag);

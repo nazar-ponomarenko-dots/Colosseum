@@ -11,6 +11,7 @@
 #define CINTERFACE
 
 #include <windows.h>
+#include <bcrypt.h>
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <objbase.h>
@@ -18,6 +19,7 @@
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <tlhelp32.h>
+#include <winhttp.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -32,14 +34,16 @@
 #define APP_VERSION COLO_STR(APP_VERSION_RAW)
 #endif
 #ifndef APP_VERSION
-#define APP_VERSION "1.5.1"
+#define APP_VERSION "1.6.0"
 #endif
 
 #define APP_WNAME L"Colosseum"
 #define UNINST_REG_KEY L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Colosseum"
+#define RELEASE_API_URL L"https://api.github.com/repos/pka-human/Colosseum/releases/latest"
 #define SFX_MAGIC "COLOSFX1"
 #define WM_APP_PROGRESS (WM_APP + 1)
 #define WM_APP_FINISHED (WM_APP + 2)
+#define WM_APP_META     (WM_APP + 3)
 
 // ---------- Minimal Flat C GDI+ Declarations (no C++ runtime required) ----------
 
@@ -217,6 +221,17 @@ typedef struct {
     wchar_t install_dir[MAX_PATH];
     wchar_t settings_dir[MAX_PATH];
     wchar_t roaming_settings_dir[MAX_PATH];
+
+    // Online release / override source
+    wchar_t override_zip[MAX_PATH];
+    wchar_t override_url[1024];
+    wchar_t remote_ver[64];
+    wchar_t remote_zip_url[1024];
+    wchar_t remote_zip_name[256];
+    wchar_t remote_sums_url[1024];
+    bool remote_checked;
+    bool remote_resolved;
+    wchar_t remote_err[256];
 
     // Options
     bool opt_path;
@@ -458,6 +473,10 @@ static bool create_shortcut(const wchar_t *lnk_path, const wchar_t *target_exe,
     if (args && *args) IShellLinkW_SetArguments(psl, args);
     if (desc && *desc) IShellLinkW_SetDescription(psl, desc);
     if (icon_path && *icon_path) IShellLinkW_SetIconLocation(psl, icon_path, 0);
+    wchar_t user_home[MAX_PATH] = {0};
+    if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_PROFILE, NULL, 0, user_home)) && user_home[0]) {
+        IShellLinkW_SetWorkingDirectory(psl, user_home);
+    }
 
     IPersistFile *ppf = NULL;
     hr = IShellLinkW_QueryInterface(psl, &IID_IPersistFile, (void **)&ppf);
@@ -524,16 +543,406 @@ static void set_progress(int pct, const wchar_t *msg) {
     }
 }
 
-static bool extract_payload_zip(const wchar_t *dest_dir, wchar_t *err, int err_cap) {
-    HANDLE hf = CreateFileW(g_app.exe_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
-                            FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hf == INVALID_HANDLE_VALUE) {
-        wcsncpy(err, L"Could not open installer executable to read payload.", err_cap);
+// ---------- WinHTTP Online Downloader & CNG SHA-256 Verification ----------
+
+static bool winhttp_open_request(const wchar_t *url, HINTERNET *hSessionOut, HINTERNET *hConnOut,
+                                 HINTERNET *hReqOut, DWORD *statusOut, uint64_t *contentLenOut,
+                                 wchar_t *err, int err_cap) {
+    *hSessionOut = *hConnOut = *hReqOut = NULL;
+    if (statusOut) *statusOut = 0;
+    if (contentLenOut) *contentLenOut = 0;
+
+    URL_COMPONENTSW uc = {0};
+    wchar_t host[256] = {0};
+    wchar_t path[1024] = {0};
+    uc.dwStructSize = sizeof uc;
+    uc.lpszHostName = host;
+    uc.dwHostNameLength = 256;
+    uc.lpszUrlPath = path;
+    uc.dwUrlPathLength = 1024;
+    if (!WinHttpCrackUrl(url, 0, 0, &uc) || !host[0]) {
+        wcsncpy(err, L"Invalid download URL.", err_cap);
         return false;
     }
 
-    uint64_t base = g_app.payload_offset;
-    uint64_t zsize = g_app.payload_size;
+    HINTERNET hSession =
+        WinHttpOpen(L"Colosseum-Setup/1.6", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                    WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hSession) {
+        hSession = WinHttpOpen(L"Colosseum-Setup/1.6", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                               WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    }
+    if (!hSession) {
+        wcsncpy(err, L"Failed to initialize Windows networking (WinHTTP).", err_cap);
+        return false;
+    }
+    DWORD protos = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | 0x00002000 /*TLS1_3*/;
+    WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &protos, sizeof protos);
+    WinHttpSetTimeouts(hSession, 15000, 15000, 30000, 60000);
+
+    HINTERNET hConn = WinHttpConnect(hSession, host, uc.nPort, 0);
+    if (!hConn) {
+        WinHttpCloseHandle(hSession);
+        wcsncpy(err, L"Could not connect to download host.", err_cap);
+        return false;
+    }
+    DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+    HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", path[0] ? path : L"/", NULL,
+                                        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+    if (!hReq) {
+        WinHttpCloseHandle(hConn);
+        WinHttpCloseHandle(hSession);
+        wcsncpy(err, L"Could not open HTTP request.", err_cap);
+        return false;
+    }
+    WinHttpAddRequestHeaders(hReq, L"Accept: application/vnd.github+json, */*\r\n", (DWORD)-1,
+                             WINHTTP_ADDREQ_FLAG_ADD);
+    if (!WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0,
+                            0) ||
+        !WinHttpReceiveResponse(hReq, NULL)) {
+        DWORD le = GetLastError();
+        WinHttpCloseHandle(hReq);
+        WinHttpCloseHandle(hConn);
+        WinHttpCloseHandle(hSession);
+        _snwprintf(err, err_cap, L"Network error connecting to GitHub (WinHTTP %lu).",
+                   (unsigned long)le);
+        return false;
+    }
+
+    DWORD status = 0, ssz = sizeof status;
+    WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &ssz, WINHTTP_NO_HEADER_INDEX);
+    if (statusOut) *statusOut = status;
+
+    wchar_t clen_s[64] = {0};
+    DWORD csz = sizeof clen_s;
+    if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX,
+                            clen_s, &csz, WINHTTP_NO_HEADER_INDEX)) {
+        if (contentLenOut) *contentLenOut = _wcstoui64(clen_s, NULL, 10);
+    }
+
+    if (status < 200 || status >= 300) {
+        WinHttpCloseHandle(hReq);
+        WinHttpCloseHandle(hConn);
+        WinHttpCloseHandle(hSession);
+        _snwprintf(err, err_cap, L"Download server returned HTTP %lu.", (unsigned long)status);
+        return false;
+    }
+
+    *hSessionOut = hSession;
+    *hConnOut = hConn;
+    *hReqOut = hReq;
+    return true;
+}
+
+static bool winhttp_fetch_utf8(const wchar_t *url, char **buf_out, size_t *len_out, wchar_t *err,
+                               int err_cap) {
+    *buf_out = NULL;
+    if (len_out) *len_out = 0;
+    HINTERNET hs = NULL, hc = NULL, hr = NULL;
+    if (!winhttp_open_request(url, &hs, &hc, &hr, NULL, NULL, err, err_cap)) {
+        return false;
+    }
+    size_t cap = 65536, len = 0;
+    char *buf = (char *)malloc(cap);
+    bool ok = (buf != NULL);
+    while (ok) {
+        DWORD avail = 0;
+        if (!WinHttpQueryDataAvailable(hr, &avail)) {
+            ok = false;
+            break;
+        }
+        if (avail == 0) break;
+        if (len + avail + 1 > 4 * 1024 * 1024) {
+            ok = false;
+            break;
+        }
+        if (len + avail + 1 > cap) {
+            while (len + avail + 1 > cap) cap *= 2;
+            char *nb = (char *)realloc(buf, cap);
+            if (!nb) {
+                ok = false;
+                break;
+            }
+            buf = nb;
+        }
+        DWORD got = 0;
+        if (!WinHttpReadData(hr, buf + len, avail, &got)) {
+            ok = false;
+            break;
+        }
+        if (got == 0) break;
+        len += got;
+    }
+    WinHttpCloseHandle(hr);
+    WinHttpCloseHandle(hc);
+    WinHttpCloseHandle(hs);
+    if (!ok) {
+        free(buf);
+        if (!err[0]) wcsncpy(err, L"Failed reading server response.", err_cap);
+        return false;
+    }
+    buf[len] = '\0';
+    *buf_out = buf;
+    if (len_out) *len_out = len;
+    return true;
+}
+
+static bool winhttp_download_file_sha256(const wchar_t *url, const wchar_t *dest_path,
+                                         const wchar_t *ver_label, int pct_lo, int pct_hi,
+                                         char sha256_hex_out[65], wchar_t *err, int err_cap) {
+    sha256_hex_out[0] = '\0';
+    HINTERNET hs = NULL, hc = NULL, hr = NULL;
+    uint64_t total_len = 0;
+    if (!winhttp_open_request(url, &hs, &hc, &hr, NULL, &total_len, err, err_cap)) {
+        return false;
+    }
+
+    HANDLE outf = CreateFileW(dest_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, NULL);
+    if (outf == INVALID_HANDLE_VALUE) {
+        WinHttpCloseHandle(hr);
+        WinHttpCloseHandle(hc);
+        WinHttpCloseHandle(hs);
+        wcsncpy(err, L"Could not create temporary download file.", err_cap);
+        return false;
+    }
+
+    BCRYPT_ALG_HANDLE hAlg = NULL;
+    BCRYPT_HASH_HANDLE hHash = NULL;
+    DWORD obj_len = 0, cb_data = 0;
+    uint8_t *hash_obj = NULL;
+    bool has_hash = false;
+    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, NULL, 0) == 0 &&
+        BCryptGetProperty(hAlg, BCRYPT_OBJECT_LENGTH, (PUCHAR)&obj_len, sizeof obj_len, &cb_data,
+                          0) == 0) {
+        hash_obj = (uint8_t *)malloc(obj_len);
+        if (hash_obj && BCryptCreateHash(hAlg, &hHash, hash_obj, obj_len, NULL, 0, 0) == 0) {
+            has_hash = true;
+        }
+    }
+
+    uint8_t chunk[32768];
+    uint64_t done = 0;
+    bool ok = true;
+    int last_pct = -1;
+    while (ok) {
+        DWORD got = 0;
+        if (!WinHttpReadData(hr, chunk, sizeof chunk, &got)) {
+            ok = false;
+            wcsncpy(err, L"Connection interrupted while downloading release archive.", err_cap);
+            break;
+        }
+        if (got == 0) break;
+        DWORD written = 0;
+        if (!WriteFile(outf, chunk, got, &written, NULL) || written != got) {
+            ok = false;
+            wcsncpy(err, L"Disk write error while downloading release archive.", err_cap);
+            break;
+        }
+        if (has_hash) {
+            BCryptHashData(hHash, chunk, got, 0);
+        }
+        done += got;
+
+        int pct = pct_lo;
+        wchar_t msg[256];
+        if (total_len > 0) {
+            pct = pct_lo + (int)(((done * (uint64_t)(pct_hi - pct_lo)) / total_len));
+            if (pct > pct_hi) pct = pct_hi;
+            _snwprintf(msg, 256, L"Downloading Colosseum v%ls (%.1f / %.1f MB)...",
+                       ver_label ? ver_label : L"", (double)done / (1024.0 * 1024.0),
+                       (double)total_len / (1024.0 * 1024.0));
+        } else {
+            pct = pct_lo + (int)((done / (256 * 1024)) % (uint64_t)(pct_hi - pct_lo + 1));
+            _snwprintf(msg, 256, L"Downloading Colosseum v%ls (%.1f MB)...",
+                       ver_label ? ver_label : L"", (double)done / (1024.0 * 1024.0));
+        }
+        if (pct != last_pct || (done % (256 * 1024)) < sizeof chunk) {
+            last_pct = pct;
+            set_progress(pct, msg);
+        }
+    }
+
+    if (ok && has_hash) {
+        uint8_t digest[32];
+        if (BCryptFinishHash(hHash, digest, sizeof digest, 0) == 0) {
+            static const char HEX[] = "0123456789abcdef";
+            for (int i = 0; i < 32; i++) {
+                sha256_hex_out[i * 2] = HEX[(digest[i] >> 4) & 0xF];
+                sha256_hex_out[i * 2 + 1] = HEX[digest[i] & 0xF];
+            }
+            sha256_hex_out[64] = '\0';
+        }
+    }
+
+    if (hHash) BCryptDestroyHash(hHash);
+    if (hAlg) BCryptCloseAlgorithmProvider(hAlg, 0);
+    free(hash_obj);
+    CloseHandle(outf);
+    WinHttpCloseHandle(hr);
+    WinHttpCloseHandle(hc);
+    WinHttpCloseHandle(hs);
+    if (!ok) {
+        DeleteFileW(dest_path);
+    }
+    return ok;
+}
+
+// Extract a JSON string value for a given key starting from `pos` (handles simple backslash escapes).
+static const char *json_find_str_after(const char *pos, const char *key, char *out, size_t cap) {
+    if (!pos || !key || !out || !cap) return NULL;
+    char pat[128];
+    snprintf(pat, sizeof pat, "\"%s\"", key);
+    const char *p = strstr(pos, pat);
+    if (!p) return NULL;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != ':') return NULL;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != '"') return NULL;
+    p++;
+    size_t n = 0;
+    while (*p && *p != '"') {
+        if (*p == '\\' && p[1]) {
+            p++;
+        }
+        if (n + 1 < cap) out[n++] = *p;
+        p++;
+    }
+    out[n] = '\0';
+    return *p == '"' ? p + 1 : p;
+}
+
+static bool resolve_latest_release(wchar_t *ver_out, int ver_cap, wchar_t *zip_url_out,
+                                   int zip_url_cap, wchar_t *zip_name_out, int zip_name_cap,
+                                   wchar_t *sums_url_out, int sums_url_cap, wchar_t *err,
+                                   int err_cap) {
+    char *json = NULL;
+    size_t jlen = 0;
+    if (!winhttp_fetch_utf8(RELEASE_API_URL, &json, &jlen, err, err_cap)) {
+        return false;
+    }
+
+    char tag[64] = {0};
+    if (!json_find_str_after(json, "tag_name", tag, sizeof tag) || !tag[0]) {
+        free(json);
+        wcsncpy(err, L"Could not read latest release tag from GitHub.", err_cap);
+        return false;
+    }
+    const char *ver_s = (tag[0] == 'v' || tag[0] == 'V') ? tag + 1 : tag;
+
+    char zip_url[1024] = {0};
+    char zip_name[256] = {0};
+    char sums_url[1024] = {0};
+    const char *scan = json;
+    char cand[1024];
+    while ((scan = json_find_str_after(scan, "browser_download_url", cand, sizeof cand)) != NULL) {
+        const char *leaf = strrchr(cand, '/');
+        leaf = leaf ? leaf + 1 : cand;
+        if (!zip_url[0] && strstr(leaf, "windows-x64.zip") && !strstr(leaf, "setup")) {
+            snprintf(zip_url, sizeof zip_url, "%s", cand);
+            snprintf(zip_name, sizeof zip_name, "%s", leaf);
+        } else if (!sums_url[0] && _stricmp(leaf, "SHA256SUMS.txt") == 0) {
+            snprintf(sums_url, sizeof sums_url, "%s", cand);
+        }
+    }
+    free(json);
+
+    if (!zip_url[0]) {
+        wcsncpy(err, L"No Windows x64 archive found in latest GitHub release.", err_cap);
+        return false;
+    }
+    utf8_to_wide(ver_s, ver_out, ver_cap);
+    utf8_to_wide(zip_url, zip_url_out, zip_url_cap);
+    utf8_to_wide(zip_name, zip_name_out, zip_name_cap);
+    utf8_to_wide(sums_url, sums_url_out, sums_url_cap);
+    return true;
+}
+
+static bool verify_sha256_against_sums(const wchar_t *sums_url, const wchar_t *asset_name_w,
+                                       const char *actual_hex, wchar_t *err, int err_cap) {
+    if (!sums_url || !*sums_url || !actual_hex || !*actual_hex) {
+        return true; // No checksum manifest published for this release
+    }
+    char *txt = NULL;
+    wchar_t ferr[256] = {0};
+    if (!winhttp_fetch_utf8(sums_url, &txt, NULL, ferr, 256)) {
+        return true; // Non-fatal if SHA256SUMS.txt unavailable
+    }
+    char asset_utf8[256] = {0};
+    WideCharToMultiByte(CP_UTF8, 0, asset_name_w, -1, asset_utf8, sizeof asset_utf8, NULL, NULL);
+
+    char expected[65] = {0};
+    const char *p = txt;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t llen = nl ? (size_t)(nl - p) : strlen(p);
+        if (llen > 65) {
+            char line[512];
+            size_t cp = llen < sizeof(line) - 1 ? llen : sizeof(line) - 1;
+            memcpy(line, p, cp);
+            line[cp] = '\0';
+            while (cp > 0 && (line[cp - 1] == '\r' || line[cp - 1] == ' ')) line[--cp] = '\0';
+            if (strstr(line, asset_utf8)) {
+                memcpy(expected, line, 64);
+                expected[64] = '\0';
+                break;
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    free(txt);
+    if (expected[0] && _stricmp(expected, actual_hex) != 0) {
+        wcsncpy(err, L"SHA-256 checksum mismatch on downloaded archive. Please retry.", err_cap);
+        return false;
+    }
+    return true;
+}
+
+static DWORD WINAPI version_probe_thread(LPVOID param) {
+    (void)param;
+    wchar_t ver[64] = {0}, zurl[1024] = {0}, zname[256] = {0}, surl[1024] = {0}, err[256] = {0};
+    bool ok = resolve_latest_release(ver, 64, zurl, 1024, zname, 256, surl, 1024, err, 256);
+    EnterCriticalSection(&g_app.cs);
+    g_app.remote_checked = true;
+    g_app.remote_resolved = ok;
+    if (ok) {
+        wcsncpy(g_app.remote_ver, ver, 63);
+        wcsncpy(g_app.app_ver, ver, 63);
+        wcsncpy(g_app.remote_zip_url, zurl, 1023);
+        wcsncpy(g_app.remote_zip_name, zname, 255);
+        wcsncpy(g_app.remote_sums_url, surl, 1023);
+        g_app.remote_err[0] = L'\0';
+    } else {
+        wcsncpy(g_app.remote_err, err, 255);
+    }
+    LeaveCriticalSection(&g_app.cs);
+    if (g_app.hwnd) {
+        PostMessageW(g_app.hwnd, WM_APP_META, ok ? 1 : 0, 0);
+    }
+    return 0;
+}
+
+static bool extract_zip_range(const wchar_t *zip_file, uint64_t base, uint64_t zsize, int pct_lo,
+                              int pct_hi, const wchar_t *dest_dir, wchar_t *err, int err_cap) {
+    HANDLE hf = CreateFileW(zip_file, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                            FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) {
+        wcsncpy(err, L"Could not open release archive file.", err_cap);
+        return false;
+    }
+    if (zsize == 0) {
+        LARGE_INTEGER fsz = {0};
+        if (!GetFileSizeEx(hf, &fsz) || fsz.QuadPart < 22) {
+            CloseHandle(hf);
+            wcsncpy(err, L"Release archive is empty or invalid.", err_cap);
+            return false;
+        }
+        zsize = (uint64_t)fsz.QuadPart;
+    }
 
     // Locate EOCD in last 64KB of payload
     DWORD tail_len = (DWORD)(zsize < 65560 ? zsize : 65560);
@@ -661,7 +1070,9 @@ static bool extract_payload_zip(const wchar_t *dest_dir, wchar_t *err, int err_c
         wchar_t out_path[MAX_PATH];
         _snwprintf(out_path, MAX_PATH, L"%ls\\%ls", dest_dir, wrel);
 
-        int pct = 8 + (int)(((uint64_t)(i + 1) * 76) / (eocd.total_entries ? eocd.total_entries : 1));
+        int span = pct_hi > pct_lo ? (pct_hi - pct_lo) : 1;
+        int pct = pct_lo + (int)(((uint64_t)(i + 1) * (uint64_t)span) /
+                                 (eocd.total_entries ? eocd.total_entries : 1));
         wchar_t msg[256];
         _snwprintf(msg, 256, L"Extracting %ls...", wrel);
         set_progress(pct, msg);
@@ -768,9 +1179,14 @@ static bool extract_payload_zip(const wchar_t *dest_dir, wchar_t *err, int err_c
 }
 
 static bool write_uninstaller_stub(const wchar_t *dest_dir) {
-    if (!g_app.has_payload || g_app.payload_offset == 0) return false;
     wchar_t uninst_path[MAX_PATH];
     _snwprintf(uninst_path, MAX_PATH, L"%ls\\Uninstall.exe", dest_dir);
+
+    if (!g_app.has_payload) {
+        // Online lightweight installer IS the ~200 KB uninstaller stub directly!
+        return CopyFileW(g_app.exe_path, uninst_path, FALSE) != 0;
+    }
+    if (g_app.payload_offset == 0) return false;
 
     HANDLE src = CreateFileW(g_app.exe_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
                              FILE_ATTRIBUTE_NORMAL, NULL);
@@ -838,12 +1254,78 @@ static void register_uninstall_entry(const wchar_t *dest_dir) {
 
 static bool run_install_or_update(wchar_t *err, int err_cap) {
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
-    set_progress(4, L"Checking running Colosseum processes...");
+    set_progress(2, L"Checking running Colosseum processes...");
     stop_running_colo_in_dir(g_app.install_dir);
 
-    if (!extract_payload_zip(g_app.install_dir, err, err_cap)) {
-        CoUninitialize();
-        return false;
+    if (g_app.override_zip[0]) {
+        if (!extract_zip_range(g_app.override_zip, 0, 0, 8, 84, g_app.install_dir, err, err_cap)) {
+            CoUninitialize();
+            return false;
+        }
+    } else if (g_app.has_payload) {
+        if (!extract_zip_range(g_app.exe_path, g_app.payload_offset, g_app.payload_size, 8, 84,
+                               g_app.install_dir, err, err_cap)) {
+            CoUninitialize();
+            return false;
+        }
+    } else {
+        // Lightweight online installer: fetch latest release archive from GitHub Releases!
+        wchar_t zurl[1024] = {0}, zname[256] = {0}, surl[1024] = {0}, rver[64] = {0};
+        if (g_app.override_url[0]) {
+            wcsncpy(zurl, g_app.override_url, 1023);
+            wcsncpy(rver, g_app.app_ver, 63);
+            const wchar_t *sl = wcsrchr(zurl, L'/');
+            wcsncpy(zname, sl ? sl + 1 : L"colosseum.zip", 255);
+        } else {
+            EnterCriticalSection(&g_app.cs);
+            bool have = g_app.remote_resolved && g_app.remote_zip_url[0];
+            if (have) {
+                wcsncpy(zurl, g_app.remote_zip_url, 1023);
+                wcsncpy(zname, g_app.remote_zip_name, 255);
+                wcsncpy(surl, g_app.remote_sums_url, 1023);
+                wcsncpy(rver, g_app.remote_ver, 63);
+            }
+            LeaveCriticalSection(&g_app.cs);
+
+            if (!have) {
+                set_progress(4, L"Fetching latest release info from GitHub...");
+                if (!resolve_latest_release(rver, 64, zurl, 1024, zname, 256, surl, 1024, err,
+                                            err_cap)) {
+                    CoUninitialize();
+                    return false;
+                }
+                EnterCriticalSection(&g_app.cs);
+                wcsncpy(g_app.app_ver, rver, 63);
+                wcsncpy(g_app.remote_ver, rver, 63);
+                LeaveCriticalSection(&g_app.cs);
+            }
+        }
+
+        wchar_t tmp_dir[MAX_PATH] = {0}, tmp_zip[MAX_PATH] = {0};
+        GetTempPathW(MAX_PATH, tmp_dir);
+        _snwprintf(tmp_zip, MAX_PATH, L"%ls\\colosseum-dl-%lu.zip", tmp_dir,
+                   (unsigned long)GetCurrentProcessId());
+
+        char sha256_hex[65] = {0};
+        if (!winhttp_download_file_sha256(zurl, tmp_zip, rver, 6, 62, sha256_hex, err, err_cap)) {
+            CoUninitialize();
+            return false;
+        }
+        if (surl[0]) {
+            set_progress(63, L"Verifying SHA-256 checksum...");
+            if (!verify_sha256_against_sums(surl, zname, sha256_hex, err, err_cap)) {
+                DeleteFileW(tmp_zip);
+                CoUninitialize();
+                return false;
+            }
+        }
+        bool ext_ok =
+            extract_zip_range(tmp_zip, 0, 0, 65, 84, g_app.install_dir, err, err_cap);
+        DeleteFileW(tmp_zip);
+        if (!ext_ok) {
+            CoUninitialize();
+            return false;
+        }
     }
 
     set_progress(86, L"Installing uninstaller...");
@@ -1176,7 +1658,7 @@ static void paint_ui(HDC hdc, int w, int h) {
         wchar_t ver_badge[48];
         _snwprintf(ver_badge, 48, L"v%ls", g_app.app_ver);
         draw_header(hdc, g, pad, cw, L"Colosseum", ver_badge, V_ACCENT,
-                    L"Native C23 AI Coding Agent Harness  ·  Terminal TUI & Local Web UI");
+                    L"Colosseum Harness  ·  Terminal TUI, Local Web UI & Autonomous Agents");
 
         // Card 1: Install Location
         RECT c1 = {pad, S(90), pad + cw, S(178)};
@@ -1211,8 +1693,11 @@ static void paint_ui(HDC hdc, int w, int h) {
 
         // Footer note + buttons
         RECT note = {pad, S(388), pad + cw, S(408)};
-        draw_text_rc(hdc, g_app.f_small, V_MUTED, note,
-                     L"Installs native dynamic Windows binary + runtime DLLs per-user (no admin required).",
+        const wchar_t *note_txt =
+            (g_app.has_payload || g_app.override_zip[0])
+                ? L"Installs Colosseum Harness per-user (no admin required)."
+                : L"Downloads and verifies the latest release from GitHub per-user (no admin required).";
+        draw_text_rc(hdc, g_app.f_small, V_MUTED, note, note_txt,
                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         int btn_y = h - S(58), btn_h = S(36);
@@ -1518,10 +2003,11 @@ static void handle_click(HitId id) {
         break;
     case HIT_BTN_FINISH:
         if (g_app.op_ok && g_app.active_op != OP_UNINSTALL && g_app.opt_launch_webui) {
-            wchar_t colo_exe[MAX_PATH];
+            wchar_t colo_exe[MAX_PATH], user_home[MAX_PATH] = {0};
             _snwprintf(colo_exe, MAX_PATH, L"%ls\\bin\\colo.exe", g_app.install_dir);
-            ShellExecuteW(NULL, L"open", colo_exe, L"serve --open", g_app.install_dir,
-                          SW_SHOWNORMAL);
+            SHGetFolderPathW(NULL, CSIDL_PROFILE, NULL, 0, user_home);
+            ShellExecuteW(NULL, L"open", colo_exe, L"serve --open",
+                          user_home[0] ? user_home : g_app.install_dir, SW_SHOWNORMAL);
         }
         DestroyWindow(g_app.hwnd);
         break;
@@ -1622,6 +2108,13 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_PROGRESS:
         InvalidateRect(hwnd, NULL, FALSE);
         return 0;
+    case WM_APP_META: {
+        wchar_t wtitle[128];
+        _snwprintf(wtitle, 128, L"Colosseum %ls Setup", g_app.app_ver);
+        SetWindowTextW(hwnd, wtitle);
+        InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    }
     case WM_APP_FINISHED:
         g_app.screen = SCREEN_DONE;
         InvalidateRect(hwnd, NULL, FALSE);
@@ -1767,13 +2260,19 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nCmd
         } else if ((_wcsicmp(argv[i], L"--dir") == 0 || _wcsicmp(argv[i], L"--instdir") == 0) &&
                    i + 1 < argc) {
             wcsncpy(cli_dir, argv[++i], MAX_PATH - 1);
+        } else if (_wcsicmp(argv[i], L"--zip") == 0 && i + 1 < argc) {
+            wcsncpy(g_app.override_zip, argv[++i], MAX_PATH - 1);
+        } else if (_wcsicmp(argv[i], L"--url") == 0 && i + 1 < argc) {
+            wcsncpy(g_app.override_url, argv[++i], 1023);
+        } else if (_wcsicmp(argv[i], L"--version") == 0 && i + 1 < argc) {
+            wcsncpy(g_app.app_ver, argv[++i], 63);
         }
     }
     if (argv) LocalFree(argv);
 
-    // Auto-enter uninstall mode when launched as Uninstall.exe (or stub without payload).
+    // Auto-enter uninstall mode ONLY when launched as Uninstall.exe (unless --install was passed).
     const wchar_t *exe_leaf = wcsrchr(g_app.exe_path, L'\\');
-    if ((exe_leaf && _wcsicmp(exe_leaf + 1, L"Uninstall.exe") == 0) || !g_app.has_payload) {
+    if (exe_leaf && _wcsicmp(exe_leaf + 1, L"Uninstall.exe") == 0 && !cli_install) {
         cli_uninstall = true;
     }
 
@@ -1862,6 +2361,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nCmd
 
     ShowWindow(g_app.hwnd, nCmdShow);
     UpdateWindow(g_app.hwnd);
+
+    // For online setup, probe GitHub Releases in the background to display the live latest version.
+    if (!cli_uninstall && !g_app.has_payload && !g_app.override_zip[0] && !g_app.override_url[0]) {
+        HANDLE pth = CreateThread(NULL, 0, version_probe_thread, NULL, 0, NULL);
+        if (pth) CloseHandle(pth);
+    }
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {

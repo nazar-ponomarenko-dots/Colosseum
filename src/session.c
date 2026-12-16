@@ -718,7 +718,8 @@ bool session_apply_batch(Session *s, const char *raw, const Batch *b, Finish fin
             ok = ok && event(s, turn, "status", block->argument);
             status_id = sqlite3_last_insert_rowid(s->db);
         } else {
-            ok = event(s, turn, block->name, block->body->str);
+            const char *ekind = g_str_equal(block->name, "final") ? "say" : block->name;
+            ok = event(s, turn, ekind, block->body->str);
         }
     }
     if (ok && b->partial) {
@@ -785,8 +786,9 @@ bool session_commit_agent_turn(Session *s, const char *raw, const Batch *b, Fini
                 status_id = (int)sqlite3_last_insert_rowid(s->db);
             } else if (g_str_equal(block->name, "thoughts") || g_str_equal(block->name, "plan") ||
                        g_str_equal(block->name, "todo") || g_str_equal(block->name, "say") ||
-                       g_str_equal(block->name, "handover")) {
-                ok = event(s, turn, block->name, block->body->str);
+                       g_str_equal(block->name, "final") || g_str_equal(block->name, "handover")) {
+                const char *ekind = g_str_equal(block->name, "final") ? "say" : block->name;
+                ok = event(s, turn, ekind, block->body->str);
             }
         }
     }
@@ -809,6 +811,31 @@ bool session_commit_agent_turn(Session *s, const char *raw, const Batch *b, Fini
     if (accepted) {
         *accepted = ok && (!b || !b->issue) && !failed;
     }
+    if (ok) {
+        s->last_turn = turn;
+    }
+    g_mutex_unlock(&s->lock);
+    return ok;
+}
+bool session_commit_plain_turn(Session *s, const char *content, Finish finish,
+                               const char *reasoning, gint64 elapsed_us) {
+    gint64 real_elapsed = MAX(1, elapsed_us);
+    gint64 started = g_get_real_time() - real_elapsed;
+    const char *raw = content ? content : "";
+    g_mutex_lock(&s->lock);
+    if (!sql(s, "BEGIN IMMEDIATE")) {
+        g_mutex_unlock(&s->lock);
+        return false;
+    }
+    int turn = start_turn(s, "assistant", raw, strlen(raw), finish_name(finish));
+    bool ok = turn != 0;
+    if (ok && reasoning && *reasoning) {
+        ok = event(s, turn, "reasoning", reasoning);
+    }
+    if (ok && *raw) {
+        ok = event(s, turn, "say", raw);
+    }
+    ok = finish_turn(s, ok && record_time(s, turn, started, real_elapsed));
     if (ok) {
         s->last_turn = turn;
     }
@@ -952,10 +979,10 @@ static bool is_known_header_line_for(const char *line, const char *parent_cmd) {
         return false;
     }
     static const char *const cmds[] = {
-        "thoughts", "status", "plan",  "todo",   "say",     "ask",    "end",    "read",
-        "write",    "edit",   "patch", "find",   "grep",    "mv",     "rm",     "bash",
-        "bg",       "bglog",  "bgkill","timer",  "wait",    "web",    "fetch",  "look",
-        "digest",   "skill",  "sub",   "submsg", "subfree", "report", "handover"};
+        "thoughts", "status", "plan",  "todo",   "say",     "final",  "ask",    "end",
+        "read",     "write",  "edit",  "patch",  "find",    "grep",   "mv",     "rm",
+        "bash",     "bg",     "bglog", "bgkill", "timer",   "wait",   "web",    "fetch",
+        "look",     "digest", "skill", "sub",    "submsg",  "subfree","report", "handover"};
     for (size_t i = 0; i < G_N_ELEMENTS(cmds); i++) {
         if (!strcmp(name, cmds[i])) {
             return true;

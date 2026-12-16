@@ -279,6 +279,81 @@ ProtocolProfile *agent_default_profile(const ColoConfig *cfg) {
     return p;
 }
 
+void agent_apply_config_mode(ProtocolProfile *p, const ColoConfig *cfg) {
+    if (!p || !cfg) {
+        return;
+    }
+    const char *mode = (cfg->agent_mode && *cfg->agent_mode) ? cfg->agent_mode : "agent-coding";
+    if (!g_ascii_strcasecmp(mode, "agent-coding")) {
+        // Keep standard Agent Coding mode, honoring configured disabled_packs and Gladius defaults.
+        g_free(p->active_mode);
+        p->active_mode = g_strdup("agent-coding");
+    } else if (!g_ascii_strcasecmp(mode, "chat") || !g_ascii_strcasecmp(mode, "plain-chat") ||
+               !g_ascii_strcasecmp(mode, "plain")) {
+        profile_set_mode(p, "chat");
+        if (cfg->system_prompt && *cfg->system_prompt) {
+            profile_set_system_prompt(p, cfg->system_prompt, true);
+        }
+        return;
+    } else if (!g_ascii_strcasecmp(mode, "custom")) {
+        profile_set_mode(p, "custom");
+        if (cfg->agent_name && *cfg->agent_name) {
+            profile_set_identity(p, cfg->agent_name, NULL);
+        }
+        if (cfg->agent_role && *cfg->agent_role) {
+            profile_set_identity(p, NULL, cfg->agent_role);
+        }
+        if ((cfg->system_prompt && *cfg->system_prompt) || cfg->replace_system_prompt) {
+            profile_set_system_prompt(p, cfg->system_prompt ? cfg->system_prompt : "",
+                                      cfg->replace_system_prompt);
+        }
+    } else {
+        // Persona addon mode (fallback to custom if addon was uninstalled).
+        if (!profile_set_mode(p, mode)) {
+            profile_set_mode(p, "custom");
+        }
+        // Allow optional explicit prompt/identity override on top of persona if configured.
+        if (cfg->agent_name && *cfg->agent_name) {
+            profile_set_identity(p, cfg->agent_name, NULL);
+        }
+        if (cfg->agent_role && *cfg->agent_role) {
+            profile_set_identity(p, NULL, cfg->agent_role);
+        }
+        if (cfg->system_prompt && *cfg->system_prompt) {
+            profile_set_system_prompt(p, cfg->system_prompt, cfg->replace_system_prompt);
+        }
+    }
+    if (cfg->disabled_packs && *cfg->disabled_packs &&
+        (g_ascii_strcasecmp(mode, "agent-coding") == 0 ||
+         g_ascii_strcasecmp(mode, "custom") == 0)) {
+        g_auto(GStrv) parts = g_strsplit(cfg->disabled_packs, ",", -1);
+        for (char **it = parts; *it; it++) {
+            char *s = g_strstrip(*it);
+            if (*s) {
+                profile_set_pack_enabled(p, s, false);
+            }
+        }
+    }
+    if (cfg->disabled_commands && *cfg->disabled_commands) {
+        g_auto(GStrv) parts = g_strsplit(cfg->disabled_commands, ",", -1);
+        for (char **it = parts; *it; it++) {
+            char *s = g_strstrip(*it);
+            if (*s) {
+                profile_set_command_enabled(p, s, false);
+            }
+        }
+    }
+    if (cfg->enabled_commands && *cfg->enabled_commands) {
+        g_auto(GStrv) parts = g_strsplit(cfg->enabled_commands, ",", -1);
+        for (char **it = parts; *it; it++) {
+            char *s = g_strstrip(*it);
+            if (*s) {
+                profile_set_command_enabled(p, s, true);
+            }
+        }
+    }
+}
+
 static ProtocolProfile *make_subagent_profile(const Agent *parent, const char *role) {
     ProtocolProfile *p = profile_new_default();
     profile_set_thoughts(p, parent->profile->thoughts);
@@ -356,6 +431,12 @@ static void init_primer_prefix(GPtrArray *history, const ProtocolProfile *prof,
                                const ColoConfig *cfg, bool for_subagent) {
     g_ptr_array_set_size(history, 0);
     g_autofree char *sys = prompt_build(prof);
+    if (prof && prof->plain_chat) {
+        if (sys && *sys) {
+            append_message_to(history, "system", sys, NULL);
+        }
+        return;
+    }
     append_message_to(history, "system", sys, NULL);
 
     if (cfg && cfg->use_primer && profile_has_command(prof, "read") &&
@@ -426,11 +507,13 @@ static char *run_git_short(const char *root, char **argv) {
     return g_strstrip(g_steal_pointer(&out));
 }
 
-static char *build_env_section_ex(const char *root_path, const ColoConfig *cfg, int epoch,
-                                  const char *instance, const char *role, int depth,
-                                  const char *owns_csv) {
+static char *build_env_section_ex(const char *root_path, const ColoConfig *cfg,
+                                  const ProtocolProfile *prof, int epoch, const char *instance,
+                                  const char *role, int depth, const char *owns_csv) {
+    bool has_fs = !prof || profile_has_pack_enabled(prof, PACK_FS);
+    bool has_exec = !prof || profile_has_pack_enabled(prof, PACK_EXEC);
     char *branch_argv[] = {"git", "rev-parse", "--abbrev-ref", "HEAD", NULL};
-    g_autofree char *branch = run_git_short(root_path, branch_argv);
+    g_autofree char *branch = (has_fs || has_exec) ? run_git_short(root_path, branch_argv) : NULL;
 
 #ifdef _WIN32
     g_autofree char *os_str = g_strdup("Windows (x86_64)");
@@ -449,6 +532,10 @@ static char *build_env_section_ex(const char *root_path, const ColoConfig *cfg, 
     g_string_append_printf(s, "model: %s\n",
                            (cfg && cfg->model && *cfg->model) ? cfg->model : "unknown");
     g_string_append_printf(s, "protocol: 4.1-v8.0\n");
+    if (prof && prof->active_mode && *prof->active_mode &&
+        !g_str_equal(prof->active_mode, "agent-coding")) {
+        g_string_append_printf(s, "mode: %s\n", prof->active_mode);
+    }
     g_string_append_printf(s, "epoch: %d\n", epoch);
     g_string_append_printf(s, "depth: %d\n", depth);
     g_string_append_printf(s, "role: %s\n", role ? role : "main");
@@ -456,26 +543,40 @@ static char *build_env_section_ex(const char *root_path, const ColoConfig *cfg, 
         g_string_append_printf(s, "owns: %s\n", owns_csv);
     }
     g_string_append_printf(s, "os: %s\n", os_str);
-    g_string_append_printf(s, "shell: bash\n");
-    g_string_append_printf(s, "cwd: %s\n", root_path ? root_path : ".");
-    g_string_append_printf(s, "project-root: %s\n", root_path ? root_path : ".");
-    g_string_append_printf(s, "path-separator: /\n");
-    if (branch && *branch) {
-        g_string_append_printf(s, "git: branch %s\n", branch);
+    if (has_fs || has_exec) {
+        g_string_append_printf(s, "shell: bash\n");
+        g_string_append_printf(s, "cwd: %s\n", root_path ? root_path : ".");
+        g_string_append_printf(s, "project-root: %s\n", root_path ? root_path : ".");
+        g_autofree char *tmp_norm = g_build_filename(g_get_tmp_dir(), "colosseum-scratch", NULL);
+        for (char *p = tmp_norm; *p; p++) {
+            if (*p == '\\') {
+                *p = '/';
+            }
+        }
+        g_string_append_printf(s, "temp: %s\n", tmp_norm);
+        g_string_append_printf(s, "path-separator: /\n");
+        if (branch && *branch) {
+            g_string_append_printf(s, "git: branch %s\n", branch);
+        }
     }
-    g_string_append_printf(s, "time: %s\n", now_str ? now_str : "");
-    g_string_append(s, "paths: relative to cwd or absolute paths allowed");
+    g_string_append_printf(s, "time: %s", now_str ? now_str : "");
+    if (has_fs) {
+        g_string_append(s, "\npaths: relative to cwd or absolute paths allowed");
+    }
 
-    g_autofree char *skills = tools_list_skills(root_path ? root_path : ".");
-    if (skills && *skills) {
-        g_string_append_printf(s, "\nskills:\n%s", skills);
+    if (!prof || profile_has_command(prof, "skill")) {
+        g_autofree char *skills =
+            tools_list_skills_for_profile(root_path ? root_path : ".", prof);
+        if (skills && *skills) {
+            g_string_append_printf(s, "\nskills:\n%s", skills);
+        }
     }
     return g_string_free(s, false);
 }
 
 static char *build_env_section(const Agent *a) {
-    return build_env_section_ex(a->session->path, a->config, a->stats.epoch, "main", "main", 0,
-                                NULL);
+    return build_env_section_ex(a->session->path, a->config, a->profile, a->stats.epoch, "main",
+                                "main", 0, NULL);
 }
 
 static char *build_ctx_section(const Agent *a) {
@@ -857,22 +958,33 @@ void agent_rebuild_from_session(Agent *a) {
         Event *e = evs->pdata[i];
         if (g_str_equal(e->kind, "user")) {
             g_ptr_array_add(a->user_requests, g_strdup(e->body));
-            g_autofree char *esc = tools_escape_sigils(e->body);
-            if (!a->epoch_started) {
+            if (a->profile && a->profile->plain_chat) {
                 a->epoch_started = true;
-                g_autofree char *env = build_env_section(a);
-                g_autofree char *ctx = build_ctx_section(a);
-                g_autofree char *msg = ctx ? g_strdup_printf("%s\n%s\n§user\n%s", env, ctx, esc)
-                                           : g_strdup_printf("%s\n§user\n%s", env, esc);
-                append_message(a, "user", msg, NULL);
+                append_message(a, "user", e->body, NULL);
             } else {
-                g_autofree char *msg = g_strdup_printf("§user\n%s", esc);
-                append_message(a, "user", msg, NULL);
+                g_autofree char *esc = tools_escape_sigils(e->body);
+                if (!a->epoch_started) {
+                    a->epoch_started = true;
+                    g_autofree char *env = build_env_section(a);
+                    g_autofree char *ctx = build_ctx_section(a);
+                    g_autofree char *msg =
+                        ctx ? g_strdup_printf("%s\n%s\n§user\n%s", env, ctx, esc)
+                            : g_strdup_printf("%s\n§user\n%s", env, esc);
+                    append_message(a, "user", msg, NULL);
+                } else {
+                    g_autofree char *msg = g_strdup_printf("§user\n%s", esc);
+                    append_message(a, "user", msg, NULL);
+                }
             }
             have_any = true;
         } else if (g_str_equal(e->kind, "say") && have_any) {
-            g_autofree char *asst = g_strdup_printf("&say\n%s\n&end", e->body);
-            append_message(a, "assistant", asst, NULL);
+            if (a->profile && a->profile->plain_chat) {
+                append_message(a, "assistant", e->body, NULL);
+            } else {
+                const char *tag = (a->profile && a->profile->require_final_say) ? "final" : "say";
+                g_autofree char *asst = g_strdup_printf("&%s\n%s\n&end", tag, e->body);
+                append_message(a, "assistant", asst, NULL);
+            }
         }
     }
 }
@@ -992,6 +1104,10 @@ void agent_sync_profile(Agent *a) {
         return;
     }
     tool_context_set_llm(a->tools, a->config);
+    if (a->profile && a->profile->plain_chat) {
+        a->gladius_active = config_is_gladius(a->config);
+        return;
+    }
     bool changed = false;
     bool now_gladius = config_is_gladius(a->config);
     ThoughtsMode want = (a->config->thoughts_protocol || now_gladius)
@@ -1005,7 +1121,9 @@ void agent_sync_profile(Agent *a) {
         a->gladius_active = now_gladius;
         if (now_gladius) {
             profile_set_pack_enabled(a->profile, "vision", false);
-        } else if (!config_is_pack_disabled(a->config, "vision")) {
+        } else if (!config_is_pack_disabled(a->config, "vision") &&
+                   (!a->profile->active_mode ||
+                    g_str_equal(a->profile->active_mode, "agent-coding"))) {
             profile_set_pack_enabled(a->profile, "vision", true);
         }
         changed = true;
@@ -1023,12 +1141,21 @@ void agent_refresh_system_prompt(Agent *a) {
         init_epoch_prefix(a);
         return;
     }
+    g_autofree char *sys_text = prompt_build(a->profile);
     if (a->history && a->history->len > 0) {
         LlmMessage *sys = a->history->pdata[0];
         if (sys && g_str_equal(sys->role, "system")) {
-            g_free(sys->content);
-            sys->content = prompt_build(a->profile);
+            if (a->profile->plain_chat && (!sys_text || !*sys_text)) {
+                g_ptr_array_remove_index(a->history, 0);
+            } else {
+                g_free(sys->content);
+                sys->content = g_steal_pointer(&sys_text);
+            }
+            return;
         }
+    }
+    if (sys_text && *sys_text) {
+        g_ptr_array_insert(a->history, 0, llm_message_new("system", sys_text));
     }
 }
 
@@ -1978,7 +2105,8 @@ static char *do_sub_spawn(Agent *a, const char *arg, const char *body, const cha
     g_mutex_init(&sub->lock);
 
     g_autofree char *env =
-        build_env_section_ex(a->session->path, sub->cfg, a->stats.epoch, name, role, 1, owns);
+        build_env_section_ex(a->session->path, sub->cfg, sub->profile, a->stats.epoch, name, role,
+                             1, owns);
     g_autofree char *esc_brief = tools_escape_sigils(brief);
     g_autofree char *first_msg = g_strdup_printf("%s\n§parent\n%s", env, esc_brief);
 
@@ -2374,9 +2502,9 @@ static char *do_timer(Agent *a, const char *arg, const char **kind) {
     double secs = g_ascii_strtod(first, &end);
     double iso_dur = 0.0;
     if (end && *end == '\0' && secs >= 0.0) {
-        delay_us = (gint64)(CLAMP(secs, 0.0, 86400.0) * (double)G_USEC_PER_SEC);
+        delay_us = (gint64)(CLAMP(secs, 0.0, 604800.0) * (double)G_USEC_PER_SEC);
     } else if (parse_iso8601_duration_sec(first, &iso_dur)) {
-        delay_us = (gint64)(CLAMP(iso_dur, 0.0, 86400.0) * (double)G_USEC_PER_SEC);
+        delay_us = (gint64)(CLAMP(iso_dur, 0.0, 604800.0) * (double)G_USEC_PER_SEC);
     } else {
         // Spec §4.4: ISO8601 timestamp MUST carry an explicit timezone offset (Z or +/-HH:MM).
         if (!strchr(first, 'Z') && !strchr(first, 'z') && !strchr(first, '+') &&
@@ -2653,7 +2781,7 @@ static void live_handle_line(LiveParse *lp, const char *line) {
             } else if (g_str_equal(sp->name, "todo")) {
                 lp->in_todo = true;
                 g_string_set_size(lp->todo_buf, 0);
-            } else if (g_str_equal(sp->name, "say")) {
+            } else if (g_str_equal(sp->name, "say") || g_str_equal(sp->name, "final")) {
                 lp->in_say = true;
                 if (*tail) {
                     if (lp->say_buf->len) {
@@ -3170,6 +3298,40 @@ static char *compress_transcript_entry(const char *tag, const char *text, int pa
         g_string_append_printf(out, "%s\n", ln);
     }
     return g_string_free(out, false);
+}
+
+gint64 agent_next_timer_us(Agent *a) {
+    if (!a) {
+        return 0;
+    }
+    gint64 earliest = 0;
+    g_mutex_lock(&a->swarm_lock);
+    for (guint i = 0; i < a->timers->len; i++) {
+        AgentTimer *t = a->timers->pdata[i];
+        if (!earliest || t->fire_at_us < earliest) {
+            earliest = t->fire_at_us;
+        }
+    }
+    g_mutex_unlock(&a->swarm_lock);
+    return earliest;
+}
+
+GPtrArray *agent_pop_fired_timers(Agent *a) {
+    GPtrArray *out = g_ptr_array_new_with_free_func(g_free);
+    if (!a) {
+        return out;
+    }
+    gint64 now = g_get_monotonic_time();
+    g_mutex_lock(&a->swarm_lock);
+    for (guint i = a->timers->len; i > 0; i--) {
+        AgentTimer *t = a->timers->pdata[i - 1];
+        if (now >= t->fire_at_us) {
+            g_ptr_array_add(out, g_strdup(t->label));
+            g_ptr_array_remove_index(a->timers, i - 1);
+        }
+    }
+    g_mutex_unlock(&a->swarm_lock);
+    return out;
 }
 
 static char *call_separate_summarizer(Agent *a, const char *transcript_chunk,
@@ -3729,7 +3891,7 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
 static bool is_meta_command(const char *name) {
     return g_str_equal(name, "thoughts") || g_str_equal(name, "status") ||
            g_str_equal(name, "plan") || g_str_equal(name, "todo") ||
-           g_str_equal(name, "say") || g_str_equal(name, "ask") ||
+           g_str_equal(name, "say") || g_str_equal(name, "final") || g_str_equal(name, "ask") ||
            g_str_equal(name, "handover") || g_str_equal(name, "report") ||
            g_str_equal(name, "end");
 }
@@ -3764,9 +3926,9 @@ static char *first_active_todo_line(const char *todo) {
 }
 
 static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
-    int parse_errors = 0, empty_errors = 0, cut_errors = 0, nosay_errors = 0;
+    int parse_errors = 0, empty_errors = 0, cut_errors = 0, nosay_errors = 0, say_only_nudges = 0;
     int action_steps_since_todo = 0;
-    bool cycle_had_actions = false, cycle_said = false, todo_nudged = false;
+    bool cycle_had_actions = false, cycle_final = false, todo_nudged = false;
     bool overflow_retried = false, media_retried = false;
 
     for (;;) {
@@ -3957,7 +4119,8 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
 
         g_autoptr(GPtrArray) tool_events = g_ptr_array_new_with_free_func(tool_event_free);
         g_autoptr(GString) reply = g_string_new(NULL);
-        bool had_actions = false, has_say = false, has_ask = false, has_todo = false;
+        bool had_actions = false, has_say = false, has_final = false, has_ask = false,
+             has_todo = false;
 
         if (batch->issue && g_str_equal(batch->issue, "parse")) {
             parse_errors++;
@@ -3994,6 +4157,13 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
                 }
                 if (g_str_equal(blk->name, "say")) {
                     if (blk->body->len > 0) {
+                        has_say = true;
+                    }
+                    continue;
+                }
+                if (g_str_equal(blk->name, "final")) {
+                    if (blk->body->len > 0) {
+                        has_final = true;
                         has_say = true;
                     }
                     continue;
@@ -4123,9 +4293,16 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
 
         if (had_actions) {
             cycle_had_actions = true;
+            say_only_nudges = 0;
+            if (has_final) {
+                g_string_append(
+                    reply,
+                    "§note: action commands ran after &final, so your turn continues. Use &say "
+                    "for mid-task notes and &final (without action commands) only when finished.\n");
+            }
         }
-        if (has_say) {
-            cycle_said = true;
+        if (has_final && !had_actions) {
+            cycle_final = true;
         }
         if (has_todo) {
             action_steps_since_todo = 0;
@@ -4193,8 +4370,8 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
         }
 
         if (!had_actions && !had_issue && !had_trailing && !had_queued_user) {
-            // Spec §2.5 & §7.7: implicit &wait at depth 0 if subagents are still working and no &say!
-            if (!has_say && has_working_subagents(a)) {
+            // Spec §2.5 & §7.7: implicit &wait at depth 0 if subagents are still working and no &final!
+            if (!has_final && has_working_subagents(a)) {
                 const char *wk = "out";
                 g_autofree char *wres = do_wait(a, "t=300", cb, &wk);
                 if (g_atomic_int_get(&a->cancel)) {
@@ -4204,25 +4381,40 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
                 append_message(a, "user", wmsg, NULL);
                 continue;
             }
-            if (a->profile->enable_say && a->profile->require_final_say && !has_say &&
-                !cycle_said && nosay_errors < 1) {
-                nosay_errors++;
-                append_message(
-                    a, "user",
-                    "§err nosay: end your turn with &say containing a concise report for the "
-                    "user, then &end.",
-                    NULL);
-                continue;
+            if (a->profile->enable_say && a->profile->require_final_say) {
+                // Separate mid-task &say from turn-ending &final: an intermediate &say without
+                // action commands does NOT end the task — keep the agent working!
+                if (has_say && !has_final && say_only_nudges < 2) {
+                    say_only_nudges++;
+                    append_message(
+                        a, "user",
+                        "§out say: message shown to the user. Your turn is NOT finished (&say is "
+                        "for mid-task updates only) — run your next action commands now, or send "
+                        "&final followed by &end once the entire request is complete.",
+                        NULL);
+                    continue;
+                }
+                if (!has_final && !has_say && !cycle_final && nosay_errors < 1) {
+                    nosay_errors++;
+                    append_message(
+                        a, "user",
+                        "§err nofinal: end your turn with &final containing your final report for "
+                        "the user, then &end.",
+                        NULL);
+                    continue;
+                }
             }
-            if (a->profile->enable_todo && cycle_had_actions && cycle_said && !todo_nudged) {
+            if (a->profile->enable_todo && cycle_had_actions && (has_final || cycle_final) &&
+                !todo_nudged) {
                 g_autofree char *cur_todo = session_latest(a->session, "todo");
                 if (todo_has_unfinished(cur_todo)) {
                     todo_nudged = true;
                     append_message(
                         a, "user",
                         "§remind todo: your &todo checklist still has unfinished items ([~] or [ ]). "
-                        "Update &todo marking completed items [x] and end with &end (do not repeat "
-                        "&say).",
+                        "If work remains, run your next commands and send &final when finished; if "
+                        "everything is already complete, update &todo marking completed items [x] "
+                        "and end with &end.",
                         NULL);
                     continue;
                 }
@@ -4230,6 +4422,108 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
             return AGENT_DONE;
         }
     }
+}
+
+typedef struct {
+    Agent *agent;
+    const AgentCallbacks *cb;
+    GString *content;
+    GString *reasoning;
+} PlainStreamState;
+
+static void plain_on_content(const char *delta, size_t len, void *ud) {
+    PlainStreamState *st = ud;
+    if (!delta || !len) {
+        return;
+    }
+    g_string_append_len(st->content, delta, (gssize)len);
+    if (st->cb && st->cb->on_say_stream) {
+        st->cb->on_say_stream(st->content->str, st->cb->userdata);
+    }
+}
+
+static void plain_on_reasoning(const char *delta, size_t len, void *ud) {
+    PlainStreamState *st = ud;
+    if (!delta || !len) {
+        return;
+    }
+    g_string_append_len(st->reasoning, delta, (gssize)len);
+    if (st->cb && st->cb->on_reasoning_stream) {
+        st->cb->on_reasoning_stream(st->reasoning->str, st->cb->userdata);
+    }
+}
+
+static void plain_on_status(const char *status, void *ud) {
+    PlainStreamState *st = ud;
+    if (st->cb && st->cb->on_status && status && *status) {
+        st->cb->on_status(status, st->cb->userdata);
+    }
+}
+
+static bool plain_should_cancel(void *ud) {
+    PlainStreamState *st = ud;
+    return g_atomic_int_get(&st->agent->cancel) != 0;
+}
+
+static AgentOutcome run_plain_chat_turn(Agent *a, const AgentCallbacks *cb) {
+    gint64 t0 = g_get_monotonic_time();
+    PlainStreamState ps = {
+        .agent = a,
+        .cb = cb,
+        .content = g_string_new(NULL),
+        .reasoning = g_string_new(NULL),
+    };
+    LlmCallbacks lcb = {
+        .on_content = plain_on_content,
+        .on_reasoning = plain_on_reasoning,
+        .on_status = plain_on_status,
+        .should_cancel = plain_should_cancel,
+        .max_retries = 3,
+        .userdata = &ps,
+    };
+    LlmResponse *resp = NULL;
+    if (config_is_gladius(a->config)) {
+        GladiusTurnOpts gopts = {
+            .arena_session_id = a->gladius_session_id,
+            .model = a->config->model,
+            .account = a->config->gladius_account,
+        };
+        resp = gladius_turn_stream(a->config, a->history, &gopts, &lcb);
+        if (resp && !resp->error && !resp->cancelled) {
+            agent_record_gladius_meta(a, resp);
+            a->gladius_last_turn_steps++;
+        }
+    } else {
+        resp = llm_chat_stream(a->config, a->history, a->cache_key, &lcb);
+    }
+    gint64 elapsed = MAX(1, g_get_monotonic_time() - t0);
+    if (!resp || resp->cancelled || g_atomic_int_get(&a->cancel)) {
+        g_string_free(ps.content, true);
+        g_string_free(ps.reasoning, true);
+        llm_response_free(resp);
+        return AGENT_CANCELLED;
+    }
+    if (resp->error) {
+        g_free(a->last_error);
+        a->last_error = g_strdup(resp->error);
+        g_string_free(ps.content, true);
+        g_string_free(ps.reasoning, true);
+        llm_response_free(resp);
+        return AGENT_ERROR;
+    }
+    record_usage(a, &resp->usage);
+    a->stats.steps++;
+    const char *text = (resp->content && *resp->content) ? resp->content : ps.content->str;
+    const char *reas = (resp->reasoning && *resp->reasoning) ? resp->reasoning : ps.reasoning->str;
+    append_message(a, "assistant", text ? text : "", NULL);
+    session_commit_plain_turn(a->session, text ? text : "", resp->finish, reas, elapsed);
+    if (cb && cb->on_step_done) {
+        cb->on_step_done(cb->userdata);
+    }
+    g_string_free(ps.content, true);
+    g_string_free(ps.reasoning, true);
+    llm_response_free(resp);
+    return AGENT_DONE;
 }
 
 AgentOutcome agent_run_user(Agent *a, const char *user_text, const AgentCallbacks *cb) {
@@ -4254,6 +4548,15 @@ AgentOutcome agent_run_user(Agent *a, const char *user_text, const AgentCallback
     }
 
     g_ptr_array_add(a->user_requests, g_strdup(user_text));
+    if (a->profile && a->profile->plain_chat) {
+        if (!a->epoch_started) {
+            a->epoch_started = true;
+            init_epoch_prefix(a);
+        }
+        append_message(a, "user", user_text ? user_text : "", NULL);
+        return run_plain_chat_turn(a, cb);
+    }
+
     g_autofree char *esc_user = tools_escape_sigils(user_text);
     g_autofree char *pending_undo = g_steal_pointer(&a->gladius_pending_notice);
 
@@ -4274,6 +4577,20 @@ AgentOutcome agent_run_user(Agent *a, const char *user_text, const AgentCallback
     }
 
     return run_loop(a, cb);
+}
+
+AgentOutcome agent_run_event(Agent *a, const char *source, const char *message,
+                             const AgentCallbacks *cb) {
+    if (!a || !message || !*message) {
+        return AGENT_ERROR;
+    }
+    g_autofree char *formatted = (source && *source)
+                                     ? g_strdup_printf("[event:%s]\n%s", source, message)
+                                     : g_strdup(message);
+    if (a->session) {
+        session_note(a->session, formatted);
+    }
+    return agent_run_user(a, formatted, cb);
 }
 
 AgentOutcome agent_resume_ask(Agent *a, const char *question_title, const char *answer,

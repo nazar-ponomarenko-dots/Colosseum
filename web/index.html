@@ -19,7 +19,7 @@
           </div>
           <div class="brand-text">
             <span class="brand-name">Colosseum</span>
-            <button type="button" class="brand-ver" id="brand-ver" title="Check for updates">v1.5.1</button>
+            <button type="button" class="brand-ver" id="brand-ver" title="Check for updates">v1.6.0</button>
           </div>
         </div>
         <div class="brand-right">
@@ -151,7 +151,7 @@
                 <svg viewBox="0 0 100 100" width="54" height="54"><path d="M81 19.46A48 40 0 1 0 81 80.54L81 68.09A38.5 30.5 0 1 1 81 31.91ZM17.5 50a32.5 25 0 1 0 65.0 0a32.5 25 0 1 0 -65.0 0ZM27.5 50a22.5 15 0 1 1 45.0 0a22.5 15 0 1 1 -45.0 0Z" fill="currentColor" fill-rule="evenodd"/></svg>
               </div>
               <h2>Colosseum</h2>
-              <p class="hero-sub">Native C23 agent harness &middot; plain-text <code>&amp;</code> protocol &middot; warm KV-cache epochs &middot; composable packs</p>
+              <p class="hero-sub">Colosseum Harness &middot; Chat, Coding Agent, Custom Packs &amp; Autonomous Personas</p>
               <div class="hero-packs-row" id="hero-packs-row"></div>
               <div class="starter-grid">
                 <button class="starter-card" data-prompt="Explore this repository, summarize its architecture, and point out any potential improvements.">
@@ -192,6 +192,7 @@
               <textarea id="composer-input" rows="1" placeholder="Ask Colosseum anything... (Enter to send, Shift+Enter for newline)"></textarea>
               <div class="composer-bar">
                 <div class="composer-meta">
+                  <button type="button" class="chip-btn" id="composer-mode-chip" title="Switch mode (Agent Coding, Chat, Custom, Persona)">Agent Coding</button>
                   <button type="button" class="chip-btn" id="composer-packs-chip" title="Manage active packs">Packs</button>
                   <button type="button" class="chip-btn" id="composer-theme-chip" title="Change theme"><span class="chip-dot"></span><span id="composer-theme-name">Vesper</span></button>
                   <span class="composer-tokens" id="composer-tokens">0 tokens</span>
@@ -240,14 +241,56 @@
 
             <div class="packs-paths" id="packs-paths"></div>
 
-            <h3 class="section-label">Built-in Packs</h3>
-            <div class="packs-grid" id="builtin-packs-grid"></div>
-
             <div class="section-row">
-              <h3 class="section-label">Custom Packs</h3>
-              <span class="muted-text" id="custom-packs-count">0 custom packs</span>
+              <h3 class="section-label">Agent Mode &amp; Personas</h3>
+              <span class="muted-text" id="active-mode-hint">Agent Coding</span>
             </div>
-            <div class="packs-grid" id="custom-packs-grid"></div>
+            <div class="mode-grid" id="mode-cards-grid"></div>
+
+            <div class="card profile-editor-card" id="profile-editor-card">
+              <div class="card-hdr">
+                <div>
+                  <h3 id="profile-editor-title">Identity &amp; System Prompt</h3>
+                  <p class="muted-text" id="profile-editor-sub" style="margin:2px 0 0;font-size:12px">Customize how the model behaves. Switch to Chat for pure LLM chat with zero protocol overhead, or Custom to edit everything freely.</p>
+                </div>
+                <button type="button" class="btn-primary" id="btn-save-profile">Save Profile</button>
+              </div>
+              <form id="profile-form" class="form-stack">
+                <div class="form-row" id="prof-identity-row">
+                  <label>Agent Name<input class="field-input" id="prof-agent-name" placeholder="Colosseum"></label>
+                  <label>Role Description<input class="field-input" id="prof-agent-role" placeholder="a coding agent harness"></label>
+                </div>
+                <label><span id="prof-prompt-label">Custom System Prompt</span>
+                  <textarea class="field-input mono-textarea" id="prof-system-prompt" rows="4" placeholder="Leave blank for default instructions, or write your custom system prompt..."></textarea>
+                </label>
+                <div class="prof-options-row" id="prof-protocol-opts">
+                  <label class="check-row"><input type="checkbox" id="prof-replace-prompt"><span>Replace default harness opening &amp; coding style (keep <code>&amp;</code> protocol &amp; active commands)</span></label>
+                  <div class="core-toggles-row" id="prof-core-toggles">
+                    <label class="check-row"><input type="checkbox" id="prof-en-status"><span><code>&amp;status</code></span></label>
+                    <label class="check-row"><input type="checkbox" id="prof-en-ask"><span><code>&amp;ask</code></span></label>
+                    <label class="check-row"><input type="checkbox" id="prof-en-plan"><span><code>&amp;plan</code></span></label>
+                    <label class="check-row"><input type="checkbox" id="prof-en-todo"><span><code>&amp;todo</code></span></label>
+                    <label class="check-row"><input type="checkbox" id="prof-en-say"><span><code>&amp;say</code></span></label>
+                    <label class="check-row"><input type="checkbox" id="prof-en-final"><span><code>&amp;final</code></span></label>
+                  </div>
+                </div>
+              </form>
+            </div>
+
+            <div class="chat-mode-banner" id="chat-mode-banner" hidden>
+              Pure <strong>Chat</strong> mode is active — all packs and the <code>&amp;</code> protocol are disabled. Edit your system prompt above, or select <strong>Agent Coding</strong> / <strong>Custom</strong> / a Persona to enable tools.
+            </div>
+
+            <div id="packs-lists-wrap">
+              <h3 class="section-label">Built-in Packs</h3>
+              <div class="packs-grid" id="builtin-packs-grid"></div>
+
+              <div class="section-row">
+                <h3 class="section-label">Custom Packs &amp; Personas</h3>
+                <span class="muted-text" id="custom-packs-count">0 custom packs</span>
+              </div>
+              <div class="packs-grid" id="custom-packs-grid"></div>
+            </div>
           </div>
         </section>
 
@@ -312,56 +355,9 @@
               <div class="card">
                 <div class="card-hdr">
                   <h3>Configured Providers</h3>
+                  <button type="button" class="btn-primary" id="btn-prov-add">+ Add Provider</button>
                 </div>
                 <div id="providers-list" class="provider-list"></div>
-
-                <div class="divider"></div>
-                <div class="section-row">
-                  <h4 class="sub-hdr" id="prov-form-title">Add Provider</h4>
-                  <button type="button" class="chip-btn" id="btn-prov-cancel-edit" hidden>Cancel edit</button>
-                </div>
-                <div class="preset-row">
-                  <button type="button" class="chip-btn" data-preset="openai">OpenAI</button>
-                  <button type="button" class="chip-btn" data-preset="anthropic">Anthropic</button>
-                  <button type="button" class="chip-btn" data-preset="google">Google Gemini</button>
-                  <button type="button" class="chip-btn" data-preset="local">Local / Ollama</button>
-                  <button type="button" class="chip-btn" data-preset="gladius">Gladius</button>
-                </div>
-                <form id="provider-form" class="form-stack">
-                  <input type="hidden" id="prov-id">
-                  <div class="form-row">
-                    <label>Name<input class="field-input" id="prov-name" placeholder="OpenAI / TokenHarbor"></label>
-                    <label>Protocol
-                      <select class="field-input" id="prov-kind">
-                        <option value="openai">OpenAI-compatible</option>
-                        <option value="anthropic">Anthropic Messages</option>
-                        <option value="google">Google Gemini</option>
-                        <option value="gladius">Gladius (Arena.ai)</option>
-                      </select>
-                    </label>
-                  </div>
-                  <label>Base URL<input class="field-input" id="prov-url" placeholder="https://api.openai.com/v1"></label>
-                  <label>API Key<input class="field-input" id="prov-key" type="password" placeholder="sk-... (leave blank to keep existing)"></label>
-                  <div class="field-block">
-                    <div class="field-hdr">
-                      <span class="field-label">Default Model</span>
-                      <div class="field-hdr-right">
-                        <span class="muted-text" id="prov-models-status"></span>
-                        <button type="button" class="popover-link" id="btn-prov-fetch-models">Fetch models</button>
-                      </div>
-                    </div>
-                    <div class="model-combobox" id="prov-model-combo">
-                      <input class="field-input" id="prov-model" autocomplete="off" placeholder="e.g. claude-opus-5.5 or deepseek-v4.1-flash">
-                      <button type="button" class="combo-toggle" id="btn-prov-model-toggle" title="Show available models" aria-label="Show available models">
-                        <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m6 9 6 6 6-6"/></svg>
-                      </button>
-                      <div class="combo-menu" id="prov-model-menu" hidden></div>
-                    </div>
-                  </div>
-                  <div class="form-actions">
-                    <button type="submit" class="btn-primary" id="btn-prov-submit">Save &amp; Select Provider</button>
-                  </div>
-                </form>
               </div>
 
               <div class="card">
@@ -474,6 +470,59 @@
           </div>
         </aside>
       </div>
+    </div>
+  </div>
+
+  <!-- Add / Edit Provider Modal -->
+  <div class="modal-backdrop" id="provider-modal" hidden>
+    <div class="modal">
+      <div class="modal-hdr">
+        <h3 id="prov-form-title">Add Provider</h3>
+        <button type="button" class="icon-btn" id="prov-modal-close">&times;</button>
+      </div>
+      <form id="provider-form" class="modal-body form-stack">
+        <input type="hidden" id="prov-id">
+        <div class="preset-row">
+          <button type="button" class="chip-btn" data-preset="openai">OpenAI</button>
+          <button type="button" class="chip-btn" data-preset="anthropic">Anthropic</button>
+          <button type="button" class="chip-btn" data-preset="google">Google Gemini</button>
+          <button type="button" class="chip-btn" data-preset="local">Local / Ollama</button>
+          <button type="button" class="chip-btn" data-preset="gladius">Gladius</button>
+        </div>
+        <div class="form-row">
+          <label>Name<input class="field-input" id="prov-name" placeholder="OpenAI / TokenHarbor"></label>
+          <label>Protocol
+            <select class="field-input" id="prov-kind">
+              <option value="openai">OpenAI-compatible</option>
+              <option value="anthropic">Anthropic Messages</option>
+              <option value="google">Google Gemini</option>
+              <option value="gladius">Gladius (Arena.ai)</option>
+            </select>
+          </label>
+        </div>
+        <label>Base URL<input class="field-input" id="prov-url" placeholder="https://api.openai.com/v1"></label>
+        <label>API Key<input class="field-input" id="prov-key" type="password" placeholder="sk-... (leave blank to keep existing)"></label>
+        <div class="field-block">
+          <div class="field-hdr">
+            <span class="field-label">Default Model</span>
+            <div class="field-hdr-right">
+              <span class="muted-text" id="prov-models-status"></span>
+              <button type="button" class="popover-link" id="btn-prov-fetch-models">Fetch models</button>
+            </div>
+          </div>
+          <div class="model-combobox" id="prov-model-combo">
+            <input class="field-input" id="prov-model" autocomplete="off" placeholder="e.g. claude-opus-5.5 or deepseek-v4.1-flash">
+            <button type="button" class="combo-toggle" id="btn-prov-model-toggle" title="Show available models" aria-label="Show available models">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+            <div class="combo-menu" id="prov-model-menu" hidden></div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn-ghost" id="btn-prov-cancel-edit">Cancel</button>
+          <button type="submit" class="btn-primary" id="btn-prov-submit">Save &amp; Select Provider</button>
+        </div>
+      </form>
     </div>
   </div>
 
@@ -713,9 +762,9 @@
       </div>
       <div class="modal-body form-stack">
         <div class="update-version-bar" id="update-version-bar">
-          <span class="update-ver-pill current" id="update-ver-cur">v1.5.1</span>
+          <span class="update-ver-pill current" id="update-ver-cur">v1.6.0</span>
           <span class="muted-text">&rarr;</span>
-          <span class="update-ver-pill next" id="update-ver-new">v1.5.1</span>
+          <span class="update-ver-pill next" id="update-ver-new">v1.6.0</span>
           <a class="popover-link" id="update-release-link" href="#" target="_blank" rel="noopener" style="margin-left:auto">GitHub Release &nearr;</a>
         </div>
         <div class="update-progress-wrap" id="update-progress-wrap" hidden>
