@@ -13,11 +13,9 @@ Colosseum supports four top-level operating modes, switchable from CLI (`colo mo
 | **`agent-coding`** *(default)* | Software engineering agent | Enabled | **Preset (locked):** `core`, `fs`, `exec`, `web`, `vision`, `subagents`, `skills`, `mcp` |
 | **`chat`** | Pure LLM chat with any system prompt | **Disabled (0 overhead)** | None; edit verbatim `system_prompt` only |
 | **`custom`** | Full manual control over packs, commands, identity & prompt | Enabled | **Unlocked:** toggle any pack, any individual `&command`, identity, and prompt |
-| **`<persona>`** | Installed Persona addon (e.g. `crypto-trader`, `news-reporter`) | Enabled | **Managed by persona file** (edit the `.lua`/`.ini` addon or switch to `custom`) |
+| **`<persona>`** | Installed Persona in `personas/` (e.g. `crypto-trader`, `news-reporter`) | Enabled | **Persona-driven:** sets identity, prompt, own skills, and forces listed packs ON (`enable_packs`) / OFF (`disable_packs`); unlisted packs remain toggleable |
 
-> Built-in presets (`agent-coding` and installed personas) cannot have their built-in packs, commands, or prompt mutated in place — switching to **`custom`** unlocks every pack toggle, every `&command` chip, agent identity, and system prompt (and persists changes to `<config>/config.ini`).
-
-> **Built-in modes are read-only.** `agent-coding`, `chat` and personas have a fixed set of packs, commands, identity and prompt (only `chat` lets you edit its system prompt). To change packs, individual commands (`&status`, `&ask`, …), identity or the prompt, switch to **`custom`** first. The Web UI hides the editor and locks the toggles in built-in modes, and the API answers `403` for such edits.
+> **Separated Packs & Personas (`v1.6.2+`):** **Packs** (`packs/`) provide reusable `&commands`, instructions, and skills. **Personas** (`personas/`) define agent identity, `system_prompt`, persona-scoped `skills`, and forced pack rules (`enable_packs` / `disable_packs`) covering both built-in and custom packs. Packs forced ON or OFF by the active mode/persona are locked (`403` on toggle), while non-forced packs can be toggled freely. Switch to **`custom`** to unlock full manual control over everything.
 
 ### Switching Modes
 

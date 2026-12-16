@@ -21,7 +21,8 @@ An **addon** is one file (or folder) that adds commands (`&name ...`) the model 
 
 | What | Global (all projects) | Per project (only this workspace) |
 | --- | --- | --- |
-| Addons (`.ini` / `.lua` / folder) | `<config>/packs/` | `<workspace>/.colosseum/packs/` |
+| Packs (`.ini` / `.lua` / folder) | `<config>/packs/` | `<workspace>/.colosseum/packs/` |
+| Personas (`.ini` / `.lua` / folder) | `<config>/personas/` | `<workspace>/.colosseum/personas/` |
 | Themes (`.json` / `.ini`) | `<config>/themes/` | `<workspace>/.colosseum/themes/` |
 | Skills (`.md`) | — (ship them inside an addon, see §6) | `<workspace>/.colosseum/skills/` |
 | Settings (providers, mode, prompt) | `<config>/config.ini` | — |
@@ -46,7 +47,7 @@ colo pack list                               # built-in + custom packs and wheth
 colo pack remove weather
 ```
 
-You can also just **drop the file into the folder from the table above by hand** — it is picked up on the next start (WebUI: Packs Studio ? *Reload Disk*). Or use **Web UI → Packs Studio → Install Lua / INI Addon** (file upload) / **+ New Custom Pack** (form).
+You can also **drop `.lua`/`.ini` files directly into the Packs or Personas drop zones in Web UI → Packs & Personas Studio** (or drop them into the folders above and click *Reload Disk*). The built-in fullscreen **Lua / INI Editor** also includes a sandboxed **AI Pack Builder** that writes and validates packs and personas with your active provider/model.
 
 To try an addon without installing it: `colo --pack-file ./weather.lua --print-prompt` (prints the prompt the model would get) or `colo --pack-dir ./my-packs`.
 
@@ -246,28 +247,45 @@ The model sees the skill name in its environment and loads it with `&skill risk-
 
 ---
 
-## 7. Personas
+## 7. Personas (Separated from Packs)
 
-A persona is an addon with `persona = true`. Selecting it (`colo --mode <name>`, `/mode <name>`, WebUI → Packs Studio → mode cards) **re-configures the whole harness**: identity, prompt, which built-in packs and commands are on.
+**Packs** and **Personas** are distinct:
+- A **Pack** lives in `<config>/packs/` (or `.colosseum/packs/`) and provides reusable `&commands`, instructions, and optional skills.
+- A **Persona** lives in `<config>/personas/` (or `.colosseum/personas/`, with legacy support for `persona = true` inside `packs/`). Selecting a persona (`colo --mode <name>`, `/mode <name>`, or Web UI → **Packs & Personas Studio → Personas**) sets the agent's **identity** (`agent_name`, `role`), **system prompt**, **persona-scoped `skills`** (active only when that persona is selected), and **forces specific packs ON or OFF** — for both built-in packs (`core`, `fs`, `exec`, `web`, `vision`, `subagents`, `skills`, `mcp`) and custom pack names!
+
+Any pack not listed in `enable_packs` / `disable_packs` remains freely toggleable by the user while the persona is active. (The legacy `packs = { ... }` field is also supported and disables unlisted built-in packs while enabling all listed built-in and custom packs.)
 
 ```lua
 return {
-  name = "trader", persona = true,
-  agent_name = "Trader", role = "autonomous trading assistant",
-  system_prompt = "You are Trader. …",
-  replace_prompt = true,                 -- replace the coding intro instead of appending
-  packs = { "web", "skills" },           -- built-in packs to keep (everything else off)
-  enable = { "timer", "wait", "say", "final" },
-  disable = { "status", "ask", "plan", "todo" },
+  name = "security-auditor",
+  persona = true,                         -- auto-true for files inside personas/
+  description = "Read-only security reviewer with OWASP checklist skill",
+  agent_name = "Sentinel",
+  role = "an application security auditor",
+  system_prompt = "You are Sentinel. Inspect code carefully and report findings with file:line citations.",
+  replace_prompt = false,                 -- true = replace coding intro instead of appending
+  enable_packs = { "fs", "skills" },      -- built-in or custom packs forced ON
+  disable_packs = { "exec", "web" },      -- built-in or custom packs forced OFF
+  -- Optional legacy preset (turns unlisted built-in packs off):
+  -- packs = { "web", "skills", "my-custom-pack" },
+  enable = { "say", "final" },            -- optional command-level force ON
+  disable = { "rm", "mv" },               -- optional command-level force OFF
   scratch = false,
-  wake_interval = 900,                   -- seconds; daemon/server wakes the agent
+  wake_interval = 900,                    -- optional seconds; daemon/server wakes the agent
   wake_prompt = "Periodic check: …",
-  watch_interval = 30,                   -- seconds between watch() runs (default 30)
-  watch = function(ctx) … end,           -- zero-token check, see below
-  skills = { … },
-  commands = { … },
+  watch_interval = 30,                    -- seconds between watch() runs (default 30)
+  watch = function(ctx) return nil end,   -- zero-token watcher, see below
+  skills = {
+    ["owasp-audit"] = {
+      summary = "OWASP Top 10 review checklist",
+      body = "# OWASP Checklist\n1. Injection & input validation\n2. Auth & access control",
+    },
+  },
+  -- Personas can also optionally define persona-specific commands = { ... }
 }
 ```
+
+In INI format, use `[persona]` (or `[pack]` with `persona = true`) plus `enable_packs = fs, skills` and `disable_packs = exec, web`.
 
 **`watch(ctx)`** runs on a timer **without calling the model** (zero tokens). Return a string to wake the agent with that text ("BTC moved 2%"); return `nil` to stay silent. `ctx` has `pack`, `root`, `now`. Use `colo.state_get/set` to remember values between runs. Only runs under `colo daemon` / `colo serve`.
 

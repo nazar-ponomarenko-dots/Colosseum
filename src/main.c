@@ -21,7 +21,7 @@
 #endif
 
 #ifndef COLOSSEUM_VERSION
-#define COLOSSEUM_VERSION "1.6.1"
+#define COLOSSEUM_VERSION "1.6.2"
 #endif
 
 static int replay(Session *s, const char *path, Finish finish, bool verbose) {
@@ -1127,7 +1127,8 @@ int main(int argc, char **argv) {
             }
             // Default: list
             g_autofree char *gdir = profile_packs_dir();
-            printf("Global packs dir: %s\n", gdir);
+            g_autofree char *gpdir = profile_personas_dir();
+            printf("Global packs dir:    %s\nGlobal personas dir: %s\n", gdir, gpdir);
             for (guint i = 0; prof->packs && i < prof->packs->len; i++) {
                 const PackInfo *pk = prof->packs->pdata[i];
                 const char *kind_s = pk->builtin ? "builtin" : (pk->is_persona ? "persona" : "custom");

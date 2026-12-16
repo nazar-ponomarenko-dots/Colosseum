@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark light">
   <title>Colosseum</title>
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=3">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=4">
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
@@ -15,11 +15,22 @@
       <div class="sidebar-brand">
         <div class="brand-left">
           <div class="brand-mark" aria-hidden="true">
-            <svg viewBox="0 0 100 100" width="24" height="24"><path d="M81 19.46A48 40 0 1 0 81 80.54L81 68.09A38.5 30.5 0 1 1 81 31.91ZM17.5 50a32.5 25 0 1 0 65.0 0a32.5 25 0 1 0 -65.0 0ZM27.5 50a22.5 15 0 1 1 45.0 0a22.5 15 0 1 1 -45.0 0Z" fill="currentColor" fill-rule="evenodd"/></svg>
+            <svg viewBox="0 0 500 500" width="26" height="26" fill="none">
+              <defs>
+                <clipPath id="colo-sb-tile"><rect width="500" height="500" rx="84"/></clipPath>
+                <linearGradient id="colo-sb-bg" x1="250" y1="0" x2="250" y2="500" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#1E1E1E"/><stop offset="100%" stop-color="#121212"/></linearGradient>
+              </defs>
+              <g clip-path="url(#colo-sb-tile)">
+                <rect width="500" height="500" rx="84" fill="url(#colo-sb-bg)"/>
+                <path d="M607 237.5C607 346.024 481.192 434 326 434C170.808 434 45 346.024 45 237.5C45 128.976 170.808 41 326 41C481.192 41 607 128.976 607 237.5ZM117.183 237.5C117.183 318.146 210.674 383.523 326 383.523C441.326 383.523 534.817 318.146 534.817 237.5C534.817 156.854 441.326 91.4771 326 91.4771C210.674 91.4771 117.183 156.854 117.183 237.5Z" fill="#E6EDF3"/>
+                <path d="M500 237.5C500 304.603 422.098 359 326 359C229.902 359 152 304.603 152 237.5C152 170.397 229.902 116 326 116C422.098 116 500 170.397 500 237.5ZM220.206 237.5C220.206 278.299 267.572 311.373 326 311.373C384.428 311.373 431.794 278.299 431.794 237.5C431.794 196.701 384.428 163.627 326 163.627C267.572 163.627 220.206 196.701 220.206 237.5Z" fill="#E6EDF3"/>
+                <rect x="8" y="8" width="484" height="484" rx="78" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="16"/>
+              </g>
+            </svg>
           </div>
           <div class="brand-text">
             <span class="brand-name">Colosseum</span>
-            <button type="button" class="brand-ver" id="brand-ver" title="Check for updates">v1.6.1</button>
+            <button type="button" class="brand-ver" id="brand-ver" title="Check for updates">v1.6.2</button>
           </div>
         </div>
         <div class="brand-right">
@@ -148,7 +159,18 @@
           <div class="chat-scroll" id="chat-scroll">
             <div class="welcome-hero" id="welcome-hero">
               <div class="hero-emblem">
-                <svg viewBox="0 0 100 100" width="54" height="54"><path d="M81 19.46A48 40 0 1 0 81 80.54L81 68.09A38.5 30.5 0 1 1 81 31.91ZM17.5 50a32.5 25 0 1 0 65.0 0a32.5 25 0 1 0 -65.0 0ZM27.5 50a22.5 15 0 1 1 45.0 0a22.5 15 0 1 1 -45.0 0Z" fill="currentColor" fill-rule="evenodd"/></svg>
+                <svg viewBox="0 0 500 500" width="56" height="56" fill="none">
+                  <defs>
+                    <clipPath id="colo-hero-tile"><rect width="500" height="500" rx="84"/></clipPath>
+                    <linearGradient id="colo-hero-bg" x1="250" y1="0" x2="250" y2="500" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#1E1E1E"/><stop offset="100%" stop-color="#121212"/></linearGradient>
+                  </defs>
+                  <g clip-path="url(#colo-hero-tile)">
+                    <rect width="500" height="500" rx="84" fill="url(#colo-hero-bg)"/>
+                    <path d="M607 237.5C607 346.024 481.192 434 326 434C170.808 434 45 346.024 45 237.5C45 128.976 170.808 41 326 41C481.192 41 607 128.976 607 237.5ZM117.183 237.5C117.183 318.146 210.674 383.523 326 383.523C441.326 383.523 534.817 318.146 534.817 237.5C534.817 156.854 441.326 91.4771 326 91.4771C210.674 91.4771 117.183 156.854 117.183 237.5Z" fill="#E6EDF3"/>
+                    <path d="M500 237.5C500 304.603 422.098 359 326 359C229.902 359 152 304.603 152 237.5C152 170.397 229.902 116 326 116C422.098 116 500 170.397 500 237.5ZM220.206 237.5C220.206 278.299 267.572 311.373 326 311.373C384.428 311.373 431.794 278.299 431.794 237.5C431.794 196.701 384.428 163.627 326 163.627C267.572 163.627 220.206 196.701 220.206 237.5Z" fill="#E6EDF3"/>
+                    <rect x="7" y="7" width="486" height="486" rx="78" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="14"/>
+                  </g>
+                </svg>
               </div>
               <h2>Colosseum</h2>
               <p class="hero-sub">Colosseum Harness &middot; Chat, Coding Agent, Custom Packs &amp; Autonomous Personas</p>
@@ -209,19 +231,19 @@
           </div>
         </section>
 
-        <!-- VIEW: PACKS STUDIO -->
+        <!-- VIEW: PACKS & PERSONAS STUDIO -->
         <section class="view" id="view-packs">
           <div class="page-scroll">
             <div class="page-header">
               <div>
-                <h2>Packs Studio</h2>
-                <p class="page-sub">Enable or disable built-in packs, toggle individual <code>&amp;</code> commands, or install LuaJIT / shell / webhook pack addons with custom agent instructions.</p>
+                <h2>Packs &amp; Personas Studio</h2>
+                <p class="page-sub">Manage <strong>Personas</strong> (identity, prompt, bundled skills, forced pack rules) and <strong>Packs</strong> (built-in &amp; custom <code>&amp;</code> tool packs) separately. Drop <code>.lua</code> / <code>.ini</code> files directly or build them with the AI Pack Builder.</p>
               </div>
               <div class="page-actions">
                 <button class="btn-ghost" id="btn-packs-prompt">Preview Prompt</button>
                 <button class="btn-ghost" id="btn-packs-reload">Reload Disk</button>
-                <button class="btn-ghost" id="btn-pack-install">Lua / INI Editor</button>
-                <button class="btn-primary" id="btn-pack-create">+ New Custom Pack</button>
+                <button class="btn-ghost" id="btn-pack-ai-open">AI Lua Builder</button>
+                <button class="btn-primary" id="btn-pack-install">Lua / INI Editor</button>
               </div>
             </div>
 
@@ -239,13 +261,33 @@
               <pre class="prompt-code" id="prompt-code"></pre>
             </div>
 
-            <div class="packs-paths" id="packs-paths"></div>
-
             <div class="section-row">
-              <h3 class="section-label">Agent Mode &amp; Personas</h3>
+              <h3 class="section-label">Built-in Modes</h3>
               <span class="muted-text" id="active-mode-hint">Agent Coding</span>
             </div>
             <div class="mode-grid" id="mode-cards-grid"></div>
+
+            <!-- PERSONAS SECTION (SEPARATE FROM PACKS) -->
+            <div class="studio-section">
+              <div class="section-row">
+                <div class="section-title-group">
+                  <h3 class="section-label">Personas</h3>
+                  <span class="muted-text" id="personas-count">0 personas</span>
+                </div>
+                <div class="section-actions">
+                  <input type="file" id="persona-file-input" accept=".lua,.ini" multiple hidden>
+                  <button type="button" class="chip-btn" id="btn-upload-persona">Upload File…</button>
+                  <button type="button" class="chip-btn" id="btn-persona-ai">AI Build Persona</button>
+                  <button type="button" class="chip-btn" id="btn-persona-new">+ New Persona</button>
+                </div>
+              </div>
+              <div class="packs-paths" id="personas-paths"></div>
+              <div class="inline-dropzone" id="persona-drop-zone">
+                <span>Drop <code>.lua</code> or <code>.ini</code> <strong>Persona</strong> files here to install directly</span>
+                <span class="muted-text">Personas set agent identity, prompt, own skills &amp; force packs ON/OFF</span>
+              </div>
+              <div class="packs-grid" id="personas-grid"></div>
+            </div>
 
             <div class="card profile-editor-card" id="profile-editor-card">
               <div class="card-hdr">
@@ -281,16 +323,31 @@
               Pure <strong>Chat</strong> mode is active — all packs and the <code>&amp;</code> protocol are disabled. Edit your system prompt above, or select <strong>Agent Coding</strong> / <strong>Custom</strong> / a Persona to enable tools.
             </div>
 
-            <div id="packs-lists-wrap">
+            <!-- PACKS SECTION (SEPARATE FROM PERSONAS) -->
+            <div id="packs-lists-wrap" class="studio-section">
               <div class="section-row">
                 <h3 class="section-label">Built-in Packs</h3>
                 <span class="muted-text" id="builtin-packs-hint"></span>
               </div>
               <div class="packs-grid" id="builtin-packs-grid"></div>
 
-              <div class="section-row">
-                <h3 class="section-label">Custom Packs &amp; Personas</h3>
-                <span class="muted-text" id="custom-packs-count">0 custom packs</span>
+              <div class="section-row" style="margin-top:20px">
+                <div class="section-title-group">
+                  <h3 class="section-label">Custom Packs</h3>
+                  <span class="muted-text" id="custom-packs-count">0 custom packs</span>
+                </div>
+                <div class="section-actions">
+                  <input type="file" id="pack-page-file-input" accept=".lua,.ini" multiple hidden>
+                  <button type="button" class="chip-btn" id="btn-upload-pack">Upload File…</button>
+                  <button type="button" class="chip-btn" id="btn-pack-ai-custom">AI Build Pack</button>
+                  <button type="button" class="chip-btn" id="btn-pack-editor-new">+ Lua Editor</button>
+                  <button type="button" class="chip-btn" id="btn-pack-create">+ Form Builder</button>
+                </div>
+              </div>
+              <div class="packs-paths" id="packs-paths"></div>
+              <div class="inline-dropzone" id="pack-page-drop-zone">
+                <span>Drop <code>.lua</code> or <code>.ini</code> <strong>Pack</strong> files here to install directly</span>
+                <span class="muted-text">Reusable tool packs providing <code>&amp;commands</code>, instructions &amp; skills</span>
               </div>
               <div class="packs-grid" id="custom-packs-grid"></div>
             </div>
@@ -564,22 +621,34 @@
     </div>
   </div>
 
-  <!-- LuaJIT / INI Code Editor & Addon Installer Modal -->
+  <!-- LuaJIT / INI Code Editor & AI Pack Builder Modal -->
   <div class="modal-backdrop" id="pack-install-modal" hidden>
-    <div class="modal modal-editor">
+    <div class="modal modal-editor" id="pack-editor-dialog">
       <div class="modal-hdr">
         <div class="editor-modal-title">
-          <h3 id="pack-install-title">LuaJIT / INI Addon Editor</h3>
-          <span class="pack-kind custom" id="pi-lang-badge">LUA</span>
+          <h3 id="pack-install-title">LuaJIT / INI Editor</h3>
+          <span class="pack-kind custom" id="pi-kind-badge">PACK</span>
+          <span class="pack-kind" id="pi-lang-badge">LUA</span>
         </div>
-        <button class="icon-btn" id="pack-install-close">&times;</button>
+        <div class="editor-hdr-actions">
+          <button type="button" class="chip-btn" id="btn-pi-ai-toggle" title="Open sandboxed AI Pack Builder">✦ AI Builder</button>
+          <button type="button" class="chip-btn" id="btn-pi-fullscreen" title="Toggle fullscreen editor">⛶ Fullscreen</button>
+          <button type="button" class="icon-btn" id="pack-install-close">&times;</button>
+        </div>
       </div>
-      <form id="pack-install-form" class="modal-body form-stack">
+      <form id="pack-install-form" class="modal-body editor-modal-body">
         <input type="file" id="pack-file-input" accept=".lua,.ini" hidden>
         <div class="editor-meta-row">
           <label class="editor-fn-field">Filename
             <input class="field-input mono-input" id="pi-filename" value="mytools.lua" placeholder="mytools.lua">
           </label>
+          <div class="editor-fmt-field">
+            <span class="field-label">Type</span>
+            <div class="seg-toggle" id="pi-kind-toggle">
+              <button type="button" class="seg-btn active" data-kind="pack">Pack</button>
+              <button type="button" class="seg-btn" data-kind="persona">Persona</button>
+            </div>
+          </div>
           <div class="editor-fmt-field">
             <span class="field-label">Format</span>
             <div class="seg-toggle" id="pi-fmt-toggle">
@@ -596,14 +665,17 @@
         </div>
 
         <div class="editor-toolbar">
-          <div class="editor-templates">
-            <span class="muted-text" style="font-size:11.5px">Templates:</span>
-            <button type="button" class="chip-btn" data-pi-tpl="lua-tool">Lua Tool</button>
+          <div class="editor-templates" id="pi-templates-wrap">
+            <span class="muted-text" style="font-size:11.5px">Starters (empty editor only):</span>
+            <button type="button" class="chip-btn" data-pi-tpl="lua-tool">Lua Tool Pack</button>
             <button type="button" class="chip-btn" data-pi-tpl="lua-vision">Lua Vision (&amp;look)</button>
-            <button type="button" class="chip-btn" data-pi-tpl="lua-persona">Lua Persona + Watch</button>
+            <button type="button" class="chip-btn" data-pi-tpl="lua-persona">Lua Persona</button>
             <button type="button" class="chip-btn" data-pi-tpl="ini-pack">INI Pack</button>
           </div>
           <div class="editor-toolbar-right">
+            <button type="button" class="chip-btn" id="btn-pi-validate" title="Validate syntax and manifest">Validate</button>
+            <button type="button" class="chip-btn" id="btn-pi-copy" title="Copy editor code">Copy</button>
+            <button type="button" class="chip-btn" id="btn-pi-clear" title="Clear editor">Clear</button>
             <button type="button" class="chip-btn" id="btn-pack-browse-file">Load File…</button>
             <button type="button" class="chip-btn" id="btn-pi-source-toggle">Path / URL</button>
           </div>
@@ -615,23 +687,59 @@
           </label>
         </div>
 
-        <div class="code-editor-shell" id="pack-drop-zone" title="Drag & drop a .lua or .ini file here">
-          <div class="code-editor-gutter" id="pi-gutter" aria-hidden="true">1</div>
-          <div class="code-editor-stage">
-            <pre class="code-editor-pre" id="pi-pre" aria-hidden="true"><code id="pi-highlight"></code></pre>
-            <textarea class="code-editor-ta" id="pi-content" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+        <div class="editor-workspace" id="pi-workspace">
+          <div class="code-editor-shell" id="pack-drop-zone" title="Drag & drop a .lua or .ini file here">
+            <div class="code-editor-gutter" id="pi-gutter" aria-hidden="true">1</div>
+            <div class="code-editor-stage">
+              <pre class="code-editor-pre" id="pi-pre" aria-hidden="true"><code id="pi-highlight"></code></pre>
+              <textarea class="code-editor-ta" id="pi-content" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" placeholder="-- Write your LuaJIT or INI pack/persona here, pick a starter above, drop a file, or click ✦ AI Builder..."></textarea>
+            </div>
           </div>
+
+          <aside class="editor-ai-pane" id="pi-ai-pane" hidden>
+            <div class="editor-ai-hdr">
+              <div class="editor-ai-title-row">
+                <strong>AI Pack Builder</strong>
+                <span class="pack-kind">Sandboxed · Docs</span>
+              </div>
+              <div class="editor-ai-model-row">
+                <span class="muted-text mono-tiny" id="pi-ai-model-badge">Active model</span>
+                <button type="button" class="chip-btn" id="btn-pi-ai-undo" hidden title="Revert editor to before last AI edit">Undo AI</button>
+                <button type="button" class="chip-btn" id="btn-pi-ai-reset" title="Clear AI conversation">Reset</button>
+              </div>
+            </div>
+            <div class="editor-ai-log" id="pi-ai-log">
+              <div class="editor-ai-empty" id="pi-ai-empty">
+                <p>Describe any Lua pack or persona you want. This scoped Colosseum agent has the full Addons documentation and a live LuaJIT validator — with zero host shell/FS access.</p>
+                <div class="editor-ai-ideas">
+                  <button type="button" class="chip-btn" data-ai-idea="Create a Lua pack for checking GitHub repository issues and PRs using colo.http and JSON decoding">GitHub Issues Pack</button>
+                  <button type="button" class="chip-btn" data-ai-idea="Create a Lua pack with &amp;price and &amp;convert commands that query live crypto prices via public API and cache state">Crypto Price Pack</button>
+                  <button type="button" class="chip-btn" data-ai-idea="Create a strict Security Auditor persona that forces fs and skills packs ON, forces exec and web packs OFF, and bundles an owasp-checklist skill">Security Auditor Persona</button>
+                </div>
+              </div>
+            </div>
+            <div class="editor-ai-input-wrap">
+              <textarea class="field-input" id="pi-ai-prompt" rows="3" placeholder="Describe the pack/persona to generate or refine (Ctrl+Enter to build)..."></textarea>
+              <div class="editor-ai-foot">
+                <span class="muted-text" id="pi-ai-status" style="font-size:11px"></span>
+                <button type="button" class="btn-primary btn-sm" id="btn-pi-ai-send">Build with AI</button>
+              </div>
+            </div>
+          </aside>
         </div>
 
         <div class="code-editor-bar">
-          <span class="code-editor-stat" id="pi-stat">Ln 1, Col 1 · 1 line</span>
+          <div class="code-editor-bar-left">
+            <span class="code-editor-stat" id="pi-stat">Ln 1, Col 1 · 1 line</span>
+            <span class="editor-val-badge" id="pi-val-status" hidden></span>
+          </div>
           <span class="code-editor-ref" id="pi-ref">ctx: arg, body, root · colo: ok, err, http, json_encode/decode, state_get/set, attach_image, exec</span>
         </div>
 
         <div class="modal-footer">
           <span class="muted-text" style="font-size:11.5px;margin-right:auto">Tab indents · Ctrl+S saves · Drop .lua/.ini onto editor</span>
           <button type="button" class="btn-ghost" id="pack-install-cancel">Cancel</button>
-          <button type="submit" class="btn-primary">Save &amp; Enable Addon</button>
+          <button type="submit" class="btn-primary" id="btn-pi-save">Save &amp; Enable Pack</button>
         </div>
       </form>
     </div>
@@ -798,9 +906,9 @@
       </div>
       <div class="modal-body form-stack">
         <div class="update-version-bar" id="update-version-bar">
-          <span class="update-ver-pill current" id="update-ver-cur">v1.6.1</span>
+          <span class="update-ver-pill current" id="update-ver-cur">v1.6.2</span>
           <span class="muted-text">&rarr;</span>
-          <span class="update-ver-pill next" id="update-ver-new">v1.6.1</span>
+          <span class="update-ver-pill next" id="update-ver-new">v1.6.2</span>
           <a class="popover-link" id="update-release-link" href="#" target="_blank" rel="noopener" style="margin-left:auto">GitHub Release &nearr;</a>
         </div>
         <div class="update-progress-wrap" id="update-progress-wrap" hidden>

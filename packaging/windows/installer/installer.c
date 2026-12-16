@@ -84,6 +84,10 @@ extern GpStatus __stdcall GdipFillPath(GpGraphics *graphics, GpBrush *brush, GpP
 extern GpStatus __stdcall GdipDrawPath(GpGraphics *graphics, GpPen *pen, GpPath *path);
 extern GpStatus __stdcall GdipFillEllipse(GpGraphics *graphics, GpBrush *brush, float x, float y,
                                           float w, float h);
+extern GpStatus __stdcall GdipDrawEllipse(GpGraphics *graphics, GpPen *pen, float x, float y,
+                                          float w, float h);
+extern GpStatus __stdcall GdipSetClipPath(GpGraphics *graphics, GpPath *path, int combineMode);
+extern GpStatus __stdcall GdipResetClip(GpGraphics *graphics);
 extern GpStatus __stdcall GdipDrawLine(GpGraphics *graphics, GpPen *pen, float x1, float y1,
                                        float x2, float y2);
 
@@ -1517,27 +1521,40 @@ static void draw_round_box(GpGraphics *g, RECT rc, float radius, ARGB fill_col, 
     GdipDeletePath(p);
 }
 
-// Anti-aliased Colosseum Emblem matching web/mark.svg (amphitheatre C-ring + oval arena).
+// Anti-aliased Colosseum Emblem matching web/mark.svg (obsidian rounded tile + two cropped rings).
 static void draw_colosseum_mark(GpGraphics *g, float x, float y, float sz, ARGB color) {
-    GpPath *p = NULL;
-    GdipCreatePath(0 /*FillModeAlternate = evenodd*/, &p);
-    float s = sz / 100.0f;
-    // Outer C-shaped stadium ring (gap on right: -49 deg to +49 deg)
-    GdipStartPathFigure(p);
-    GdipAddPathArc(p, x + 2.0f * s, y + 10.0f * s, 96.0f * s, 80.0f * s, 49.0f, 262.0f);
-    GdipAddPathArc(p, x + 11.5f * s, y + 19.5f * s, 77.0f * s, 61.0f * s, 311.0f, -262.0f);
-    GdipClosePathFigure(p);
-    // Inner arena oval ring (even-odd cutout)
-    GdipStartPathFigure(p);
-    GdipAddPathEllipse(p, x + 17.5f * s, y + 25.0f * s, 65.0f * s, 50.0f * s);
-    GdipStartPathFigure(p);
-    GdipAddPathEllipse(p, x + 27.5f * s, y + 35.0f * s, 45.0f * s, 30.0f * s);
+    float s = sz / 500.0f;
+    float r = 108.0f * s;
+    float d = r * 2.0f;
 
-    GpSolidFill *br = NULL;
-    GdipCreateSolidFill(color, &br);
-    GdipFillPath(g, br, p);
-    GdipDeleteBrush(br);
-    GdipDeletePath(p);
+    GpPath *tile = NULL;
+    GdipCreatePath(0, &tile);
+    GdipAddPathArc(tile, x, y, d, d, 180.0f, 90.0f);
+    GdipAddPathArc(tile, x + sz - d, y, d, d, 270.0f, 90.0f);
+    GdipAddPathArc(tile, x + sz - d, y + sz - d, d, d, 0.0f, 90.0f);
+    GdipAddPathArc(tile, x, y + sz - d, d, d, 90.0f, 90.0f);
+    GdipClosePathFigure(tile);
+
+    GpSolidFill *bg = NULL;
+    GdipCreateSolidFill(argb(255, V_INK), &bg);
+    GdipFillPath(g, bg, tile);
+    GdipDeleteBrush(bg);
+
+    GdipSetClipPath(g, tile, 0 /*CombineModeReplace*/);
+    GpPen *ring = NULL;
+    GdipCreatePen1(color, 64.0f * s, 2 /*UnitPixel*/, &ring);
+    GdipDrawEllipse(g, ring, x + (310.0f - 255.0f) * s, y + (250.0f - 190.0f) * s,
+                    510.0f * s, 380.0f * s);
+    GdipDrawEllipse(g, ring, x + (310.0f - 135.0f) * s, y + (250.0f - 90.0f) * s,
+                    270.0f * s, 180.0f * s);
+    GdipDeletePen(ring);
+    GdipResetClip(g);
+
+    GpPen *rim = NULL;
+    GdipCreatePen1(argb(46, V_TEXT), 1.0f, 2 /*UnitPixel*/, &rim);
+    GdipDrawPath(g, rim, tile);
+    GdipDeletePen(rim);
+    GdipDeletePath(tile);
 }
 
 static void add_hit(HitId id, RECT rc) {

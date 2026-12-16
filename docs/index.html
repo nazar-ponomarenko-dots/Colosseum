@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Colosseum Harness — AI Agent Platform, TUI, Web UI &amp; Daemon</title>
   <meta name="description" content="Colosseum Harness: open, scriptable platform for LLM agents with a native terminal TUI, local Web UI, pure Chat mode, LuaJIT/INI addons, custom themes, and autonomous daemons.">
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%23101010'/%3E%3Cpath d='M81 19.46A48 40 0 1 0 81 80.54L81 68.09A38.5 30.5 0 1 1 81 31.91ZM17.5 50a32.5 25 0 1 0 65.0 0a32.5 25 0 1 0 -65.0 0ZM27.5 50a22.5 15 0 1 1 45.0 0a22.5 15 0 1 1 -45.0 0Z' fill='%23ffc799' fill-rule='evenodd'/%3E%3C/svg%3E">
+  <link rel="icon" type="image/svg+xml" href="mark.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
@@ -49,6 +49,11 @@
       line-height: 1.65;
       -webkit-font-smoothing: antialiased;
       text-rendering: optimizeLegibility;
+    }
+    button, input, select, textarea {
+      font-family: inherit;
+      font-feature-settings: inherit;
+      -webkit-font-smoothing: antialiased;
     }
     a { color: var(--accent); text-decoration: none; }
     a:hover { text-decoration: underline; }
@@ -415,7 +420,11 @@
       background: transparent;
       border: none;
       color: var(--text-soft);
+      font-family: var(--font-sans);
       font-size: 13.5px;
+      font-weight: 450;
+      letter-spacing: -0.005em;
+      line-height: 1.4;
       padding: 7px 10px;
       border-radius: var(--radius-xs);
       cursor: pointer;
@@ -425,7 +434,7 @@
     .doc-link.active {
       background: var(--accent-soft);
       color: var(--accent);
-      font-weight: 600;
+      font-weight: 560;
     }
     .docs-article {
       background: var(--panel);
@@ -566,12 +575,21 @@
     <div class="topbar-inner">
       <a class="brand" href="#top" id="brand-home">
         <span class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 100 100" width="24" height="24">
-            <path d="M81 19.46A48 40 0 1 0 81 80.54L81 68.09A38.5 30.5 0 1 1 81 31.91ZM17.5 50a32.5 25 0 1 0 65.0 0a32.5 25 0 1 0 -65.0 0ZM27.5 50a22.5 15 0 1 1 45.0 0a22.5 15 0 1 1 -45.0 0Z" fill="currentColor" fill-rule="evenodd"/>
+          <svg viewBox="0 0 500 500" width="26" height="26" fill="none">
+            <defs>
+              <clipPath id="docs-nav-tile"><rect width="500" height="500" rx="84"/></clipPath>
+              <linearGradient id="docs-nav-bg" x1="250" y1="0" x2="250" y2="500" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#1E1E1E"/><stop offset="100%" stop-color="#121212"/></linearGradient>
+            </defs>
+            <g clip-path="url(#docs-nav-tile)">
+              <rect width="500" height="500" rx="84" fill="url(#docs-nav-bg)"/>
+              <path d="M607 237.5C607 346.024 481.192 434 326 434C170.808 434 45 346.024 45 237.5C45 128.976 170.808 41 326 41C481.192 41 607 128.976 607 237.5ZM117.183 237.5C117.183 318.146 210.674 383.523 326 383.523C441.326 383.523 534.817 318.146 534.817 237.5C534.817 156.854 441.326 91.4771 326 91.4771C210.674 91.4771 117.183 156.854 117.183 237.5Z" fill="#E6EDF3"/>
+              <path d="M500 237.5C500 304.603 422.098 359 326 359C229.902 359 152 304.603 152 237.5C152 170.397 229.902 116 326 116C422.098 116 500 170.397 500 237.5ZM220.206 237.5C220.206 278.299 267.572 311.373 326 311.373C384.428 311.373 431.794 278.299 431.794 237.5C431.794 196.701 384.428 163.627 326 163.627C267.572 163.627 220.206 196.701 220.206 237.5Z" fill="#E6EDF3"/>
+              <rect x="8" y="8" width="484" height="484" rx="78" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="16"/>
+            </g>
           </svg>
         </span>
         <span>Colosseum Harness</span>
-        <span class="ver-pill" id="latest-ver">v1.6.1</span>
+        <span class="ver-pill" id="latest-ver">v1.6.2</span>
       </a>
       <nav class="nav-links">
         <a class="nav-btn active" href="#top" id="nav-home">Overview</a>

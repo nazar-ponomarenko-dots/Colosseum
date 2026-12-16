@@ -63,9 +63,11 @@ typedef struct {
     bool replace_system_prompt;
     bool has_scratch_override;
     bool scratch_enabled;
-    char *preset_packs;   // Optional CSV of built-in packs to keep on ("none" disables all)
-    char *preset_enable;  // Optional CSV of commands to force on
-    char *preset_disable; // Optional CSV of commands to force off
+    char *preset_packs;        // Optional CSV of packs to keep on ("none" disables all builtins)
+    char *force_enable_packs;  // Optional CSV of built-in or custom packs forced ON by persona
+    char *force_disable_packs; // Optional CSV of built-in or custom packs forced OFF by persona
+    char *preset_enable;       // Optional CSV of commands to force on
+    char *preset_disable;      // Optional CSV of commands to force off
     int wake_interval_sec;
     char *wake_prompt;
     bool has_watcher;
@@ -155,6 +157,13 @@ void profile_set_pack_persona(PackInfo *pk, bool is_persona, const char *agent_n
                               const char *preset_enable, const char *preset_disable,
                               int wake_interval_sec, const char *wake_prompt, bool has_watcher,
                               int watch_interval_sec);
+// Set explicit packs forced ON / forced OFF when this persona is active (built-in or custom CSV).
+void profile_set_pack_forced_packs(PackInfo *pk, const char *force_enable_packs,
+                                   const char *force_disable_packs);
+// Returns +1 if active mode/persona forces pack ON, -1 if forced OFF, 0 if user-toggleable.
+int profile_pack_forced_state(const ProtocolProfile *p, const char *pack_name);
+// True if path resides in a `personas/` directory or is named persona.lua / persona.ini.
+bool profile_path_is_persona_dir(const char *path);
 // Addon-bundled skills (automatically exposed in §env and loadable via &skill <name>).
 void profile_add_addon_skill(ProtocolProfile *p, const char *pack_name, const char *name,
                              const char *summary, const char *body);
@@ -173,18 +182,22 @@ unsigned profile_parse_pack_list(const char *csv, bool *ok);
 const char *profile_handler_name(CustomCommandHandler kind);
 bool profile_valid_slug(const char *name);
 
-// Standard pack directories: $XDG_CONFIG_HOME/colosseum/packs and <root>/.colosseum/packs.
+// Standard pack & persona directories:
+//   $XDG_CONFIG_HOME/colosseum/packs      and <root>/.colosseum/packs
+//   $XDG_CONFIG_HOME/colosseum/personas   and <root>/.colosseum/personas
 char *profile_packs_dir(void);
 char *profile_workspace_packs_dir(const char *workspace_root);
+char *profile_personas_dir(void);
+char *profile_workspace_personas_dir(const char *workspace_root);
 
 // Load a single custom pack .ini file ([pack] + [command.<name>]).
 bool profile_load_pack_file(ProtocolProfile *p, const char *path, char *err, size_t err_size);
 // Save an existing custom pack from the profile to disk (path or default packs dir if NULL).
 bool profile_save_pack_file(ProtocolProfile *p, const char *pack_name, const char *path,
                             char *err, size_t err_size);
-// Scan a directory for *.ini, *.lua, and addon folders (<dir>/pack.lua|pack.ini) and load them.
+// Scan a directory for *.ini, *.lua, and addon folders (<dir>/pack.lua|pack.ini|persona.lua|persona.ini) and load them.
 int profile_load_packs_dir(ProtocolProfile *p, const char *dir);
-// Load packs from global config packs dir and optional workspace .colosseum/packs dir.
+// Load packs and personas from global config dirs and optional workspace .colosseum dirs.
 void profile_load_default_packs(ProtocolProfile *p, const char *workspace_root);
 // Install a pack addon from a local .lua/.ini file, directory, or http(s) URL into global or workspace packs dir.
 bool profile_install_pack_addon(ProtocolProfile *p, const char *source_path_or_url,
@@ -194,6 +207,14 @@ bool profile_install_pack_addon(ProtocolProfile *p, const char *source_path_or_u
 bool profile_install_pack_content(ProtocolProfile *p, const char *filename, const char *content,
                                   const char *workspace_root_or_null, char **installed_name_out,
                                   char *err, size_t err_size);
+// Install a persona directly from uploaded filename + file text content into personas/ dir.
+bool profile_install_persona_content(ProtocolProfile *p, const char *filename, const char *content,
+                                     const char *workspace_root_or_null, char **installed_name_out,
+                                     char *err, size_t err_size);
+// Install a persona from a local .lua/.ini file, directory, or http(s) URL into personas/ dir.
+bool profile_install_persona_addon(ProtocolProfile *p, const char *source_path_or_url,
+                                   const char *workspace_root_or_null, char **installed_name_out,
+                                   char *err, size_t err_size);
 
 // Load overrides from an INI/GKeyFile profile (e.g. colo.conf).
 bool profile_load_file(ProtocolProfile *p, const char *path, char *err, size_t err_size);

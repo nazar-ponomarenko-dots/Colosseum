@@ -975,7 +975,33 @@ char *activity_summary(GPtrArray *events, guint first, guint end, bool group_too
     }
     return g_string_free(s, false);
 }
-static bool is_known_header_line_for(const char *line, const char *parent_cmd) {
+static bool is_valid_cmd_slug(const char *s, size_t len) {
+    if (!s || !len || len >= 32) {
+        return false;
+    }
+    if (!(s[0] >= 'a' && s[0] <= 'z')) {
+        return false;
+    }
+    for (size_t i = 1; i < len; i++) {
+        char c = s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) {
+            return false;
+        }
+    }
+    return true;
+}
+static bool is_meta_cmd_name(const char *name) {
+    static const char *const metas[] = {"thoughts", "status", "plan", "todo", "say",
+                                        "final",    "ask",    "end",  "report", "handover"};
+    for (size_t i = 0; i < G_N_ELEMENTS(metas); i++) {
+        if (!strcmp(name, metas[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+static bool is_known_header_line_for(const char *line, const char *parent_cmd,
+                                     GHashTable *turn_cmds) {
     if (!line) {
         return false;
     }
@@ -986,10 +1012,10 @@ static bool is_known_header_line_for(const char *line, const char *parent_cmd) {
         return false;
     }
     size_t n = strcspn(line + 1, " \t\r\n");
-    if (!n || n >= 24) {
+    if (!is_valid_cmd_slug(line + 1, n)) {
         return false;
     }
-    char name[24];
+    char name[32];
     memcpy(name, line + 1, n);
     name[n] = '\0';
     if (parent_cmd && (!strcmp(parent_cmd, "sub") || !strcmp(parent_cmd, "submsg")) &&
@@ -1000,47 +1026,46 @@ static bool is_known_header_line_for(const char *line, const char *parent_cmd) {
         "thoughts", "status", "plan",  "todo",   "say",     "final",  "ask",    "end",
         "read",     "write",  "edit",  "patch",  "find",    "grep",   "mv",     "rm",
         "bash",     "bg",     "bglog", "bgkill", "timer",   "wait",   "web",    "fetch",
-        "look",     "digest", "skill", "sub",    "submsg",  "subfree","report", "handover"};
+        "look",     "digest", "skill", "sub",    "submsg",  "subfree","report", "handover",
+        "mcp"};
     for (size_t i = 0; i < G_N_ELEMENTS(cmds); i++) {
         if (!strcmp(name, cmds[i])) {
             return true;
         }
     }
+    if (turn_cmds && g_hash_table_contains(turn_cmds, name)) {
+        return true;
+    }
     return false;
 }
-static bool command_takes_body(const char *cname) {
-    static const char *const body_cmds[] = {"write",  "edit",   "patch", "grep",   "bash",
-                                            "bg",     "fetch",  "digest","sub",    "submsg"};
-    for (size_t i = 0; i < G_N_ELEMENTS(body_cmds); i++) {
-        if (!strcmp(cname, body_cmds[i])) {
+static bool command_never_takes_body(const char *cname) {
+    static const char *const arg_only_cmds[] = {"read",  "find",   "mv",    "rm",
+                                                "bglog", "bgkill", "timer", "wait",
+                                                "web",   "look",   "skill", "subfree"};
+    for (size_t i = 0; i < G_N_ELEMENTS(arg_only_cmds); i++) {
+        if (!strcmp(cname, arg_only_cmds[i])) {
             return true;
         }
     }
     return false;
 }
-static bool is_action_event(const Event *e, char *cmd_name, size_t cmd_len) {
-    if (strcmp(e->kind, "out") && strcmp(e->kind, "err")) {
+static bool extract_action_cmd(const Event *e, char *cmd_name, size_t cmd_len) {
+    if (!e || !e->body || (strcmp(e->kind, "out") && strcmp(e->kind, "err"))) {
         return false;
     }
-    size_t n = strcspn(e->body, " :\n");
-    if (!n || n >= cmd_len) {
+    size_t n = strcspn(e->body, " :\t\r\n");
+    if (!n || n >= cmd_len || !is_valid_cmd_slug(e->body, n)) {
         return false;
     }
     memcpy(cmd_name, e->body, n);
     cmd_name[n] = '\0';
-    static const char *const actions[] = {
-        "read",  "write",  "edit",   "patch", "find",   "grep",    "mv",    "rm",
-        "bash",  "bg",     "bglog",  "bgkill","timer",  "wait",    "web",   "fetch",
-        "look",  "digest", "skill",  "sub",   "submsg", "subfree"};
-    for (size_t i = 0; i < G_N_ELEMENTS(actions); i++) {
-        if (!strcmp(cmd_name, actions[i])) {
-            return true;
-        }
+    if (is_meta_cmd_name(cmd_name)) {
+        return false;
     }
-    return false;
+    return true;
 }
-// Pair executed actions with their literal command lines AND block bodies (&write, &edit, &bash,
-// &sub, etc.). Existing journals contain both halves; inspecting a turn never runs it again.
+// Pair executed actions (built-in, MCP, and custom Lua/INI pack commands) with their literal
+// command lines AND block bodies (&write, &edit, &bash, &sub, &mcp, custom commands, etc.).
 GPtrArray *session_activity(Session *s, int turn) {
     g_mutex_lock(&s->lock);
     GPtrArray *details = g_ptr_array_new_with_free_func(free_event);
@@ -1058,26 +1083,35 @@ GPtrArray *session_activity(Session *s, int turn) {
                     "AND kind IN ('out','err','aborted','diff') AND NOT(kind='out' AND body LIKE "
                     "'ask: %') ORDER BY id LIMIT ?",
                     turn, -1);
+        g_autoptr(GHashTable) turn_cmds =
+            g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+        for (guint i = 0; i < saved->len; i++) {
+            char cn[32];
+            if (extract_action_cmd(saved->pdata[i], cn, sizeof cn)) {
+                g_hash_table_add(turn_cmds, g_strdup(cn));
+            }
+        }
         const char *raw = (const char *)sqlite3_column_text(q, 0);
         g_auto(GStrv) lines = g_strsplit(raw ? raw : "", "\n", -1);
         char **line = lines;
         for (guint i = 0; i < saved->len; i++) {
             Event *e = saved->pdata[i];
             char cname[32];
-            if (is_action_event(e, cname, sizeof cname)) {
+            if (extract_action_cmd(e, cname, sizeof cname)) {
                 g_autofree char *prefix = g_strconcat("&", cname, NULL);
                 size_t plen = strlen(prefix);
-                while (*line) {
-                    char *p = *line++;
+                char **probe = line;
+                while (*probe) {
+                    char *p = *probe++;
                     if (p == lines[0] && g_str_has_prefix(p, "\xef\xbb\xbf")) {
                         p += 3;
                     }
                     if (g_str_has_prefix(p, prefix) &&
                         (p[plen] == '\0' || p[plen] == ' ' || p[plen] == '\t' || p[plen] == '\r')) {
                         GString *full = g_string_new(g_strchomp(p));
-                        if (command_takes_body(cname)) {
-                            while (*line && !is_known_header_line_for(*line, cname)) {
-                                char *bl = g_strchomp(*line++);
+                        if (!command_never_takes_body(cname)) {
+                            while (*probe && !is_known_header_line_for(*probe, cname, turn_cmds)) {
+                                char *bl = g_strchomp(*probe++);
                                 if (full->len < 64 * 1024) {
                                     g_string_append_c(full, '\n');
                                     g_string_append(full, bl);
@@ -1087,6 +1121,7 @@ GPtrArray *session_activity(Session *s, int turn) {
                                 g_string_truncate(full, full->len - 1);
                             }
                         }
+                        line = probe;
                         Event *cmd = g_new0(Event, 1);
                         cmd->turn = turn;
                         cmd->kind = g_strdup("command");

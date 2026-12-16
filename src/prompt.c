@@ -264,11 +264,12 @@ char *prompt_build(const ProtocolProfile *p) {
     }
     g_string_append(out, "\n");
 
-    // # Custom pack instructions
+    // # Custom pack & persona instructions
     for (guint i = 0; p->packs && i < p->packs->len; i++) {
         const PackInfo *pk = p->packs->pdata[i];
         if (!pk->builtin && pk->enabled && pk->instructions && *pk->instructions) {
-            g_string_append_printf(out, "# Pack: %s\n%s\n\n", pk->name, pk->instructions);
+            g_string_append_printf(out, "# %s: %s\n%s\n\n", pk->is_persona ? "Persona" : "Pack",
+                                   pk->name, pk->instructions);
         }
     }
 

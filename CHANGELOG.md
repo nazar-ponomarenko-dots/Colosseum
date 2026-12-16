@@ -2,6 +2,23 @@
 
 All notable changes to Colosseum (`colo`) are documented in this file.
 
+## [1.6.2] - 2026-12-16
+
+### Added
+- **Unified Colosseum Icon:** Updated the brand emblem across the Web UI (favicon, sidebar, hero), GitHub Pages (`docs/index.html`, `docs/mark.svg`, `docs/logo-dark.svg`, `docs/logo-light.svg`), and multi-resolution Windows `.ico` (`packaging/windows/colosseum.ico`).
+- **Sandboxed AI Lua Pack & Persona Builder (`POST /api/packs/ai-build`):** Build and iteratively refine LuaJIT or INI packs and personas right inside the Web UI editor using your active provider and model. Runs a scoped Colosseum agent with the full embedded Addons documentation, zero host filesystem/shell access, and live LuaJIT syntax + manifest validation (`&set_draft`, `&get_draft`, `&list_installed`).
+- **Fullscreen LuaJIT / INI Editor + Safe Empty-Only Starters:** Added fullscreen mode (`⛶ Fullscreen`), live syntax/manifest validation (`POST /api/packs/validate`), Copy/Clear toolbar actions, and Pack/Persona type switching. Starter/template buttons now appear only when the editor is empty so user code can never be wiped accidentally.
+- **Separated Packs & Personas Studio + Direct Upload/Delete:** Split Personas (`<config>/personas/` & `.colosseum/personas/`, `/api/personas`) cleanly from Packs (`<config>/packs/` & `.colosseum/packs/`, `/api/packs`). Personas support explicit `enable_packs` and `disable_packs` (forcing both built-in and custom packs ON/OFF while keeping unlisted packs freely toggleable), plus persona-scoped skills and identity. Added direct drag-and-drop / multi-file upload and 1-click delete for both Packs and Personas in Web UI.
+- **Clickable Tool Call Inspection in Web UI:** Clicking any agent action (built-in, `&mcp`, or custom Lua/INI commands) now displays the exact literal `&command arg` + body text sent by the model with a Copy button, matching TUI parity.
+
+### Fixed
+- **Web UI Compact deadlock:** Fixed a self-deadlock in `POST /api/sessions/:id/compact` where `srv->lock` was held while `agent_compact()` invoked `cb_on_status`, hanging the server. Added proper busy locking, session switching, and `plain_chat` handling.
+- **Auto-title generation on OpenRouter & reasoning models:** Increased title generation `max_tokens` headroom (1024 with 2560 retry on truncation), added OpenRouter `reasoning: { enabled: false }` when `effort=off` with automatic HTTP 400/422 fallback & per-model caching for mandatory-reasoning models (e.g. `meta/muse-ember-1.1:free`), added automatic fallback from `model_title` to the main model, and stripped inline `<think>` blocks.
+- **Web UI Click-to-Copy:** Implemented a resilient `copyText()` helper (with Clipboard API + non-HTTPS fallback) fixing the missing `copyText` call on path bars and unifying copy across Packs, Personas, MCP, Themes, prompt preview, code blocks, messages, and tool calls.
+- **Preview Prompt toggle:** Clicking **Preview Prompt** a second time now cleanly hides the prompt preview panel and toggles button state.
+- **Custom & MCP command activity pairing:** Updated `session_activity()` so custom pack commands (e.g. `&hello`) and `&mcp` are paired with their literal `&cmd` header and body from `turns.raw`.
+- **GitHub Pages typography:** Added `font-family: inherit` for form/button elements in `docs/index.html` so docs sidebar links and buttons render crisply in Inter instead of system Arial.
+
 ## [1.6.1] - 2026-12-16
 
 ### Added

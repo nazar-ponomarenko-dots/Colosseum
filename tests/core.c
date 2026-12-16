@@ -3327,7 +3327,8 @@ typedef struct {
     int port;
     volatile gint stop;
     volatile gint reqs;
-    const char *content; // assistant text (JSON-escaped) returned for every request
+    const char *content;        // assistant text (JSON-escaped) returned on first request
+    const char *second_content; // optional assistant text returned on request >= 2
     char last_body[65536];
     GThread *thread;
 } MockLlm;
@@ -3359,11 +3360,12 @@ static gpointer mock_llm_thread(gpointer data) {
         buf[used] = '\0';
         const char *body = strstr(buf, "\r\n\r\n");
         snprintf(m->last_body, sizeof m->last_body, "%s", body ? body + 4 : buf);
-        g_atomic_int_inc(&m->reqs);
+        int req_n = g_atomic_int_add(&m->reqs, 1) + 1;
+        const char *reply_txt = (req_n >= 2 && m->second_content) ? m->second_content : m->content;
         g_autofree char *sse = g_strdup_printf(
             "data: {\"choices\":[{\"delta\":{\"content\":\"%s\"},\"finish_reason\":\"stop\"}]}\n\n"
             "data: [DONE]\n\n",
-            m->content);
+            reply_txt);
         g_autofree char *resp = g_strdup_printf(
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: %zu\r\n"
             "Connection: close\r\n\r\n%s",
@@ -3556,7 +3558,9 @@ static void modes_chat_personas_vision_test(void) {
     g_ptr_array_unref(imgs);
 
     // Watcher: first tick keeps state and stays silent, second tick fires (state persists).
-    g_autofree char *pack_path = g_build_filename(tmp, "colosseum", "packs", "tester.lua", NULL);
+    // Personas now install into <config>/colosseum/personas/ cleanly separated from packs/.
+    g_autofree char *pack_path = g_build_filename(tmp, "colosseum", "personas", "tester.lua", NULL);
+    g_assert_true(g_file_test(pack_path, G_FILE_TEST_IS_REGULAR));
     g_autofree char *w1 = lua_pack_run_watcher(pack_path, "tester", tmp, NULL);
     g_assert_null(w1);
     g_autofree char *w2 = lua_pack_run_watcher(pack_path, "tester", tmp, NULL);
@@ -3687,6 +3691,197 @@ static void headless_auth_profile_events_test(void) {
         g_unsetenv("XDG_CONFIG_HOME");
     }
 }
+static void v162_personas_activity_compact_builder_test(void) {
+    g_autofree char *tmp = g_dir_make_tmp("colo-v162-XXXXXX", NULL);
+    const char *old_xdg = g_getenv("XDG_CONFIG_HOME");
+    g_autofree char *saved_xdg = old_xdg ? g_strdup(old_xdg) : NULL;
+    g_setenv("XDG_CONFIG_HOME", tmp, TRUE);
+
+    // 1. Custom & MCP tool call pairing in session_activity().
+    Session s;
+    g_assert_true(session_open(&s, tmp, ":memory:"));
+    session_note(&s, "Greet Steve and call MCP");
+    const char *raw_turn =
+        "&hello Steve\n"
+        "&mcp demo.search\n"
+        "{\"query\": \"colosseum\"}\n"
+        "&end\n";
+    ProtocolProfile *act_prof = profile_new_default();
+    profile_add_pack_command(act_prof, "demo", "hello", "&hello <name>", "Greet", true, false,
+                             CMD_HANDLER_EVENT, "ok", 10, true);
+    Batch *ab = protocol_parse_with_profile(raw_turn, strlen(raw_turn), COMPLETE, act_prof);
+    g_autoptr(GPtrArray) tevs = g_ptr_array_new_with_free_func(tool_event_free);
+    ToolEvent *t1 = g_new0(ToolEvent, 1);
+    t1->kind = g_strdup("out");
+    t1->body = g_strdup("hello\nHello, Steve!");
+    g_ptr_array_add(tevs, t1);
+    ToolEvent *t2 = g_new0(ToolEvent, 1);
+    t2->kind = g_strdup("out");
+    t2->body = g_strdup("mcp demo.search\n{\"hits\":3}");
+    g_ptr_array_add(tevs, t2);
+    bool acc = false;
+    g_assert_true(session_commit_agent_turn(&s, raw_turn, ab, COMPLETE, NULL, tevs, 10000, &acc));
+    batch_free(ab);
+    profile_free(act_prof);
+    g_autoptr(GPtrArray) act = session_activity(&s, s.last_turn);
+    g_assert_cmpuint(act->len, ==, 4);
+    const Event *e0 = act->pdata[0];
+    const Event *e1 = act->pdata[1];
+    const Event *e2 = act->pdata[2];
+    const Event *e3 = act->pdata[3];
+    g_assert_cmpstr(e0->kind, ==, "command");
+    g_assert_cmpstr(e0->body, ==, "&hello Steve");
+    g_assert_cmpstr(e1->kind, ==, "out");
+    g_assert_cmpstr(e2->kind, ==, "command");
+    g_assert_nonnull(strstr(e2->body, "&mcp demo.search"));
+    g_assert_nonnull(strstr(e2->body, "\"query\": \"colosseum\""));
+    g_assert_cmpstr(e3->kind, ==, "out");
+
+    // 2. Separated Packs & Personas + forced pack enable/disable (built-in & custom) + skills.
+    ProtocolProfile *prof = profile_new_default();
+    char err[256] = {0};
+    const char *pack_a =
+        "return { name = 'helper-pack', description = 'Helper', enabled = false,\n"
+        "  commands = { greet = { signature = '&greet <who>', description = 'Greet',\n"
+        "    header = true, run = function(ctx) return colo.ok('hi ' .. ctx.arg) end } } }\n";
+    const char *pack_b =
+        "return { name = 'extra-pack', description = 'Extra', enabled = true,\n"
+        "  commands = { pingx = { signature = '&pingx', description = 'Ping',\n"
+        "    run = function(ctx) return colo.ok('pong') end } } }\n";
+    const char *persona_lua =
+        "return {\n"
+        "  name = 'auditor', persona = true, description = 'Security auditor',\n"
+        "  agent_name = 'Sentinel', role = 'a security auditor',\n"
+        "  system_prompt = 'Audit carefully.',\n"
+        "  enable_packs = { 'fs', 'helper-pack' },\n"
+        "  disable_packs = { 'exec', 'extra-pack' },\n"
+        "  skills = { ['audit-rule'] = { summary = 'Audit checklist', body = 'Check bounds.' } }\n"
+        "}\n";
+    g_autofree char *n1 = NULL;
+    g_autofree char *n2 = NULL;
+    g_autofree char *n3 = NULL;
+    g_assert_true(profile_install_pack_content(prof, "helper-pack.lua", pack_a, NULL, &n1, err, sizeof err));
+    g_assert_true(profile_install_pack_content(prof, "extra-pack.lua", pack_b, NULL, &n2, err, sizeof err));
+    g_assert_true(profile_install_persona_content(prof, "auditor.lua", persona_lua, NULL, &n3, err, sizeof err));
+    g_assert_cmpstr(n1, ==, "helper-pack");
+    g_assert_cmpstr(n2, ==, "extra-pack");
+    g_assert_cmpstr(n3, ==, "auditor");
+
+    // Verify separate folders on disk.
+    g_autofree char *p_pack = g_build_filename(tmp, "colosseum", "packs", "helper-pack.lua", NULL);
+    g_autofree char *p_pers = g_build_filename(tmp, "colosseum", "personas", "auditor.lua", NULL);
+    g_assert_true(g_file_test(p_pack, G_FILE_TEST_IS_REGULAR));
+    g_assert_true(g_file_test(p_pers, G_FILE_TEST_IS_REGULAR));
+
+    // Before activating auditor, persona skill is NOT exposed.
+    g_assert_null(profile_find_addon_skill(prof, "audit-rule"));
+
+    // Activate auditor: forced packs apply to both built-in & custom packs, unlisted packs stay toggleable!
+    g_assert_true(profile_set_mode(prof, "auditor"));
+    g_assert_cmpstr(prof->agent_name, ==, "Sentinel");
+    g_assert_cmpint(profile_pack_forced_state(prof, "fs"), ==, 1);
+    g_assert_cmpint(profile_pack_forced_state(prof, "helper-pack"), ==, 1);
+    g_assert_cmpint(profile_pack_forced_state(prof, "exec"), ==, -1);
+    g_assert_cmpint(profile_pack_forced_state(prof, "extra-pack"), ==, -1);
+    g_assert_cmpint(profile_pack_forced_state(prof, "web"), ==, 0);
+    g_assert_true(profile_find_pack(prof, "helper-pack")->enabled);
+    g_assert_false(profile_find_pack(prof, "extra-pack")->enabled);
+    g_assert_true(profile_find_pack(prof, "fs")->enabled);
+    g_assert_false(profile_find_pack(prof, "exec")->enabled);
+    g_assert_nonnull(profile_find_addon_skill(prof, "audit-rule"));
+
+    // 3. Server API: separated /api/personas & /api/packs, forced toggle 403 vs non-forced 200,
+    //    /compact zero deadlock, /api/packs/validate, and sandboxed /api/packs/ai-build!
+    MockLlm llm;
+    mock_llm_start(
+        &llm,
+        "&set_draft demo.lua\\n"
+        "return {\\n"
+        "  name = 'demo',\\n"
+        "  description = 'Demo AI pack',\\n"
+        "  commands = {\\n"
+        "    hi = { signature = '&hi', description = 'Say hi', run = function(ctx) return colo.ok('yo') end }\\n"
+        "  }\\n"
+        "}\\n"
+        "&end\\n");
+    llm.second_content = "&final\\nBuilt demo pack with &hi.\\n&end\\n";
+    ColoConfig *cfg = mock_llm_config(&llm);
+    ColoServerConfig opts = {.host = "127.0.0.1", .port = 0, .api_only = true};
+    ColoServer *srv = colo_server_new(&s, cfg, prof, &opts, err, sizeof err);
+    g_assert_nonnull(srv);
+    g_assert_true(colo_server_start_async(srv));
+    int port = colo_server_port(srv);
+
+    g_autofree char *r = NULL;
+    g_autofree char *u_packs = g_strdup_printf("http://127.0.0.1:%d/api/packs", port);
+    g_assert_cmpint(test_http_call("GET", u_packs, NULL, NULL, &r), ==, 200);
+    g_assert_nonnull(strstr(r, "\"helper-pack\""));
+    g_assert_nonnull(strstr(r, "\"forced\":\"on\""));
+    g_assert_nonnull(strstr(r, "\"forced\":\"off\""));
+    g_clear_pointer(&r, g_free);
+
+    g_autofree char *u_pers = g_strdup_printf("http://127.0.0.1:%d/api/personas", port);
+    g_assert_cmpint(test_http_call("GET", u_pers, NULL, NULL, &r), ==, 200);
+    g_assert_nonnull(strstr(r, "\"auditor\""));
+    g_assert_nonnull(strstr(r, "\"force_enable_packs\":\"fs,helper-pack\""));
+    g_clear_pointer(&r, g_free);
+
+    // Forced pack cannot be toggled (403); non-forced pack CAN be toggled (200)!
+    g_autofree char *u_exec = g_strdup_printf("http://127.0.0.1:%d/api/packs/exec", port);
+    g_assert_cmpint(test_http_call("PATCH", u_exec, "{\"enabled\":true}", NULL, &r), ==, 403);
+    g_clear_pointer(&r, g_free);
+    g_autofree char *u_web = g_strdup_printf("http://127.0.0.1:%d/api/packs/web", port);
+    g_assert_cmpint(test_http_call("PATCH", u_web, "{\"enabled\":false}", NULL, &r), ==, 200);
+    g_clear_pointer(&r, g_free);
+
+    // Compact must complete cleanly without deadlocking srv->lock!
+    g_autofree char *u_compact =
+        g_strdup_printf("http://127.0.0.1:%d/api/sessions/%d/compact", port, s.id);
+    g_assert_cmpint(test_http_call("POST", u_compact, "{}", NULL, &r), ==, 200);
+    g_assert_nonnull(strstr(r, "\"ok\":true"));
+    g_clear_pointer(&r, g_free);
+
+    // Validate endpoint checks valid and invalid Lua syntax.
+    g_autofree char *u_val = g_strdup_printf("http://127.0.0.1:%d/api/packs/validate", port);
+    g_assert_cmpint(test_http_call("POST", u_val,
+                                   "{\"filename\":\"bad.lua\",\"content\":\"return { broken = \"}",
+                                   NULL, &r),
+                    ==, 200);
+    g_assert_nonnull(strstr(r, "\"valid\":false"));
+    g_clear_pointer(&r, g_free);
+
+    // AI Pack Builder runs scoped agent with &set_draft + validation and returns valid draft!
+    g_atomic_int_set(&llm.reqs, 0);
+    g_autofree char *u_ai = g_strdup_printf("http://127.0.0.1:%d/api/packs/ai-build", port);
+    g_assert_cmpint(test_http_call("POST", u_ai,
+                                   "{\"prompt\":\"Make a demo Lua pack\",\"kind\":\"pack\",\"format\":\"lua\"}",
+                                   NULL, &r),
+                    ==, 200);
+    g_assert_nonnull(strstr(r, "\"ok\":true"));
+    g_assert_nonnull(strstr(r, "\"valid\":true"));
+    g_assert_nonnull(strstr(r, "\"pack_name\":\"demo\""));
+    g_assert_nonnull(strstr(r, "\"hi\""));
+    g_clear_pointer(&r, g_free);
+
+    // Delete persona via /api/personas/:name cleanly restores agent-coding.
+    g_autofree char *u_del_p = g_strdup_printf("http://127.0.0.1:%d/api/personas/auditor", port);
+    g_assert_cmpint(test_http_call("DELETE", u_del_p, NULL, NULL, &r), ==, 200);
+    g_assert_nonnull(strstr(r, "\"agent-coding\""));
+    g_assert_false(g_file_test(p_pers, G_FILE_TEST_EXISTS));
+    g_clear_pointer(&r, g_free);
+
+    colo_server_free(srv);
+    profile_free(prof);
+    config_free(cfg);
+    session_close(&s);
+    mock_llm_stop(&llm);
+    if (saved_xdg) {
+        g_setenv("XDG_CONFIG_HOME", saved_xdg, TRUE);
+    } else {
+        g_unsetenv("XDG_CONFIG_HOME");
+    }
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -3732,5 +3927,7 @@ int main(int argc, char **argv) {
     g_test_add_func("/agent/say-vs-final", say_vs_final_test);
     g_test_add_func("/profile/modes-chat-personas-vision", modes_chat_personas_vision_test);
     g_test_add_func("/server/headless-auth-profile-events", headless_auth_profile_events_test);
+    g_test_add_func("/v162/personas-activity-compact-builder",
+                    v162_personas_activity_compact_builder_test);
     return g_test_run();
 }

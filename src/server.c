@@ -6,6 +6,7 @@
 #include "updater.h"
 #include "web_assets.h"
 #include <errno.h>
+#include <glib/gstdio.h>
 #include <json-glib/json-glib.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,7 +39,7 @@ typedef int srv_sock_t;
 #endif
 
 #ifndef COLOSSEUM_VERSION
-#define COLOSSEUM_VERSION "1.5.0"
+#define COLOSSEUM_VERSION "1.6.2"
 #endif
 
 #define MAX_HTTP_HEADER (64 * 1024)
@@ -395,10 +396,70 @@ static int cmp_str_ci_srv(gconstpointer a, gconstpointer b) {
     return g_ascii_strcasecmp(*(const char *const *)a, *(const char *const *)b);
 }
 
+static void json_add_pack_skills_and_cmds(JsonBuilder *b, const ProtocolProfile *prof,
+                                          const PackInfo *pk) {
+    json_builder_set_member_name(b, "skills");
+    json_builder_begin_array(b);
+    for (guint j = 0; prof->addon_skills && j < prof->addon_skills->len; j++) {
+        const AddonSkill *sk = prof->addon_skills->pdata[j];
+        if (sk->pack_name && g_ascii_strcasecmp(sk->pack_name, pk->name) == 0) {
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "name");
+            json_builder_add_string_value(b, sk->name);
+            json_builder_set_member_name(b, "summary");
+            json_builder_add_string_value(b, sk->summary ? sk->summary : "");
+            json_builder_end_object(b);
+        }
+    }
+    json_builder_end_array(b);
+    json_builder_set_member_name(b, "commands");
+    json_builder_begin_array(b);
+    for (guint j = 0; prof->commands && j < prof->commands->len; j++) {
+        const CommandSpec *c = prof->commands->pdata[j];
+        bool match = pk->builtin
+                         ? (!c->custom && (c->pack & pk->builtin_bit) != 0)
+                         : (c->custom && c->pack_name &&
+                            g_ascii_strcasecmp(c->pack_name, pk->name) == 0);
+        if (!match) {
+            continue;
+        }
+        bool subagent_only = (!c->custom && g_str_equal(c->name, "report"));
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "name");
+        json_builder_add_string_value(b, c->name);
+        json_builder_set_member_name(b, "signature");
+        json_builder_add_string_value(b, c->signature ? c->signature : "");
+        json_builder_set_member_name(b, "description");
+        json_builder_add_string_value(b, c->description ? c->description : "");
+        json_builder_set_member_name(b, "enabled");
+        json_builder_add_boolean_value(b, subagent_only ? pk->enabled : c->enabled);
+        json_builder_set_member_name(b, "subagent_only");
+        json_builder_add_boolean_value(b, subagent_only);
+        json_builder_set_member_name(b, "takes_header");
+        json_builder_add_boolean_value(b, c->takes_header);
+        json_builder_set_member_name(b, "takes_body");
+        json_builder_add_boolean_value(b, c->takes_body);
+        json_builder_set_member_name(b, "custom");
+        json_builder_add_boolean_value(b, c->custom);
+        json_builder_set_member_name(b, "handler");
+        json_builder_add_string_value(b, profile_handler_name(c->handler_kind));
+        json_builder_set_member_name(b, "target");
+        json_builder_add_string_value(b, c->handler_target ? c->handler_target : "");
+        json_builder_set_member_name(b, "timeout");
+        json_builder_add_int_value(b, c->timeout_sec > 0 ? c->timeout_sec : 30);
+        json_builder_end_object(b);
+    }
+    json_builder_end_array(b);
+}
+
 static void json_add_packs_array(JsonBuilder *b, const ProtocolProfile *prof) {
     json_builder_begin_array(b);
     for (guint i = 0; prof && prof->packs && i < prof->packs->len; i++) {
         const PackInfo *pk = prof->packs->pdata[i];
+        if (!pk->builtin && pk->is_persona) {
+            continue;
+        }
+        int forced = profile_pack_forced_state(prof, pk->name);
         json_builder_begin_object(b);
         json_builder_set_member_name(b, "name");
         json_builder_add_string_value(b, pk->name);
@@ -410,84 +471,73 @@ static void json_add_packs_array(JsonBuilder *b, const ProtocolProfile *prof) {
         json_builder_add_boolean_value(b, pk->builtin);
         json_builder_set_member_name(b, "enabled");
         json_builder_add_boolean_value(b, pk->enabled);
+        json_builder_set_member_name(b, "forced");
+        json_builder_add_string_value(b, forced > 0 ? "on" : (forced < 0 ? "off" : ""));
         json_builder_set_member_name(b, "source_path");
         json_builder_add_string_value(b, pk->source_path ? pk->source_path : "");
         json_builder_set_member_name(b, "is_persona");
-        json_builder_add_boolean_value(b, pk->is_persona);
-        if (pk->is_persona) {
-            json_builder_set_member_name(b, "agent_name");
-            json_builder_add_string_value(b, pk->agent_name ? pk->agent_name : "");
-            json_builder_set_member_name(b, "role_description");
-            json_builder_add_string_value(b, pk->role_description ? pk->role_description : "");
-            json_builder_set_member_name(b, "system_prompt");
-            json_builder_add_string_value(b, pk->system_prompt ? pk->system_prompt : "");
-            json_builder_set_member_name(b, "replace_system_prompt");
-            json_builder_add_boolean_value(b, pk->replace_system_prompt);
-            json_builder_set_member_name(b, "preset_packs");
-            json_builder_add_string_value(b, pk->preset_packs ? pk->preset_packs : "");
-            json_builder_set_member_name(b, "preset_enable");
-            json_builder_add_string_value(b, pk->preset_enable ? pk->preset_enable : "");
-            json_builder_set_member_name(b, "preset_disable");
-            json_builder_add_string_value(b, pk->preset_disable ? pk->preset_disable : "");
-        }
+        json_builder_add_boolean_value(b, FALSE);
         json_builder_set_member_name(b, "wake_interval_sec");
         json_builder_add_int_value(b, pk->wake_interval_sec);
         json_builder_set_member_name(b, "has_watcher");
         json_builder_add_boolean_value(b, pk->has_watcher);
         json_builder_set_member_name(b, "watch_interval_sec");
         json_builder_add_int_value(b, pk->watch_interval_sec);
-        json_builder_set_member_name(b, "skills");
-        json_builder_begin_array(b);
-        for (guint j = 0; prof->addon_skills && j < prof->addon_skills->len; j++) {
-            const AddonSkill *sk = prof->addon_skills->pdata[j];
-            if (sk->pack_name && g_ascii_strcasecmp(sk->pack_name, pk->name) == 0) {
-                json_builder_begin_object(b);
-                json_builder_set_member_name(b, "name");
-                json_builder_add_string_value(b, sk->name);
-                json_builder_set_member_name(b, "summary");
-                json_builder_add_string_value(b, sk->summary ? sk->summary : "");
-                json_builder_end_object(b);
-            }
+        json_add_pack_skills_and_cmds(b, prof, pk);
+        json_builder_end_object(b);
+    }
+    json_builder_end_array(b);
+}
+
+static void json_add_personas_array(JsonBuilder *b, const ProtocolProfile *prof) {
+    json_builder_begin_array(b);
+    for (guint i = 0; prof && prof->packs && i < prof->packs->len; i++) {
+        const PackInfo *pk = prof->packs->pdata[i];
+        if (pk->builtin || !pk->is_persona) {
+            continue;
         }
-        json_builder_end_array(b);
-        json_builder_set_member_name(b, "commands");
-        json_builder_begin_array(b);
-        for (guint j = 0; prof->commands && j < prof->commands->len; j++) {
-            const CommandSpec *c = prof->commands->pdata[j];
-            bool match = pk->builtin
-                             ? (!c->custom && (c->pack & pk->builtin_bit) != 0)
-                             : (c->custom && c->pack_name &&
-                                g_ascii_strcasecmp(c->pack_name, pk->name) == 0);
-            if (!match) {
-                continue;
-            }
-            bool subagent_only = (!c->custom && g_str_equal(c->name, "report"));
-            json_builder_begin_object(b);
-            json_builder_set_member_name(b, "name");
-            json_builder_add_string_value(b, c->name);
-            json_builder_set_member_name(b, "signature");
-            json_builder_add_string_value(b, c->signature ? c->signature : "");
-            json_builder_set_member_name(b, "description");
-            json_builder_add_string_value(b, c->description ? c->description : "");
-            json_builder_set_member_name(b, "enabled");
-            json_builder_add_boolean_value(b, subagent_only ? pk->enabled : c->enabled);
-            json_builder_set_member_name(b, "subagent_only");
-            json_builder_add_boolean_value(b, subagent_only);
-            json_builder_set_member_name(b, "takes_header");
-            json_builder_add_boolean_value(b, c->takes_header);
-            json_builder_set_member_name(b, "takes_body");
-            json_builder_add_boolean_value(b, c->takes_body);
-            json_builder_set_member_name(b, "custom");
-            json_builder_add_boolean_value(b, c->custom);
-            json_builder_set_member_name(b, "handler");
-            json_builder_add_string_value(b, profile_handler_name(c->handler_kind));
-            json_builder_set_member_name(b, "target");
-            json_builder_add_string_value(b, c->handler_target ? c->handler_target : "");
-            json_builder_set_member_name(b, "timeout");
-            json_builder_add_int_value(b, c->timeout_sec > 0 ? c->timeout_sec : 30);
-            json_builder_end_object(b);
-        }
-        json_builder_end_array(b);
+        bool is_active =
+            prof->active_mode && g_ascii_strcasecmp(prof->active_mode, pk->name) == 0;
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "name");
+        json_builder_add_string_value(b, pk->name);
+        json_builder_set_member_name(b, "description");
+        json_builder_add_string_value(b, pk->description ? pk->description : "");
+        json_builder_set_member_name(b, "instructions");
+        json_builder_add_string_value(b, pk->instructions ? pk->instructions : "");
+        json_builder_set_member_name(b, "enabled");
+        json_builder_add_boolean_value(b, pk->enabled);
+        json_builder_set_member_name(b, "active");
+        json_builder_add_boolean_value(b, is_active);
+        json_builder_set_member_name(b, "is_persona");
+        json_builder_add_boolean_value(b, TRUE);
+        json_builder_set_member_name(b, "source_path");
+        json_builder_add_string_value(b, pk->source_path ? pk->source_path : "");
+        json_builder_set_member_name(b, "agent_name");
+        json_builder_add_string_value(b, pk->agent_name ? pk->agent_name : "");
+        json_builder_set_member_name(b, "role_description");
+        json_builder_add_string_value(b, pk->role_description ? pk->role_description : "");
+        json_builder_set_member_name(b, "system_prompt");
+        json_builder_add_string_value(b, pk->system_prompt ? pk->system_prompt : "");
+        json_builder_set_member_name(b, "replace_system_prompt");
+        json_builder_add_boolean_value(b, pk->replace_system_prompt);
+        json_builder_set_member_name(b, "preset_packs");
+        json_builder_add_string_value(b, pk->preset_packs ? pk->preset_packs : "");
+        json_builder_set_member_name(b, "force_enable_packs");
+        json_builder_add_string_value(b, pk->force_enable_packs ? pk->force_enable_packs : "");
+        json_builder_set_member_name(b, "force_disable_packs");
+        json_builder_add_string_value(b, pk->force_disable_packs ? pk->force_disable_packs : "");
+        json_builder_set_member_name(b, "preset_enable");
+        json_builder_add_string_value(b, pk->preset_enable ? pk->preset_enable : "");
+        json_builder_set_member_name(b, "preset_disable");
+        json_builder_add_string_value(b, pk->preset_disable ? pk->preset_disable : "");
+        json_builder_set_member_name(b, "wake_interval_sec");
+        json_builder_add_int_value(b, pk->wake_interval_sec);
+        json_builder_set_member_name(b, "has_watcher");
+        json_builder_add_boolean_value(b, pk->has_watcher);
+        json_builder_set_member_name(b, "watch_interval_sec");
+        json_builder_add_int_value(b, pk->watch_interval_sec);
+        json_add_pack_skills_and_cmds(b, prof, pk);
         json_builder_end_object(b);
     }
     json_builder_end_array(b);
@@ -531,25 +581,7 @@ static void json_add_profile_obj(JsonBuilder *b, const ProtocolProfile *prof) {
                         ? "required"
                         : (prof->thoughts == THOUGHTS_OPTIONAL ? "optional" : "off")));
     json_builder_set_member_name(b, "personas");
-    json_builder_begin_array(b);
-    for (guint i = 0; prof && prof->packs && i < prof->packs->len; i++) {
-        const PackInfo *pk = prof->packs->pdata[i];
-        if (!pk->builtin && pk->is_persona) {
-            json_builder_begin_object(b);
-            json_builder_set_member_name(b, "name");
-            json_builder_add_string_value(b, pk->name);
-            json_builder_set_member_name(b, "description");
-            json_builder_add_string_value(b, pk->description ? pk->description : "");
-            json_builder_set_member_name(b, "agent_name");
-            json_builder_add_string_value(b, pk->agent_name ? pk->agent_name : "");
-            json_builder_set_member_name(b, "has_watcher");
-            json_builder_add_boolean_value(b, pk->has_watcher);
-            json_builder_set_member_name(b, "wake_interval_sec");
-            json_builder_add_int_value(b, pk->wake_interval_sec);
-            json_builder_end_object(b);
-        }
-    }
-    json_builder_end_array(b);
+    json_add_personas_array(b, prof);
     json_builder_end_object(b);
 }
 
@@ -805,13 +837,28 @@ static gpointer run_turn_thread(gpointer data) {
         out = agent_run_user(srv->agent, job->prompt, &cb);
     }
 
-    // Optional auto-title on first prompt if untitled.
-    if (!job->is_ask_resume && out == AGENT_DONE && srv->cfg->auto_title &&
+    // Optional auto-title on first completed/ask turn if session is still untitled.
+    g_autofree char *generated_title = NULL;
+    if ((out == AGENT_DONE || out == AGENT_WAITING_ASK) && srv->cfg->auto_title &&
         !session_has_custom_title(srv->session, srv->session->id)) {
-        g_autofree char *title =
-            agent_generate_title(srv->cfg, job->prompt, &srv->agent->cancel);
-        if (title && *title) {
-            session_rename(srv->session, title);
+        g_autofree char *first_prompt = NULL;
+        const char *title_src = job->prompt;
+        if (job->is_ask_resume) {
+            g_autoptr(GPtrArray) evs = session_events(srv->session, 32);
+            for (guint i = 0; evs && i < evs->len; i++) {
+                const Event *e = evs->pdata[i];
+                if (g_str_equal(e->kind, "user") && e->body && *e->body) {
+                    first_prompt = g_strdup(e->body);
+                    title_src = first_prompt;
+                    break;
+                }
+            }
+        }
+        if (title_src && *title_src) {
+            generated_title = agent_generate_title(srv->cfg, title_src, &srv->agent->cancel);
+            if (generated_title && *generated_title) {
+                session_rename(srv->session, generated_title);
+            }
         }
     }
 
@@ -842,6 +889,10 @@ static gpointer run_turn_thread(gpointer data) {
     json_builder_add_string_value(b, outcome_str);
     json_builder_set_member_name(b, "say");
     json_builder_add_string_value(b, say ? say : "");
+    if (generated_title && *generated_title) {
+        json_builder_set_member_name(b, "title");
+        json_builder_add_string_value(b, generated_title);
+    }
     if (out == AGENT_ERROR && srv->agent->last_error) {
         json_builder_set_member_name(b, "error");
         json_builder_add_string_value(b, srv->agent->last_error);
@@ -1007,6 +1058,8 @@ static const char *status_text(int code) {
         return "Bad Request";
     case 401:
         return "Unauthorized";
+    case 403:
+        return "Forbidden";
     case 404:
         return "Not Found";
     case 405:
@@ -1744,6 +1797,536 @@ static void handle_api_run(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
     send_json(srv, fd, out == AGENT_ERROR ? 500 : 200, js);
 }
 
+typedef struct {
+    bool as_persona;
+    bool prefer_ini;
+    char *filename;
+    char *code;
+    bool has_draft;
+    bool valid;
+    char *validation_error;
+    char *pack_name;
+    bool detected_persona;
+    GPtrArray *commands; // char*
+    GPtrArray *skills;   // char*
+    char *installed_summary;
+} PackBuilderCtx;
+
+static void pack_builder_validate_draft(PackBuilderCtx *ctx, const char *filename,
+                                        const char *code) {
+    // Duplicate inputs BEFORE freeing existing fields in case caller passed ctx->filename/code.
+    const char *raw_fn = (filename && *filename) ? filename
+                                                 : (ctx->as_persona
+                                                        ? (ctx->prefer_ini ? "persona.ini"
+                                                                           : "persona.lua")
+                                                        : (ctx->prefer_ini ? "addon.ini"
+                                                                           : "addon.lua"));
+    g_autofree char *base = g_path_get_basename(raw_fn);
+    if (!g_str_has_suffix(base, ".lua") && !g_str_has_suffix(base, ".ini")) {
+        char *with_ext = g_strconcat(base, ctx->prefer_ini ? ".ini" : ".lua", NULL);
+        g_free(base);
+        base = with_ext;
+    }
+    char *new_filename = g_strdup(base);
+    char *new_code = g_strdup(code ? code : "");
+
+    g_free(ctx->filename);
+    g_free(ctx->code);
+    g_free(ctx->validation_error);
+    g_free(ctx->pack_name);
+    ctx->filename = new_filename;
+    ctx->code = new_code;
+    ctx->validation_error = NULL;
+    ctx->pack_name = NULL;
+    ctx->valid = false;
+    ctx->detected_persona = ctx->as_persona;
+    g_ptr_array_set_size(ctx->commands, 0);
+    g_ptr_array_set_size(ctx->skills, 0);
+    ctx->has_draft = ctx->code && *ctx->code;
+
+    if (!ctx->has_draft) {
+        ctx->validation_error = g_strdup("draft body is empty");
+        return;
+    }
+
+    g_autofree char *tmp_dir = g_dir_make_tmp("colo-aibuild-check-XXXXXX", NULL);
+    if (!tmp_dir) {
+        ctx->validation_error = g_strdup("failed to allocate temp validation directory");
+        return;
+    }
+    g_autofree char *check_dir =
+        ctx->as_persona ? g_build_filename(tmp_dir, "personas", NULL) : g_strdup(tmp_dir);
+    if (ctx->as_persona && check_dir) {
+        g_mkdir_with_parents(check_dir, 0700);
+    }
+    g_autofree char *tmp_file = g_build_filename(check_dir, ctx->filename, NULL);
+    g_autoptr(GError) gerr = NULL;
+    if (!g_file_set_contents(tmp_file, ctx->code, -1, &gerr)) {
+        ctx->validation_error = g_strdup(gerr ? gerr->message : "failed to write temp draft");
+        if (ctx->as_persona) {
+            g_rmdir(check_dir);
+        }
+        g_rmdir(tmp_dir);
+        return;
+    }
+
+    ProtocolProfile *probe = profile_new_default();
+    guint before_n = probe->packs->len;
+    char verr[512] = {0};
+    bool ok = profile_load_pack_file(probe, tmp_file, verr, sizeof verr);
+    if (ok && probe->packs->len > before_n) {
+        PackInfo *added = probe->packs->pdata[probe->packs->len - 1];
+        if (ctx->as_persona && !added->is_persona) {
+            ctx->valid = false;
+            ctx->validation_error =
+                g_strdup("Persona manifest must set persona = true (not false)");
+        } else {
+            ctx->valid = true;
+            ctx->pack_name = g_strdup(added->name ? added->name : "");
+            ctx->detected_persona = added->is_persona;
+            for (guint i = 0; probe->commands && i < probe->commands->len; i++) {
+                const CommandSpec *c = probe->commands->pdata[i];
+                if (c->custom && c->pack_name &&
+                    g_ascii_strcasecmp(c->pack_name, added->name) == 0) {
+                    g_ptr_array_add(ctx->commands, g_strdup(c->name));
+                }
+            }
+            for (guint i = 0; probe->addon_skills && i < probe->addon_skills->len; i++) {
+                const AddonSkill *sk = probe->addon_skills->pdata[i];
+                if (sk->pack_name && g_ascii_strcasecmp(sk->pack_name, added->name) == 0) {
+                    g_ptr_array_add(ctx->skills, g_strdup(sk->name));
+                }
+            }
+        }
+    } else {
+        ctx->valid = false;
+        ctx->validation_error = g_strdup(verr[0] ? verr : "validation failed");
+    }
+
+    profile_free(probe);
+    g_unlink(tmp_file);
+    if (ctx->as_persona) {
+        g_rmdir(check_dir);
+    }
+    g_rmdir(tmp_dir);
+}
+
+static char *pack_builder_tool_hook(const CommandSpec *spec, const char *argument, const char *body,
+                                    const char **kind, void *userdata) {
+    PackBuilderCtx *ctx = userdata;
+    if (!spec || !spec->name) {
+        *kind = "err";
+        return g_strdup("unknown tool");
+    }
+    if (g_str_equal(spec->name, "list_installed")) {
+        *kind = "out";
+        return g_strdup(ctx->installed_summary && *ctx->installed_summary
+                            ? ctx->installed_summary
+                            : "No installed packs.");
+    }
+    if (g_str_equal(spec->name, "get_draft")) {
+        *kind = "out";
+        if (!ctx->code || !*ctx->code) {
+            return g_strdup_printf("Draft is currently empty (filename: %s).",
+                                   ctx->filename ? ctx->filename : "addon.lua");
+        }
+        return g_strdup_printf("Filename: %s\nValid: %s\n\n%s",
+                               ctx->filename ? ctx->filename : "addon.lua",
+                               ctx->valid ? "yes" : "no", ctx->code);
+    }
+    if (g_str_equal(spec->name, "set_draft")) {
+        g_autofree char *fn = g_strstrip(g_strdup(argument ? argument : ""));
+        pack_builder_validate_draft(ctx, *fn ? fn : ctx->filename, body ? body : "");
+        if (ctx->valid) {
+            *kind = "out";
+            GString *out = g_string_new(NULL);
+            g_string_append_printf(out, "valid: file=%s name=%s kind=%s",
+                                   ctx->filename ? ctx->filename : "",
+                                   ctx->pack_name ? ctx->pack_name : "",
+                                   ctx->detected_persona ? "persona" : "pack");
+            if (ctx->commands->len > 0) {
+                g_string_append(out, " commands=[");
+                for (guint i = 0; i < ctx->commands->len; i++) {
+                    g_string_append_printf(out, "%s%s", i ? "," : "",
+                                           (const char *)ctx->commands->pdata[i]);
+                }
+                g_string_append_c(out, ']');
+            }
+            if (ctx->skills->len > 0) {
+                g_string_append(out, " skills=[");
+                for (guint i = 0; i < ctx->skills->len; i++) {
+                    g_string_append_printf(out, "%s%s", i ? "," : "",
+                                           (const char *)ctx->skills->pdata[i]);
+                }
+                g_string_append_c(out, ']');
+            }
+            return g_string_free(out, false);
+        }
+        *kind = "err";
+        return g_strdup_printf("validation error: %s",
+                               ctx->validation_error ? ctx->validation_error : "invalid addon");
+    }
+    *kind = "err";
+    return g_strdup_printf("unsupported builder tool: %s", spec->name);
+}
+
+static char *extract_fenced_code_fallback(const char *text, bool prefer_ini) {
+    if (!text || !*text) {
+        return NULL;
+    }
+    const char *p = strstr(text, "```");
+    while (p) {
+        p += 3;
+        const char *nl = strchr(p, '\n');
+        if (!nl) {
+            break;
+        }
+        g_autofree char *lang = g_strstrip(g_strndup(p, (size_t)(nl - p)));
+        const char *end = strstr(nl + 1, "\n```");
+        if (!end) {
+            end = strstr(nl + 1, "```");
+        }
+        if (end && end > nl + 1) {
+            bool match = !*lang || g_ascii_strcasecmp(lang, prefer_ini ? "ini" : "lua") == 0 ||
+                         g_ascii_strcasecmp(lang, "lua") == 0 ||
+                         g_ascii_strcasecmp(lang, "ini") == 0;
+            if (match) {
+                return g_strndup(nl + 1, (size_t)(end - (nl + 1)));
+            }
+        }
+        p = end ? strstr(end + 3, "```") : NULL;
+    }
+    return NULL;
+}
+
+static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
+    JsonParser *parser = NULL;
+    JsonObject *obj = parse_json_obj(req->body, req->body_len, &parser);
+    if (!obj) {
+        send_json_error(srv, fd, 400, "Invalid JSON body");
+        return;
+    }
+    const char *user_prompt = jstr(obj, "prompt");
+    if (!user_prompt || !*user_prompt) {
+        g_object_unref(parser);
+        send_json_error(srv, fd, 400, "Missing 'prompt' field");
+        return;
+    }
+    const char *kind_s = jstr(obj, "kind");
+    const char *fmt_s = jstr(obj, "format");
+    const char *cur_fn = jstr(obj, "filename");
+    const char *cur_code = jstr(obj, "current_code");
+    bool as_persona = kind_s && g_ascii_strcasecmp(kind_s, "persona") == 0;
+    bool prefer_ini = fmt_s && g_ascii_strcasecmp(fmt_s, "ini") == 0;
+
+    // Snapshot active provider/model config and installed packs summary safely under lock.
+    g_mutex_lock(&srv->lock);
+    if (!config_is_connected(srv->cfg)) {
+        g_mutex_unlock(&srv->lock);
+        g_object_unref(parser);
+        send_json_error(srv, fd, 400, "No LLM provider/model configured yet. Connect a provider first.");
+        return;
+    }
+    ColoConfig run_cfg = {0};
+    run_cfg.provider_kind = g_strdup(srv->cfg->provider_kind);
+    run_cfg.base_url = g_strdup(srv->cfg->base_url);
+    run_cfg.api_key = g_strdup(srv->cfg->api_key);
+    run_cfg.model = g_strdup(srv->cfg->model);
+    run_cfg.model_explore = g_strdup(srv->cfg->model_explore);
+    run_cfg.model_work = g_strdup(srv->cfg->model_work);
+    run_cfg.model_review = g_strdup(srv->cfg->model_review);
+    run_cfg.model_title = g_strdup(srv->cfg->model_title);
+    run_cfg.gladius_bin = g_strdup(srv->cfg->gladius_bin);
+    run_cfg.gladius_account = g_strdup(srv->cfg->gladius_account);
+    run_cfg.effort = g_strdup(srv->cfg->effort ? srv->cfg->effort : "low");
+    run_cfg.context_window = srv->cfg->context_window;
+    run_cfg.max_tokens = srv->cfg->max_tokens;
+    run_cfg.use_primer = srv->cfg->use_primer;
+    run_cfg.thoughts_protocol = srv->cfg->thoughts_protocol;
+    run_cfg.active_provider = g_strdup("");
+    ProviderConfig *ap = config_active_provider(srv->cfg);
+    g_autofree char *prov_label = g_strdup(ap && ap->name ? ap->name : (srv->cfg->provider_kind ? srv->cfg->provider_kind : ""));
+    g_autofree char *model_label = g_strdup(run_cfg.model ? run_cfg.model : "");
+
+    g_autoptr(GString) inst = g_string_new("Built-in packs: core, fs, exec, web, vision, subagents, skills, mcp\n");
+    g_string_append(inst, "Installed custom packs:\n");
+    bool any_cp = false;
+    for (guint i = 0; srv->prof->packs && i < srv->prof->packs->len; i++) {
+        const PackInfo *pk = srv->prof->packs->pdata[i];
+        if (!pk->builtin && !pk->is_persona) {
+            any_cp = true;
+            g_string_append_printf(inst, "- %s (%s): %s\n", pk->name, pk->enabled ? "on" : "off",
+                                   pk->description ? pk->description : "");
+        }
+    }
+    if (!any_cp) {
+        g_string_append(inst, "- (none)\n");
+    }
+    g_string_append(inst, "Installed personas:\n");
+    bool any_pe = false;
+    for (guint i = 0; srv->prof->packs && i < srv->prof->packs->len; i++) {
+        const PackInfo *pk = srv->prof->packs->pdata[i];
+        if (!pk->builtin && pk->is_persona) {
+            any_pe = true;
+            g_string_append_printf(inst, "- %s: %s\n", pk->name,
+                                   pk->description ? pk->description : "");
+        }
+    }
+    if (!any_pe) {
+        g_string_append(inst, "- (none)\n");
+    }
+    g_mutex_unlock(&srv->lock);
+
+    // Construct a strictly sandboxed Colosseum agent with ZERO host FS/exec/web/subagent tools.
+    ProtocolProfile *prof = profile_new_minimal(
+        "Colosseum Pack Studio", "a sandboxed Lua/INI pack and persona builder assistant");
+    profile_set_say(prof, true, true);
+    profile_set_status(prof, true);
+    prof->thoughts = run_cfg.thoughts_protocol ? THOUGHTS_OPTIONAL : THOUGHTS_OFF;
+    prof->enable_plan = false;
+    prof->enable_todo = false;
+    prof->enable_ask = false;
+    prof->enable_scratch = false;
+
+    profile_add_pack_command(
+        prof, "builder", "set_draft", "&set_draft <filename.lua|filename.ini>",
+        "Body: complete LuaJIT or INI source code. Stores the draft for the editor and validates "
+        "LuaJIT syntax, manifest fields, command slugs, and bundled skills immediately.",
+        true, true, CMD_HANDLER_EXTERNAL, "", 15, true);
+    profile_add_pack_command(
+        prof, "builder", "get_draft", "&get_draft",
+        "Inspect the current draft filename and source code in the editor.",
+        false, false, CMD_HANDLER_EXTERNAL, "", 10, true);
+    profile_add_pack_command(
+        prof, "builder", "list_installed", "&list_installed",
+        "Read-only list of built-in packs, installed custom packs, and installed personas.",
+        false, false, CMD_HANDLER_EXTERNAL, "", 10, true);
+
+    g_autoptr(GString) sys = g_string_new(NULL);
+    g_string_append_printf(
+        sys,
+        "You are Colosseum Pack Studio, a dedicated sandboxed builder that writes clean, "
+        "idiomatic, ready-to-run Colosseum %s files in %s.\n\n"
+        "## Rules\n"
+        "1. You have NO shell, filesystem, or web access — only `&set_draft`, `&get_draft`, "
+        "`&list_installed`, and `&final`.\n"
+        "2. Always call `&set_draft <slug.%s>` with the COMPLETE file body (never partial diffs "
+        "or placeholders). Do NOT escape Lua code with markdown code fences inside `&set_draft` — "
+        "put raw %s directly in the `&set_draft` body.\n"
+        "3. `&set_draft` validates your code immediately with Colosseum's real LuaJIT/INI loader. "
+        "If it returns `§err`, read the exact error, fix the code, and call `&set_draft` again "
+        "until it returns `§out valid:`.\n"
+        "4. Never run HTTP calls, shell commands, or file I/O at top-level of a `.lua` file — "
+        "top-level code must only define local helpers and return the manifest table. Put all "
+        "runtime logic inside `commands.<name>.run(ctx)` or `watch(ctx)`.\n"
+        "5. Never collide with built-in command names (`read`, `write`, `edit`, `patch`, `find`, "
+        "`grep`, `mv`, `rm`, `bash`, `bg`, `bglog`, `bgkill`, `timer`, `wait`, `web`, `fetch`, "
+        "`look`, `digest`, `skill`, `mcp`, `sub`, `submsg`, `subfree`, `report`, `say`, `final`, "
+        "`status`, `plan`, `todo`, `ask`, `thoughts`, `handover`, `end`).\n"
+        "6. Packs and Personas are separate concepts:\n"
+        "   - A **Pack** (`persona = false` or omitted) provides reusable `&commands`, optional "
+        "`instructions`, and optional `skills`.\n"
+        "   - A **Persona** (`persona = true`) defines agent identity (`agent_name`, `role`), "
+        "`system_prompt` (+ `replace_prompt`), its own bundled `skills`, and forces specific "
+        "packs ON (`enable_packs = { ... }`) and/or OFF (`disable_packs = { ... }`) — both "
+        "built-in (`core`, `fs`, `exec`, `web`, `vision`, `subagents`, `skills`, `mcp`) and "
+        "installed custom pack names.\n"
+        "7. After `&set_draft` succeeds, reply with `&final` (in the user's language) briefly "
+        "summarizing what you created, its `&commands` / `skills` / pack rules, and any env vars "
+        "or setup notes, followed by `&end`.\n\n"
+        "## Official Colosseum Addons Documentation\n%s\n",
+        as_persona ? "Persona" : "Pack", prefer_ini ? "INI" : "LuaJIT (.lua)",
+        prefer_ini ? "ini" : "lua", prefer_ini ? "INI" : "Lua",
+        docs_addons_md_size > 0 ? (const char *)docs_addons_md_data : "");
+    profile_set_system_prompt(prof, sys->str, false);
+
+    // Build user prompt including target kind/format, current editor draft, and refinement history.
+    g_autoptr(GString) msg = g_string_new(NULL);
+    g_string_append_printf(msg, "Target type: %s\nTarget format: %s\n",
+                           as_persona ? "Persona (persona = true)" : "Pack (reusable tool pack)",
+                           prefer_ini ? "INI (.ini)" : "LuaJIT (.lua)");
+    if (cur_fn && *cur_fn) {
+        g_string_append_printf(msg, "Current editor filename: %s\n", cur_fn);
+    }
+    if (cur_code && *cur_code) {
+        g_autofree char *esc_code = tools_escape_sigils(cur_code);
+        g_string_append_printf(msg, "\nCurrent editor content:\n```\n%s\n```\n", esc_code);
+    } else {
+        g_string_append(msg, "\nCurrent editor content: (empty — creating from scratch)\n");
+    }
+    if (json_object_has_member(obj, "history") && !json_object_get_null_member(obj, "history")) {
+        JsonNode *hn = json_object_get_member(obj, "history");
+        if (JSON_NODE_HOLDS_ARRAY(hn)) {
+            JsonArray *arr = json_node_get_array(hn);
+            guint n = json_array_get_length(arr);
+            guint start = n > 8 ? n - 8 : 0;
+            if (n > 0) {
+                g_string_append(msg, "\nRecent builder conversation:\n");
+                for (guint i = start; i < n; i++) {
+                    JsonNode *el = json_array_get_element(arr, i);
+                    if (el && JSON_NODE_HOLDS_OBJECT(el)) {
+                        JsonObject *ho = json_node_get_object(el);
+                        const char *r = jstr(ho, "role");
+                        const char *t = jstr(ho, "text");
+                        if (t && *t) {
+                            g_autofree char *snip = g_strndup(t, 600);
+                            g_string_append_printf(msg, "[%s]: %s\n", r ? r : "user", snip);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    g_string_append_printf(msg, "\nUser request:\n%s", user_prompt);
+
+    g_autofree char *sandbox_dir = g_dir_make_tmp("colo-aibuild-ws-XXXXXX", NULL);
+    PackBuilderCtx bctx = {
+        .as_persona = as_persona,
+        .prefer_ini = prefer_ini,
+        .filename = g_strdup(cur_fn && *cur_fn ? cur_fn
+                                               : (as_persona
+                                                      ? (prefer_ini ? "persona.ini" : "persona.lua")
+                                                      : (prefer_ini ? "addon.ini" : "addon.lua"))),
+        .code = g_strdup(cur_code ? cur_code : ""),
+        .commands = g_ptr_array_new_with_free_func(g_free),
+        .skills = g_ptr_array_new_with_free_func(g_free),
+        .installed_summary = g_strdup(inst->str),
+    };
+
+    Session tmp_s;
+    if (!session_open(&tmp_s, sandbox_dir ? sandbox_dir : ".", ":memory:")) {
+        g_autofree char *serr = g_strdup(tmp_s.error);
+        session_close(&tmp_s);
+        profile_free(prof);
+        if (sandbox_dir) {
+            g_rmdir(sandbox_dir);
+        }
+        g_free(bctx.filename);
+        g_free(bctx.code);
+        g_free(bctx.validation_error);
+        g_free(bctx.pack_name);
+        g_free(bctx.installed_summary);
+        g_ptr_array_unref(bctx.commands);
+        g_ptr_array_unref(bctx.skills);
+        g_free(run_cfg.provider_kind);
+        g_free(run_cfg.base_url);
+        g_free(run_cfg.api_key);
+        g_free(run_cfg.model);
+        g_free(run_cfg.model_explore);
+        g_free(run_cfg.model_work);
+        g_free(run_cfg.model_review);
+        g_free(run_cfg.model_title);
+        g_free(run_cfg.gladius_bin);
+        g_free(run_cfg.gladius_account);
+        g_free(run_cfg.effort);
+        g_free(run_cfg.active_provider);
+        g_object_unref(parser);
+        send_json_error(srv, fd, 500, serr ? serr : "Failed to open builder sandbox session");
+        return;
+    }
+
+    gint64 t0 = g_get_monotonic_time();
+    Agent *ag = agent_new(&tmp_s, &run_cfg, prof);
+    agent_set_external_tool_hook(ag, pack_builder_tool_hook, &bctx);
+    session_note(&tmp_s, user_prompt);
+    AgentCallbacks cb = {0};
+    AgentOutcome out = agent_run_user(ag, msg->str, &cb);
+    gint64 elapsed_ms = (g_get_monotonic_time() - t0) / 1000;
+    g_autofree char *say = session_latest(&tmp_s, "say");
+
+    // Fallback: if the model emitted a fenced Lua/INI code block inside &final instead of calling
+    // &set_draft, extract and validate it automatically so the user still gets working code.
+    if (!bctx.has_draft && say && *say) {
+        g_autofree char *fb = extract_fenced_code_fallback(say, prefer_ini);
+        if (fb && *fb) {
+            pack_builder_validate_draft(&bctx, bctx.filename, fb);
+        }
+    }
+
+    g_autoptr(JsonBuilder) b = json_builder_new();
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "ok");
+    json_builder_add_boolean_value(b, out == AGENT_DONE && bctx.has_draft);
+    json_builder_set_member_name(b, "outcome");
+    json_builder_add_string_value(b, out == AGENT_DONE        ? "done"
+                                     : out == AGENT_CANCELLED ? "cancelled"
+                                                              : "error");
+    json_builder_set_member_name(b, "has_draft");
+    json_builder_add_boolean_value(b, bctx.has_draft);
+    json_builder_set_member_name(b, "filename");
+    json_builder_add_string_value(b, bctx.filename ? bctx.filename : "");
+    json_builder_set_member_name(b, "code");
+    json_builder_add_string_value(b, bctx.has_draft && bctx.code ? bctx.code : "");
+    json_builder_set_member_name(b, "valid");
+    json_builder_add_boolean_value(b, bctx.valid);
+    json_builder_set_member_name(b, "validation_error");
+    json_builder_add_string_value(b, bctx.validation_error ? bctx.validation_error : "");
+    json_builder_set_member_name(b, "pack_name");
+    json_builder_add_string_value(b, bctx.pack_name ? bctx.pack_name : "");
+    json_builder_set_member_name(b, "is_persona");
+    json_builder_add_boolean_value(b, bctx.detected_persona);
+    json_builder_set_member_name(b, "commands");
+    json_builder_begin_array(b);
+    for (guint i = 0; i < bctx.commands->len; i++) {
+        json_builder_add_string_value(b, bctx.commands->pdata[i]);
+    }
+    json_builder_end_array(b);
+    json_builder_set_member_name(b, "skills");
+    json_builder_begin_array(b);
+    for (guint i = 0; i < bctx.skills->len; i++) {
+        json_builder_add_string_value(b, bctx.skills->pdata[i]);
+    }
+    json_builder_end_array(b);
+    json_builder_set_member_name(b, "message");
+    json_builder_add_string_value(b, say ? say : "");
+    json_builder_set_member_name(b, "provider");
+    json_builder_add_string_value(b, prov_label ? prov_label : "");
+    json_builder_set_member_name(b, "model");
+    json_builder_add_string_value(b, model_label ? model_label : "");
+    json_builder_set_member_name(b, "elapsed_ms");
+    json_builder_add_int_value(b, elapsed_ms);
+    if (out == AGENT_ERROR && ag->last_error) {
+        json_builder_set_member_name(b, "error");
+        json_builder_add_string_value(b, ag->last_error);
+    } else if (!bctx.has_draft) {
+        json_builder_set_member_name(b, "error");
+        json_builder_add_string_value(
+            b, (say && *say) ? say : "Builder finished without producing draft code");
+    }
+    json_builder_set_member_name(b, "stats");
+    json_add_stats_obj(b, &ag->stats);
+    json_builder_end_object(b);
+    g_autofree char *js = json_build_to_string(b);
+
+    agent_free(ag);
+    session_close(&tmp_s);
+    if (sandbox_dir) {
+        g_rmdir(sandbox_dir);
+    }
+    g_free(bctx.filename);
+    g_free(bctx.code);
+    g_free(bctx.validation_error);
+    g_free(bctx.pack_name);
+    g_free(bctx.installed_summary);
+    g_ptr_array_unref(bctx.commands);
+    g_ptr_array_unref(bctx.skills);
+    g_free(run_cfg.provider_kind);
+    g_free(run_cfg.base_url);
+    g_free(run_cfg.api_key);
+    g_free(run_cfg.model);
+    g_free(run_cfg.model_explore);
+    g_free(run_cfg.model_work);
+    g_free(run_cfg.model_review);
+    g_free(run_cfg.model_title);
+    g_free(run_cfg.gladius_bin);
+    g_free(run_cfg.gladius_account);
+    g_free(run_cfg.effort);
+    g_free(run_cfg.active_provider);
+    g_object_unref(parser);
+
+    send_json(srv, fd, out == AGENT_ERROR ? 500 : 200, js);
+}
+
 static void handle_api_packs_post(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
     JsonParser *parser = NULL;
     JsonObject *obj = parse_json_obj(req->body, req->body_len, &parser);
@@ -1772,21 +2355,22 @@ static void handle_api_packs_post(ColoServer *srv, srv_sock_t fd, const HttpReq 
         return;
     }
 
+    bool is_persona = jbool(obj, "is_persona", false);
     g_autofree char *target_path = NULL;
     if (scope && g_ascii_strcasecmp(scope, "workspace") == 0) {
-        g_autofree char *wdir = profile_workspace_packs_dir(srv->session->path);
+        g_autofree char *wdir = is_persona ? profile_workspace_personas_dir(srv->session->path)
+                                           : profile_workspace_packs_dir(srv->session->path);
         target_path = g_strdup_printf("%s/%s.ini", wdir, name);
     } else if (existing && existing->source_path && *existing->source_path) {
         target_path = g_strdup(existing->source_path);
     } else {
-        g_autofree char *gdir = profile_packs_dir();
+        g_autofree char *gdir = is_persona ? profile_personas_dir() : profile_packs_dir();
         target_path = g_strdup_printf("%s/%s.ini", gdir, name);
     }
 
     PackInfo *pk = profile_upsert_custom_pack(srv->prof, name, desc ? desc : "",
                                               instr ? instr : "", enabled, target_path);
     if (pk) {
-        bool is_persona = jbool(obj, "is_persona", false);
         const char *aname = jstr(obj, "agent_name");
         const char *arole = jstr(obj, "role_description");
         if (!arole) {
@@ -1795,14 +2379,23 @@ static void handle_api_packs_post(ColoServer *srv, srv_sock_t fd, const HttpReq 
         const char *sprompt = jstr(obj, "system_prompt");
         bool rprompt = jbool(obj, "replace_system_prompt", jbool(obj, "replace_prompt", false));
         const char *ppacks = jstr(obj, "preset_packs");
+        const char *fen = jstr(obj, "force_enable_packs");
+        if (!fen) {
+            fen = jstr(obj, "enable_packs");
+        }
+        const char *fdis = jstr(obj, "force_disable_packs");
+        if (!fdis) {
+            fdis = jstr(obj, "disable_packs");
+        }
         const char *penable = jstr(obj, "preset_enable");
         const char *pdisable = jstr(obj, "preset_disable");
         int wake_iv = (int)jint(obj, "wake_interval_sec", jint(obj, "wake_interval", 0));
         const char *wprompt = jstr(obj, "wake_prompt");
-        if (is_persona || aname || arole || sprompt || ppacks || penable || pdisable ||
-            wake_iv > 0) {
+        if (is_persona || aname || arole || sprompt || ppacks || fen || fdis || penable ||
+            pdisable || wake_iv > 0) {
             profile_set_pack_persona(pk, is_persona, aname, arole, sprompt, rprompt, false, false,
                                      ppacks, penable, pdisable, wake_iv, wprompt, false, 0);
+            profile_set_pack_forced_packs(pk, fen, fdis);
         }
     }
     profile_clear_pack_commands(srv->prof, name);
@@ -1862,6 +2455,8 @@ static void handle_api_packs_post(ColoServer *srv, srv_sock_t fd, const HttpReq 
     }
     json_builder_set_member_name(b, "packs");
     json_add_packs_array(b, srv->prof);
+    json_builder_set_member_name(b, "personas");
+    json_add_personas_array(b, srv->prof);
     json_builder_end_object(b);
     g_autofree char *js = json_build_to_string(b);
     g_mutex_unlock(&srv->lock);
@@ -1945,6 +2540,8 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         json_add_profile_obj(b, srv->prof);
         json_builder_set_member_name(b, "packs");
         json_add_packs_array(b, srv->prof);
+        json_builder_set_member_name(b, "personas");
+        json_add_personas_array(b, srv->prof);
         json_builder_end_object(b);
         g_autofree char *js = json_build_to_string(b);
         g_mutex_unlock(&srv->lock);
@@ -2074,6 +2671,8 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         json_add_profile_obj(b, srv->prof);
         json_builder_set_member_name(b, "packs");
         json_add_packs_array(b, srv->prof);
+        json_builder_set_member_name(b, "personas");
+        json_add_personas_array(b, srv->prof);
         json_builder_end_object(b);
         g_autofree char *js = json_build_to_string(b);
         g_mutex_unlock(&srv->lock);
@@ -2501,11 +3100,195 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         return;
     }
 
+    // ---------- Personas (separated from Packs) ----------
+    if (g_str_equal(m, "GET") && g_str_equal(p, "/api/personas")) {
+        g_autofree char *gdir = profile_personas_dir();
+        g_mutex_lock(&srv->lock);
+        g_autofree char *wdir = profile_workspace_personas_dir(srv->session->path);
+        g_autoptr(JsonBuilder) b = json_builder_new();
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "ok");
+        json_builder_add_boolean_value(b, TRUE);
+        json_builder_set_member_name(b, "active_mode");
+        json_builder_add_string_value(
+            b, (srv->prof->active_mode && *srv->prof->active_mode) ? srv->prof->active_mode
+                                                                   : "agent-coding");
+        json_builder_set_member_name(b, "personas_dir");
+        json_builder_add_string_value(b, gdir ? gdir : "");
+        json_builder_set_member_name(b, "workspace_personas_dir");
+        json_builder_add_string_value(b, wdir ? wdir : "");
+        json_builder_set_member_name(b, "personas");
+        json_add_personas_array(b, srv->prof);
+        json_builder_set_member_name(b, "packs");
+        json_add_packs_array(b, srv->prof);
+        json_builder_set_member_name(b, "profile");
+        json_add_profile_obj(b, srv->prof);
+        json_builder_end_object(b);
+        g_autofree char *js = json_build_to_string(b);
+        g_mutex_unlock(&srv->lock);
+        send_json(srv, fd, 200, js);
+        return;
+    }
+    if (g_str_equal(m, "POST") && g_str_equal(p, "/api/personas/reload")) {
+        g_mutex_lock(&srv->lock);
+        profile_load_default_packs(srv->prof, srv->session->path);
+        agent_refresh_system_prompt(srv->agent);
+        g_autoptr(JsonBuilder) b = json_builder_new();
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "ok");
+        json_builder_add_boolean_value(b, TRUE);
+        json_builder_set_member_name(b, "personas");
+        json_add_personas_array(b, srv->prof);
+        json_builder_set_member_name(b, "packs");
+        json_add_packs_array(b, srv->prof);
+        json_builder_set_member_name(b, "profile");
+        json_add_profile_obj(b, srv->prof);
+        json_builder_end_object(b);
+        g_autofree char *js = json_build_to_string(b);
+        g_mutex_unlock(&srv->lock);
+        send_json(srv, fd, 200, js);
+        return;
+    }
+    if (g_str_equal(m, "POST") && g_str_equal(p, "/api/personas/install")) {
+        JsonParser *parser = NULL;
+        JsonObject *obj = parse_json_obj(req->body, req->body_len, &parser);
+        if (!obj) {
+            send_json_error(srv, fd, 400, "Invalid JSON");
+            return;
+        }
+        const char *filename = jstr(obj, "filename");
+        const char *content = jstr(obj, "content");
+        const char *source = jstr(obj, "source");
+        const char *scope = jstr(obj, "scope");
+
+        g_mutex_lock(&srv->lock);
+        const char *ws_root =
+            (scope && g_ascii_strcasecmp(scope, "workspace") == 0) ? srv->session->path : NULL;
+        char ierr[256] = {0};
+        g_autofree char *installed_name = NULL;
+        bool ok = false;
+        if (content && *content) {
+            ok = profile_install_persona_content(srv->prof, filename ? filename : "persona.lua",
+                                                 content, ws_root, &installed_name, ierr,
+                                                 sizeof ierr);
+        } else if (source && *source) {
+            ok = profile_install_persona_addon(srv->prof, source, ws_root, &installed_name, ierr,
+                                               sizeof ierr);
+        } else {
+            g_strlcpy(ierr, "Provide either 'content' (file upload/paste) or 'source' (path/URL)",
+                      sizeof ierr);
+        }
+        if (ok) {
+            agent_refresh_system_prompt(srv->agent);
+        }
+        g_autoptr(JsonBuilder) b = json_builder_new();
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "ok");
+        json_builder_add_boolean_value(b, ok);
+        if (ok) {
+            json_builder_set_member_name(b, "name");
+            json_builder_add_string_value(b, installed_name ? installed_name : "");
+            json_builder_set_member_name(b, "is_persona");
+            json_builder_add_boolean_value(b, TRUE);
+            json_builder_set_member_name(b, "personas");
+            json_add_personas_array(b, srv->prof);
+            json_builder_set_member_name(b, "packs");
+            json_add_packs_array(b, srv->prof);
+            json_builder_set_member_name(b, "profile");
+            json_add_profile_obj(b, srv->prof);
+        } else {
+            json_builder_set_member_name(b, "error");
+            json_builder_add_string_value(b, ierr[0] ? ierr : "Persona install failed");
+        }
+        json_builder_end_object(b);
+        g_autofree char *js = json_build_to_string(b);
+        g_mutex_unlock(&srv->lock);
+        g_object_unref(parser);
+        send_json(srv, fd, ok ? 200 : 400, js);
+        return;
+    }
+    if (g_str_has_prefix(p, "/api/personas/")) {
+        const char *rest = p + strlen("/api/personas/");
+        const char *slash = strchr(rest, '/');
+        if (g_str_equal(m, "GET") && slash && g_str_equal(slash, "/source")) {
+            g_autofree char *pname = srv_url_decode(rest, (size_t)(slash - rest));
+            g_mutex_lock(&srv->lock);
+            PackInfo *pk = profile_find_pack(srv->prof, pname);
+            g_autofree char *spath = (pk && pk->source_path) ? g_strdup(pk->source_path) : NULL;
+            bool is_pers = pk ? pk->is_persona : true;
+            g_mutex_unlock(&srv->lock);
+            if (!spath || !*spath || !g_file_test(spath, G_FILE_TEST_IS_REGULAR)) {
+                send_json_error(srv, fd, 404, "Persona source file not found");
+                return;
+            }
+            g_autofree char *raw = NULL;
+            if (!g_file_get_contents(spath, &raw, NULL, NULL)) {
+                send_json_error(srv, fd, 500, "Failed to read persona source");
+                return;
+            }
+            g_autoptr(JsonBuilder) b = json_builder_new();
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "ok");
+            json_builder_add_boolean_value(b, TRUE);
+            json_builder_set_member_name(b, "name");
+            json_builder_add_string_value(b, pname);
+            json_builder_set_member_name(b, "is_persona");
+            json_builder_add_boolean_value(b, is_pers);
+            json_builder_set_member_name(b, "source_path");
+            json_builder_add_string_value(b, spath);
+            json_builder_set_member_name(b, "is_lua");
+            json_builder_add_boolean_value(b, g_str_has_suffix(spath, ".lua"));
+            json_builder_set_member_name(b, "content");
+            json_builder_add_string_value(b, raw ? raw : "");
+            json_builder_end_object(b);
+            g_autofree char *js = json_build_to_string(b);
+            send_json(srv, fd, 200, js);
+            return;
+        }
+        if (g_str_equal(m, "DELETE") && !slash) {
+            g_autofree char *pname = srv_url_decode(rest, strlen(rest));
+            char derr[256] = {0};
+            g_mutex_lock(&srv->lock);
+            bool was_active = srv->prof->active_mode &&
+                              g_ascii_strcasecmp(srv->prof->active_mode, pname) == 0;
+            bool ok = profile_delete_custom_pack(srv->prof, pname, true, derr, sizeof derr);
+            if (ok) {
+                if (was_active) {
+                    config_set_agent_mode(srv->cfg, srv->prof->active_mode);
+                    config_save(srv->cfg, NULL);
+                }
+                agent_refresh_system_prompt(srv->agent);
+            }
+            g_autoptr(JsonBuilder) b = json_builder_new();
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "ok");
+            json_builder_add_boolean_value(b, ok);
+            if (!ok) {
+                json_builder_set_member_name(b, "error");
+                json_builder_add_string_value(b, derr[0] ? derr : "Delete failed");
+            } else {
+                json_builder_set_member_name(b, "personas");
+                json_add_personas_array(b, srv->prof);
+                json_builder_set_member_name(b, "packs");
+                json_add_packs_array(b, srv->prof);
+                json_builder_set_member_name(b, "profile");
+                json_add_profile_obj(b, srv->prof);
+            }
+            json_builder_end_object(b);
+            g_autofree char *js = json_build_to_string(b);
+            g_mutex_unlock(&srv->lock);
+            send_json(srv, fd, ok ? 200 : 400, js);
+            return;
+        }
+    }
+
     // ---------- Packs ----------
     if (g_str_equal(m, "GET") && g_str_equal(p, "/api/packs")) {
         g_autofree char *gdir = profile_packs_dir();
-        g_autofree char *wdir = profile_workspace_packs_dir(srv->session->path);
+        g_autofree char *gpdir = profile_personas_dir();
         g_mutex_lock(&srv->lock);
+        g_autofree char *wdir = profile_workspace_packs_dir(srv->session->path);
+        g_autofree char *wpdir = profile_workspace_personas_dir(srv->session->path);
         g_autoptr(JsonBuilder) b = json_builder_new();
         json_builder_begin_object(b);
         json_builder_set_member_name(b, "ok");
@@ -2514,8 +3297,16 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         json_builder_add_string_value(b, gdir ? gdir : "");
         json_builder_set_member_name(b, "workspace_packs_dir");
         json_builder_add_string_value(b, wdir ? wdir : "");
+        json_builder_set_member_name(b, "personas_dir");
+        json_builder_add_string_value(b, gpdir ? gpdir : "");
+        json_builder_set_member_name(b, "workspace_personas_dir");
+        json_builder_add_string_value(b, wpdir ? wpdir : "");
         json_builder_set_member_name(b, "packs");
         json_add_packs_array(b, srv->prof);
+        json_builder_set_member_name(b, "personas");
+        json_add_personas_array(b, srv->prof);
+        json_builder_set_member_name(b, "profile");
+        json_add_profile_obj(b, srv->prof);
         json_builder_end_object(b);
         g_autofree char *js = json_build_to_string(b);
         g_mutex_unlock(&srv->lock);
@@ -2532,9 +3323,87 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         json_builder_add_boolean_value(b, TRUE);
         json_builder_set_member_name(b, "packs");
         json_add_packs_array(b, srv->prof);
+        json_builder_set_member_name(b, "personas");
+        json_add_personas_array(b, srv->prof);
+        json_builder_set_member_name(b, "profile");
+        json_add_profile_obj(b, srv->prof);
         json_builder_end_object(b);
         g_autofree char *js = json_build_to_string(b);
         g_mutex_unlock(&srv->lock);
+        send_json(srv, fd, 200, js);
+        return;
+    }
+    if (g_str_equal(m, "POST") && g_str_equal(p, "/api/packs/ai-build")) {
+        handle_api_packs_ai_build(srv, fd, req);
+        return;
+    }
+    if (g_str_equal(m, "POST") && g_str_equal(p, "/api/packs/validate")) {
+        JsonParser *parser = NULL;
+        JsonObject *obj = parse_json_obj(req->body, req->body_len, &parser);
+        if (!obj) {
+            send_json_error(srv, fd, 400, "Invalid JSON");
+            return;
+        }
+        const char *filename = jstr(obj, "filename");
+        const char *content = jstr(obj, "content");
+        const char *kind = jstr(obj, "kind");
+        bool as_persona = kind && g_ascii_strcasecmp(kind, "persona") == 0;
+        if (!content || !*content) {
+            g_object_unref(parser);
+            send_json_error(srv, fd, 400, "Content is empty");
+            return;
+        }
+        g_autofree char *tmp_dir = g_dir_make_tmp("colo-validate-XXXXXX", NULL);
+        g_autofree char *check_dir =
+            as_persona ? g_build_filename(tmp_dir, "personas", NULL) : g_strdup(tmp_dir);
+        if (as_persona && check_dir) {
+            g_mkdir_with_parents(check_dir, 0700);
+        }
+        g_autofree char *base = g_path_get_basename(filename && *filename ? filename : "addon.lua");
+        if (!g_str_has_suffix(base, ".lua") && !g_str_has_suffix(base, ".ini")) {
+            char *with_ext = g_strconcat(base, ".lua", NULL);
+            g_free(base);
+            base = with_ext;
+        }
+        g_autofree char *tmp_file = g_build_filename(check_dir, base, NULL);
+        g_file_set_contents(tmp_file, content, -1, NULL);
+
+        ProtocolProfile *probe = profile_new_default();
+        guint before_n = probe->packs->len;
+        char verr[512] = {0};
+        bool valid = profile_load_pack_file(probe, tmp_file, verr, sizeof verr);
+        PackInfo *added =
+            (valid && probe->packs->len > before_n) ? probe->packs->pdata[probe->packs->len - 1]
+                                                    : NULL;
+
+        g_autoptr(JsonBuilder) b = json_builder_new();
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "ok");
+        json_builder_add_boolean_value(b, TRUE);
+        json_builder_set_member_name(b, "valid");
+        json_builder_add_boolean_value(b, valid && added != NULL);
+        if (valid && added) {
+            json_builder_set_member_name(b, "name");
+            json_builder_add_string_value(b, added->name ? added->name : "");
+            json_builder_set_member_name(b, "is_persona");
+            json_builder_add_boolean_value(b, added->is_persona);
+            json_builder_set_member_name(b, "description");
+            json_builder_add_string_value(b, added->description ? added->description : "");
+            json_add_pack_skills_and_cmds(b, probe, added);
+        } else {
+            json_builder_set_member_name(b, "error");
+            json_builder_add_string_value(b, verr[0] ? verr : "Validation failed");
+        }
+        json_builder_end_object(b);
+        g_autofree char *js = json_build_to_string(b);
+
+        profile_free(probe);
+        g_unlink(tmp_file);
+        if (as_persona) {
+            g_rmdir(check_dir);
+        }
+        g_rmdir(tmp_dir);
+        g_object_unref(parser);
         send_json(srv, fd, 200, js);
         return;
     }
@@ -2566,7 +3435,10 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             g_strlcpy(ierr, "Provide either 'content' (file upload/paste) or 'source' (path/URL)",
                       sizeof ierr);
         }
+        bool installed_is_persona = false;
         if (ok) {
+            PackInfo *ipk = installed_name ? profile_find_pack(srv->prof, installed_name) : NULL;
+            installed_is_persona = ipk && ipk->is_persona;
             agent_refresh_system_prompt(srv->agent);
         }
         g_autoptr(JsonBuilder) b = json_builder_new();
@@ -2576,8 +3448,14 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         if (ok) {
             json_builder_set_member_name(b, "name");
             json_builder_add_string_value(b, installed_name ? installed_name : "");
+            json_builder_set_member_name(b, "is_persona");
+            json_builder_add_boolean_value(b, installed_is_persona);
             json_builder_set_member_name(b, "packs");
             json_add_packs_array(b, srv->prof);
+            json_builder_set_member_name(b, "personas");
+            json_add_personas_array(b, srv->prof);
+            json_builder_set_member_name(b, "profile");
+            json_add_profile_obj(b, srv->prof);
         } else {
             json_builder_set_member_name(b, "error");
             json_builder_add_string_value(b, ierr[0] ? ierr : "Install failed");
@@ -2710,13 +3588,18 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
                 send_json_error(srv, fd, 404, "Pack not found");
                 return;
             }
-            // Built-in modes (Agent Coding, Chat, personas) own their pack/command selection.
-            // Only Custom mode may toggle built-in packs and commands.
-            if (pk->builtin && srv->prof->active_mode && !g_str_equal(srv->prof->active_mode, "custom")) {
+            // Enforce pack-level locks from built-in modes or the active Persona.
+            // Packs forced ON or OFF by the active mode/persona cannot be toggled manually;
+            // non-forced packs remain freely toggleable!
+            int forced = profile_pack_forced_state(srv->prof, pk->name);
+            if (forced != 0) {
+                g_autofree char *fmsg = g_strdup_printf(
+                    "Pack '%s' is forced %s by active mode/persona '%s'.", pk->name,
+                    forced > 0 ? "ON" : "OFF",
+                    srv->prof->active_mode ? srv->prof->active_mode : "agent-coding");
                 g_mutex_unlock(&srv->lock);
                 g_object_unref(parser);
-                send_json_error(srv, fd, 403,
-                                "Built-in mode is read-only. Switch to Custom mode to change packs and commands.");
+                send_json_error(srv, fd, 403, fmsg);
                 return;
             }
             if (cmd_name && *cmd_name) {
@@ -2725,7 +3608,8 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
                     // kept off for the depth-0 main agent (which replies with &say).
                 } else {
                     profile_set_command_enabled(srv->prof, cmd_name, want_en);
-                    if (pk->builtin) {
+                    if (pk->builtin && srv->prof->active_mode &&
+                        g_str_equal(srv->prof->active_mode, "custom")) {
                         // Persist built-in command overrides in Custom mode across restarts.
                         g_autoptr(GString) dis = g_string_new(NULL);
                         g_autoptr(GString) ena = g_string_new(NULL);
@@ -2754,8 +3638,10 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
                 bool next_en = has_en ? want_en : !pk->enabled;
                 profile_set_pack_enabled(srv->prof, pk->name, next_en);
                 if (pk->builtin) {
-                    config_set_pack_disabled(srv->cfg, pk->name, !next_en);
-                    config_save(srv->cfg, NULL);
+                    if (srv->prof->active_mode && g_str_equal(srv->prof->active_mode, "custom")) {
+                        config_set_pack_disabled(srv->cfg, pk->name, !next_en);
+                        config_save(srv->cfg, NULL);
+                    }
                 } else if (pk->source_path && *pk->source_path) {
                     profile_save_pack_file(srv->prof, pk->name, pk->source_path, NULL, 0);
                 }
@@ -2767,6 +3653,8 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             json_builder_add_boolean_value(b, TRUE);
             json_builder_set_member_name(b, "packs");
             json_add_packs_array(b, srv->prof);
+            json_builder_set_member_name(b, "personas");
+            json_add_personas_array(b, srv->prof);
             json_builder_end_object(b);
             g_autofree char *js = json_build_to_string(b);
             g_mutex_unlock(&srv->lock);
@@ -2775,10 +3663,17 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             return;
         }
         if (g_str_equal(m, "DELETE")) {
+            g_autofree char *decoded_name = srv_url_decode(pack_name, strlen(pack_name));
             char derr[256] = {0};
             g_mutex_lock(&srv->lock);
-            bool ok = profile_delete_custom_pack(srv->prof, pack_name, true, derr, sizeof derr);
+            bool was_active = srv->prof->active_mode &&
+                              g_ascii_strcasecmp(srv->prof->active_mode, decoded_name) == 0;
+            bool ok = profile_delete_custom_pack(srv->prof, decoded_name, true, derr, sizeof derr);
             if (ok) {
+                if (was_active) {
+                    config_set_agent_mode(srv->cfg, srv->prof->active_mode);
+                    config_save(srv->cfg, NULL);
+                }
                 agent_refresh_system_prompt(srv->agent);
             }
             g_autoptr(JsonBuilder) b = json_builder_new();
@@ -2791,6 +3686,10 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             } else {
                 json_builder_set_member_name(b, "packs");
                 json_add_packs_array(b, srv->prof);
+                json_builder_set_member_name(b, "personas");
+                json_add_personas_array(b, srv->prof);
+                json_builder_set_member_name(b, "profile");
+                json_add_profile_obj(b, srv->prof);
             }
             json_builder_end_object(b);
             g_autofree char *js = json_build_to_string(b);
@@ -3577,21 +4476,60 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
                 send_json_error(srv, fd, 409, "Cannot compact while a turn is running");
                 return;
             }
-            AgentCallbacks cb = {.on_status = cb_on_status, .userdata = srv};
+            if (sid != srv->session->id) {
+                if (!session_resume(srv->session, sid)) {
+                    g_mutex_unlock(&srv->lock);
+                    send_json_error(srv, fd, 404, "Session not found");
+                    return;
+                }
+                agent_reset(srv->agent);
+                agent_rebuild_from_session(srv->agent);
+            }
+            if (srv->turn_thread) {
+                GThread *old = g_steal_pointer(&srv->turn_thread);
+                g_mutex_unlock(&srv->lock);
+                g_thread_join(old);
+                g_mutex_lock(&srv->lock);
+            }
+            srv->busy = true;
+            g_free(srv->live_status);
+            srv->live_status = g_strdup("Compacting context…");
+            g_mutex_unlock(&srv->lock);
+
+            AgentCallbacks cb = {
+                .on_status = cb_on_status,
+                .on_step_done = cb_on_step_done,
+                .userdata = srv,
+            };
             g_autofree char *summary = NULL;
             bool ok = agent_compact(srv->agent, "manual", &cb, &summary);
+
+            g_mutex_lock(&srv->lock);
+            srv->busy = false;
+            g_clear_pointer(&srv->live_status, g_free);
+            g_cond_broadcast(&srv->busy_cond);
             g_autoptr(JsonBuilder) b = json_builder_new();
             json_builder_begin_object(b);
             json_builder_set_member_name(b, "ok");
             json_builder_add_boolean_value(b, ok);
             json_builder_set_member_name(b, "summary");
             json_builder_add_string_value(b, summary ? summary : "");
+            if (!ok) {
+                json_builder_set_member_name(b, "error");
+                json_builder_add_string_value(
+                    b, (summary && *summary) ? summary : "Compaction failed");
+            }
             json_builder_set_member_name(b, "stats");
             json_add_stats_obj(b, &srv->agent->stats);
             json_builder_end_object(b);
             g_autofree char *js = json_build_to_string(b);
             g_mutex_unlock(&srv->lock);
-            send_json(srv, fd, ok ? 200 : 500, js);
+            int status = ok ? 200
+                            : (summary && (strstr(summary, "Nothing to compact") ||
+                                           strstr(summary, "cancelled"))
+                                   ? 400
+                                   : 500);
+            send_json(srv, fd, status, js);
             return;
         }
         if (g_str_equal(m, "POST") && g_str_equal(sub, "/undo")) {

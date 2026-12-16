@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(Colosseum VERSION 1.6.1 LANGUAGES C)
+project(Colosseum VERSION 1.6.2 LANGUAGES C)
 set(CMAKE_C_STANDARD 23)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
@@ -29,6 +29,7 @@ add_custom_command(
   OUTPUT "${WEB_ASSETS_HEADER}"
   COMMAND ${CMAKE_COMMAND}
     -DWEB_DIR=${CMAKE_CURRENT_SOURCE_DIR}/web
+    -DDOCS_DIR=${CMAKE_CURRENT_SOURCE_DIR}/docs
     -DOUT_HEADER=${WEB_ASSETS_HEADER}
     -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedWebAssets.cmake
   DEPENDS
@@ -37,7 +38,8 @@ add_custom_command(
     ${CMAKE_CURRENT_SOURCE_DIR}/web/styles.css
     ${CMAKE_CURRENT_SOURCE_DIR}/web/app.js
     ${CMAKE_CURRENT_SOURCE_DIR}/web/mark.svg
-  COMMENT "Embedding web UI assets into web_assets.h")
+    ${CMAKE_CURRENT_SOURCE_DIR}/docs/addons.md
+  COMMENT "Embedding web UI assets and addon reference docs into web_assets.h")
 
 add_library(arena_core
   src/config.c

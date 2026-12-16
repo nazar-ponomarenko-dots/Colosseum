@@ -13,6 +13,15 @@
     themeQuery: "",
     packs: [],
     packsMeta: { packs_dir: "", workspace_packs_dir: "" },
+    personas: [],
+    personasMeta: { personas_dir: "", workspace_personas_dir: "" },
+    editorKind: "pack",
+    editorFullscreen: false,
+    aiBuilderOpen: false,
+    aiBuilderBusy: false,
+    aiBuilderHistory: [],
+    aiBuilderPrevCode: null,
+    aiBuilderPrevFn: null,
     mcpServers: [],
     mcpMeta: { user_path: "", workspace_path: "" },
     mcpToolsCache: new Map(),
@@ -71,6 +80,30 @@
     el.textContent = msg;
     stack.appendChild(el);
     setTimeout(() => el.remove(), 3400);
+  }
+
+  async function copyText(text) {
+    const str = String(text ?? "");
+    if (navigator.clipboard && window.isSecureContext) {
+      try {
+        await navigator.clipboard.writeText(str);
+        return true;
+      } catch (_) {}
+    }
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = str;
+      ta.setAttribute("readonly", "");
+      ta.style.cssText = "position:fixed;top:-9999px;left:-9999px;opacity:0";
+      document.body.appendChild(ta);
+      ta.select();
+      ta.setSelectionRange(0, str.length);
+      const ok = document.execCommand("copy");
+      ta.remove();
+      return ok;
+    } catch (_) {
+      return false;
+    }
   }
 
   async function api(path, opts = {}) {
@@ -623,9 +656,10 @@
     const grid = $("themes-grid");
     const pathsEl = $("themes-paths");
     if (pathsEl && state.themesMeta) {
-      pathsEl.innerHTML = `
-        <span class="path-tag">Global themes: ${esc(state.themesMeta.themes_dir || "")}</span>
-        <span class="path-tag">Workspace themes: ${esc(state.themesMeta.workspace_themes_dir || "")}</span>`;
+      renderPathRows("themes-paths", [
+        { label: "Global", path: state.themesMeta.themes_dir },
+        { label: "Workspace", path: state.themesMeta.workspace_themes_dir },
+      ]);
     }
     const q = state.themeQuery.trim().toLowerCase();
     const list = state.themes.filter((t) => {
@@ -1312,12 +1346,14 @@
           }
         } else {
           const evs = state.activityCache.get(`${sid}:${turn}`) || [];
+          const cmdTotal = evs.filter((x) => x.kind === "command").length;
           for (let i = 0; i < evs.length; i++) {
             const ev = evs[i];
             if (ev.kind === "command") {
-              const nl = ev.body.indexOf("\n");
-              const head = nl >= 0 ? ev.body.slice(0, nl) : ev.body;
-              const cmdBody = nl >= 0 ? ev.body.slice(nl + 1) : "";
+              const rawCall = ev.body || "";
+              const nl = rawCall.indexOf("\n");
+              const head = nl >= 0 ? rawCall.slice(0, nl) : rawCall;
+              const cmdBody = nl >= 0 ? rawCall.slice(nl + 1) : "";
               const sp = head.indexOf(" ");
               const cmdName = sp >= 0 ? head.slice(0, sp) : head;
               const cmdArg = sp >= 0 ? head.slice(sp + 1).trim() : "";
@@ -1333,136 +1369,148 @@
               }
 
               const isErr = resEv && resEv.kind === "err";
-          const resBody = resEv ? resEv.body || "" : "";
-          const rnl = resBody.indexOf("\n");
-          const resHead = rnl >= 0 ? resBody.slice(0, rnl) : resBody;
-          const resRest = rnl >= 0 ? resBody.slice(rnl + 1) : "";
-          const cmdKey = `cmd-${sid}-${turn}-${i}`;
+              const resBody = resEv ? resEv.body || "" : "";
+              const rnl = resBody.indexOf("\n");
+              const resHead = rnl >= 0 ? resBody.slice(0, rnl) : resBody;
+              const resRest = rnl >= 0 ? resBody.slice(rnl + 1) : "";
+              const cmdKey = `cmd-${sid}-${turn}-${i}`;
+              const rawCallLines = countLines(rawCall);
+              const cmdOpen = state.openKeys.has(cmdKey) || (cmdTotal === 1 && !state.openKeys.has(`closed:${cmdKey}`));
 
-          // Build subtle right-side result pill
-          let badge = "";
-          if (isErr) {
-            badge = `<span class="step-meta err">error</span>`;
-          } else if (cmdName === "&fetch") {
-            const hm = resHead.match(/HTTP\s+(\d+)/);
-            const rawTag = /\braw\b/.test(cmdArg) || !cmdBody.trim() ? " · raw" : " · aux reader";
-            badge = `<span class="step-meta">${hm ? `HTTP ${esc(hm[1])}` : "ok"}${rawTag}</span>`;
-          } else if (cmdName === "&bash" || cmdName === "&bg") {
-            const em = resHead.match(/exit\s+(-?\d+)(?:\s+\(([^)]+)\))?/);
-            if (em) {
-              const bad = em[1] !== "0";
-              badge = `<span class="step-meta ${bad ? "err" : ""}">exit ${esc(em[1])}${em[2] ? ` · ${esc(em[2])}` : ""}</span>`;
-            }
-          } else if (resRest) {
-            const lc = countLines(resRest);
-            badge = `<span class="step-meta">${lc} line${lc === 1 ? "" : "s"}</span>`;
-          } else if (cmdBody) {
-            const lc = countLines(cmdBody);
-            badge = `<span class="step-meta">${lc} line${lc === 1 ? "" : "s"}</span>`;
-          }
+              // Build subtle right-side result pill
+              let badge = "";
+              if (isErr) {
+                badge = `<span class="step-meta err">error</span>`;
+              } else if (cmdName === "&fetch") {
+                const hm = resHead.match(/HTTP\s+(\d+)/);
+                const rawTag = /\braw\b/.test(cmdArg) || !cmdBody.trim() ? " · raw" : " · aux reader";
+                badge = `<span class="step-meta">${hm ? `HTTP ${esc(hm[1])}` : "ok"}${rawTag}</span>`;
+              } else if (cmdName === "&bash" || cmdName === "&bg") {
+                const em = resHead.match(/exit\s+(-?\d+)(?:\s+\(([^)]+)\))?/);
+                if (em) {
+                  const bad = em[1] !== "0";
+                  badge = `<span class="step-meta ${bad ? "err" : ""}">exit ${esc(em[1])}${em[2] ? ` · ${esc(em[2])}` : ""}</span>`;
+                }
+              } else if (resRest) {
+                const lc = countLines(resRest);
+                badge = `<span class="step-meta">${lc} line${lc === 1 ? "" : "s"}</span>`;
+              } else if (cmdBody) {
+                const lc = countLines(cmdBody);
+                badge = `<span class="step-meta">${lc} line${lc === 1 ? "" : "s"}</span>`;
+              }
 
-          // Assemble inner body (command input + output)
-          const filePathArg = (cmdArg.split(/\s+/)[0] || "").replace(/^["']|["']$/g, "");
-          let inner = "";
-          if (cmdName === "&edit" && cmdBody) {
-            inner += renderEditBody(cmdBody, filePathArg);
-          } else if (cmdName === "&patch" && cmdBody) {
-            inner += `<div class="act-diff">${renderDiffLines(cmdBody, filePathArg)}</div>`;
-          } else if (cmdName === "&bash" || cmdName === "&bg") {
-            if (cmdBody) {
-              inner += `<pre class="act-code cmd-in">${highlightCode(cmdBody, "bash")}</pre>`;
-            }
-            if (resRest) {
-              const trimmed = resRest.length > 16000 ? resRest.slice(0, 16000) + "\n… (truncated)" : resRest;
-              inner += `<pre class="act-code${isErr ? " is-err" : ""}">${esc(trimmed)}</pre>`;
-            } else if (isErr && resHead) {
-              inner += `<pre class="act-code is-err">${esc(resHead)}</pre>`;
-            }
-          } else if (cmdName === "&write" || cmdName === "&append") {
-            if (cmdBody) {
-              const lc = countLines(cmdBody);
-              const trimmed = cmdBody.length > 20000 ? cmdBody.slice(0, 20000) + "\n… (truncated)" : cmdBody;
-              const codeHtml = renderCodeViewer(trimmed, filePathArg, { numbered: true });
-              if (lc > 10) {
-                const openCode = state.openKeys.has(`${cmdKey}-code`);
-                inner += `<details class="act-fold" data-key="${cmdKey}-code"${openCode ? " open" : ""}><summary><span>${esc(resHead || "File content")}</span><span class="muted-text">${lc} lines</span></summary>${codeHtml}</details>`;
+              // Always expose the exact literal tool call text sent by the agent (matching TUI).
+              const rawSnippet = rawCall.length > 16000 ? rawCall.slice(0, 16000) + "\n… (truncated)" : rawCall;
+              const rawCallBox = `
+                <div class="act-call-box" data-raw-call="${esc(rawCall)}">
+                  <div class="act-call-hdr">
+                    <span>Tool call</span>
+                    <button type="button" class="tiny-copy-btn" data-copy-call title="Copy literal tool call">Copy</button>
+                  </div>
+                  <pre class="act-code cmd-in">${esc(rawSnippet)}</pre>
+                </div>`;
+              let inner = "";
+              if (rawCallLines > 28 && (cmdName === "&write" || cmdName === "&patch")) {
+                const openRaw = state.openKeys.has(`${cmdKey}-raw`);
+                inner += `<details class="act-fold" data-key="${cmdKey}-raw"${openRaw ? " open" : ""}><summary><span>Raw tool call (${esc(cmdName)})</span><span class="muted-text">${rawCallLines} lines</span></summary>${rawCallBox}</details>`;
               } else {
-                inner += codeHtml;
+                inner += rawCallBox;
               }
-            }
-            if (isErr && resBody) inner += `<pre class="act-code is-err">${esc(resBody)}</pre>`;
-          } else if (cmdName === "&read") {
-            if (resRest) {
-              const lc = countLines(resRest);
-              const trimmed = resRest.length > 20000 ? resRest.slice(0, 20000) + "\n… (truncated)" : resRest;
-              const isDiff = /\.diff lines=|\.patch lines=/.test(resHead);
-              const bodyHtml = isDiff
-                ? `<div class="act-diff">${renderDiffLines(trimmed, filePathArg)}</div>`
-                : renderReadOutput(trimmed, filePathArg);
-              if (lc > 10) {
-                const openCode = state.openKeys.has(`${cmdKey}-out`);
-                inner += `<details class="act-fold" data-key="${cmdKey}-out"${openCode ? " open" : ""}><summary><span>${esc(resHead)}</span><span class="muted-text">${lc} lines</span></summary>${bodyHtml}</details>`;
-              } else {
-                inner += bodyHtml;
+
+              // Assemble formatted result / diff view below the literal tool call
+              const filePathArg = (cmdArg.split(/\s+/)[0] || "").replace(/^["']|["']$/g, "");
+              if (cmdName === "&edit" && cmdBody) {
+                inner += renderEditBody(cmdBody, filePathArg);
+              } else if (cmdName === "&patch" && cmdBody) {
+                inner += `<div class="act-diff">${renderDiffLines(cmdBody, filePathArg)}</div>`;
+              } else if (cmdName === "&bash" || cmdName === "&bg") {
+                if (resRest) {
+                  const trimmed = resRest.length > 16000 ? resRest.slice(0, 16000) + "\n… (truncated)" : resRest;
+                  inner += `<pre class="act-code${isErr ? " is-err" : ""}">${esc(trimmed)}</pre>`;
+                } else if (isErr && resHead) {
+                  inner += `<pre class="act-code is-err">${esc(resHead)}</pre>`;
+                }
+              } else if (cmdName === "&write" || cmdName === "&append") {
+                if (cmdBody) {
+                  const lc = countLines(cmdBody);
+                  const trimmed = cmdBody.length > 20000 ? cmdBody.slice(0, 20000) + "\n… (truncated)" : cmdBody;
+                  const codeHtml = renderCodeViewer(trimmed, filePathArg, { numbered: true });
+                  if (lc > 10) {
+                    const openCode = state.openKeys.has(`${cmdKey}-code`);
+                    inner += `<details class="act-fold" data-key="${cmdKey}-code"${openCode ? " open" : ""}><summary><span>${esc(resHead || "File content")}</span><span class="muted-text">${lc} lines</span></summary>${codeHtml}</details>`;
+                  } else {
+                    inner += codeHtml;
+                  }
+                }
+                if (isErr && resBody) inner += `<pre class="act-code is-err">${esc(resBody)}</pre>`;
+              } else if (cmdName === "&read") {
+                if (resRest) {
+                  const lc = countLines(resRest);
+                  const trimmed = resRest.length > 20000 ? resRest.slice(0, 20000) + "\n… (truncated)" : resRest;
+                  const isDiff = /\.diff lines=|\.patch lines=/.test(resHead);
+                  const bodyHtml = isDiff
+                    ? `<div class="act-diff">${renderDiffLines(trimmed, filePathArg)}</div>`
+                    : renderReadOutput(trimmed, filePathArg);
+                  if (lc > 10) {
+                    const openCode = state.openKeys.has(`${cmdKey}-out`);
+                    inner += `<details class="act-fold" data-key="${cmdKey}-out"${openCode ? " open" : ""}><summary><span>${esc(resHead)}</span><span class="muted-text">${lc} lines</span></summary>${bodyHtml}</details>`;
+                  } else {
+                    inner += bodyHtml;
+                  }
+                } else if (resHead) {
+                  inner += `<div class="act-note${isErr ? " is-err" : ""}">${esc(resHead)}</div>`;
+                }
+              } else if (cmdName === "&fetch" || cmdName === "&digest") {
+                if (cmdBody && cmdBody.trim()) {
+                  const qLbl =
+                    cmdName === "&fetch"
+                      ? "Extract prompt → auxiliary reader LLM (keeps main context compact)"
+                      : "Digest question → auxiliary reader LLM";
+                  inner += `<div class="act-sublabel">${qLbl}</div><div class="act-query">${esc(cmdBody.trim().slice(0, 4000))}</div>`;
+                }
+                if (isErr && resBody) {
+                  inner += `<pre class="act-code is-err">${esc(resBody)}</pre>`;
+                } else if (resRest) {
+                  const lc = countLines(resRest);
+                  const trimmed = resRest.length > 16000 ? resRest.slice(0, 16000) + "\n… (truncated)" : resRest;
+                  const looksRaw = /\braw\b/.test(cmdArg) || !cmdBody.trim();
+                  const outEl = looksRaw
+                    ? `<pre class="act-code">${esc(trimmed)}</pre>`
+                    : `<div class="act-md msg-body">${renderMarkdown(trimmed)}</div>`;
+                  if (lc > 10) {
+                    const openCode = state.openKeys.has(`${cmdKey}-out`);
+                    inner += `<details class="act-fold" data-key="${cmdKey}-out"${openCode ? " open" : ""}><summary><span>${esc(looksRaw ? "Raw response" : "Extracted response")}</span><span class="muted-text">${lc} lines</span></summary>${outEl}</details>`;
+                  } else {
+                    inner += outEl;
+                  }
+                } else if (resHead) {
+                  inner += `<div class="act-note">${esc(resHead)}</div>`;
+                }
+              } else if (resBody) {
+                const lc = countLines(resBody);
+                const trimmed = resBody.length > 16000 ? resBody.slice(0, 16000) + "\n… (truncated)" : resBody;
+                if (lc > 10) {
+                  const openCode = state.openKeys.has(`${cmdKey}-out`);
+                  inner += `<details class="act-fold" data-key="${cmdKey}-out"${openCode ? " open" : ""}><summary><span>${esc(resHead)}</span><span class="muted-text">${lc} lines</span></summary><pre class="act-code${isErr ? " is-err" : ""}">${esc(trimmed)}</pre></details>`;
+                } else {
+                  inner += `<pre class="act-code${isErr ? " is-err" : ""}">${esc(trimmed)}</pre>`;
+                }
               }
-            } else if (resHead) {
-              inner += `<div class="act-note${isErr ? " is-err" : ""}">${esc(resHead)}</div>`;
-            }
-          } else if (cmdName === "&fetch" || cmdName === "&digest") {
-            if (cmdBody && cmdBody.trim()) {
-              const qLbl =
-                cmdName === "&fetch"
-                  ? "Extract prompt → auxiliary reader LLM (keeps main context compact)"
-                  : "Digest question → auxiliary reader LLM";
-              inner += `<div class="act-sublabel">${qLbl}</div><div class="act-query">${esc(cmdBody.trim().slice(0, 4000))}</div>`;
-            }
-            if (isErr && resBody) {
-              inner += `<pre class="act-code is-err">${esc(resBody)}</pre>`;
-            } else if (resRest) {
-              const lc = countLines(resRest);
-              const trimmed = resRest.length > 16000 ? resRest.slice(0, 16000) + "\n… (truncated)" : resRest;
-              const looksRaw = /\braw\b/.test(cmdArg) || !cmdBody.trim();
-              const outEl = looksRaw
-                ? `<pre class="act-code">${esc(trimmed)}</pre>`
-                : `<div class="act-md msg-body">${renderMarkdown(trimmed)}</div>`;
-              if (lc > 10) {
-                const openCode = state.openKeys.has(`${cmdKey}-out`);
-                inner += `<details class="act-fold" data-key="${cmdKey}-out"${openCode ? " open" : ""}><summary><span>${esc(looksRaw ? "Raw response" : "Extracted response")}</span><span class="muted-text">${lc} lines</span></summary>${outEl}</details>`;
-              } else {
-                inner += outEl;
+              if (diffEv && diffEv.body) {
+                inner += `<div class="act-diff">${renderDiffLines(diffEv.body, filePathArg)}</div>`;
               }
-            } else if (resHead) {
-              inner += `<div class="act-note">${esc(resHead)}</div>`;
-            }
-          } else {
-            if (cmdBody) {
-              inner += `<pre class="act-code cmd-in">${esc(cmdBody.slice(0, 8000))}</pre>`;
-            }
-            if (resBody) {
-              const lc = countLines(resBody);
-              const trimmed = resBody.length > 16000 ? resBody.slice(0, 16000) + "\n… (truncated)" : resBody;
-              if (lc > 10) {
-                const openCode = state.openKeys.has(`${cmdKey}-out`);
-                inner += `<details class="act-fold" data-key="${cmdKey}-out"${openCode ? " open" : ""}><summary><span>${esc(resHead)}</span><span class="muted-text">${lc} lines</span></summary><pre class="act-code${isErr ? " is-err" : ""}">${esc(trimmed)}</pre></details>`;
-              } else {
-                inner += `<pre class="act-code${isErr ? " is-err" : ""}">${esc(trimmed)}</pre>`;
-              }
-            }
-          }
-          if (diffEv && diffEv.body) {
-            inner += `<div class="act-diff">${renderDiffLines(diffEv.body, filePathArg)}</div>`;
-          }
 
               stepParts.push(`
-                <div class="act-cmd">
-                  <div class="act-cmd-head">
+                <details class="act-cmd" data-key="${cmdKey}"${cmdOpen ? " open" : ""}>
+                  <summary class="act-cmd-head" title="Click to inspect exact tool call &amp; output">
                     <span class="step-dot ${isErr ? "err" : "ok"}"></span>
                     <span class="act-cmd-verb">${esc(cmdName)}</span>
                     ${cmdArg ? `<span class="act-cmd-arg" title="${esc(cmdArg)}">${esc(cmdArg)}</span>` : ""}
                     ${badge}
-                  </div>
-                  ${inner ? `<div class="act-cmd-body">${inner}</div>` : ""}
-                </div>`);
+                    <span class="chev" aria-hidden="true"></span>
+                  </summary>
+                  <div class="act-cmd-body">${inner}</div>
+                </details>`);
             } else if (ev.kind === "diff") {
               stepParts.push(`<div class="act-cmd"><div class="act-diff">${renderDiffLines(ev.body)}</div></div>`);
             } else if (ev.kind === "aborted") {
@@ -1628,6 +1676,10 @@
     // Single orphan thought (no statuses/actions): keep as one clean collapsed row.
     if (seg.items.length === 1 && seg.items[0].kind === "thought") {
       return `<div class="work-rail">${seg.items[0].html}</div>`;
+    }
+    // Single completed action step: render directly so clicking it opens tool calls in one click.
+    if (seg.items.length === 1 && seg.items[0].kind === "status") {
+      return `<div class="work-rail">${renderStatusBlock(sid, seg.items[0].entry, false)}</div>`;
     }
     // Completed work sequence -> collapse the entire wall behind a single clean step-list toggle!
     const statusItems = seg.items.filter((it) => it.kind === "status");
@@ -1823,14 +1875,20 @@
         ? `<span class="step-meta">${lines} line${lines === 1 ? "" : "s"}</span>`
         : "";
     const head = `<span class="step-dot ${st}"></span><span class="act-cmd-verb">&amp;${esc(t.name)}</span>${t.argument ? `<span class="act-cmd-arg" title="${esc(t.argument)}">${esc(t.argument)}</span>` : ""}${meta}`;
+    const rawLiveCall = `&${t.name}${t.argument ? " " + t.argument : ""}${t.body ? "\n" + t.body : ""}`;
+    const rawLiveBox = `
+      <div class="act-call-box" data-raw-call="${esc(rawLiveCall)}">
+        <div class="act-call-hdr">
+          <span>Tool call</span>
+          <button type="button" class="tiny-copy-btn" data-copy-call title="Copy literal tool call">Copy</button>
+        </div>
+        <pre class="act-code cmd-in">${esc(rawLiveCall.slice(0, 8000))}</pre>
+      </div>`;
     const isAuxReader = t.name === "fetch" || t.name === "digest";
     const bodyNote =
       isAuxReader && t.body && t.body.trim()
         ? `<div class="act-sublabel">${t.name === "fetch" ? "Extract prompt → auxiliary reader LLM" : "Digest question → auxiliary reader LLM"}</div><div class="act-query">${esc(t.body.trim().slice(0, 1000))}</div>`
         : "";
-    if (!out && !bodyNote) {
-      return `<div class="act-cmd live"><div class="act-cmd-head">${head}</div></div>`;
-    }
     const outHtml = out
       ? t.name === "read" && st !== "err"
         ? renderReadOutput(out.slice(0, 12000), (t.argument || "").split(/\s+/)[0])
@@ -1840,8 +1898,8 @@
       : "";
     return `
       <details class="act-cmd live" data-key="${key}"${open ? " open" : ""}>
-        <summary class="act-cmd-head">${head}<span class="chev" aria-hidden="true"></span></summary>
-        <div class="act-cmd-body">${bodyNote}${outHtml}</div>
+        <summary class="act-cmd-head" title="Click to inspect tool call">${head}<span class="chev" aria-hidden="true"></span></summary>
+        <div class="act-cmd-body">${rawLiveBox}${bodyNote}${outHtml}</div>
       </details>`;
   }
 
@@ -2073,6 +2131,7 @@
         if (!(d instanceof HTMLDetailsElement) || !d.dataset.key) return;
         if (d.open) {
           state.openKeys.add(d.dataset.key);
+          state.openKeys.delete(`closed:${d.dataset.key}`);
           if (d.classList.contains("status-block") && state.activeSession) {
             const turns = (d.dataset.turns || "").split(",").map(Number).filter(Boolean);
             const entry = state.statusEntries.get(d.dataset.key);
@@ -2084,6 +2143,9 @@
           }
         } else {
           state.openKeys.delete(d.dataset.key);
+          if (d.classList.contains("act-cmd")) {
+            state.openKeys.add(`closed:${d.dataset.key}`);
+          }
         }
       },
       true
@@ -2093,15 +2155,24 @@
       const copyCode = ev.target.closest(".copy-code-btn");
       if (copyCode) {
         const code = copyCode.closest(".code-block-wrap").querySelector("code");
-        navigator.clipboard.writeText(code ? code.textContent : "");
+        copyText(code ? code.textContent : "");
         copyCode.textContent = "Copied";
         setTimeout(() => (copyCode.textContent = "Copy"), 1400);
+        return;
+      }
+      const copyCall = ev.target.closest("[data-copy-call]");
+      if (copyCall) {
+        ev.stopPropagation();
+        const box = copyCall.closest("[data-raw-call]");
+        copyText((box && box.dataset.rawCall) || "");
+        copyCall.textContent = "Copied";
+        setTimeout(() => (copyCall.textContent = "Copy"), 1400);
         return;
       }
       const copyMsg = ev.target.closest("[data-copy-msg]");
       if (copyMsg) {
         const card = copyMsg.closest("[data-raw]");
-        navigator.clipboard.writeText((card && card.dataset.raw) || "");
+        copyText((card && card.dataset.raw) || "");
         copyMsg.textContent = "Copied";
         setTimeout(() => (copyMsg.textContent = "Copy"), 1400);
         return;
@@ -2115,7 +2186,7 @@
       const copyThink = ev.target.closest("[data-copy-think]");
       if (copyThink) {
         const body = copyThink.closest(".think-body-wrap").querySelector(".think-body");
-        navigator.clipboard.writeText(body ? body.textContent : "");
+        copyText(body ? body.textContent : "");
         copyThink.textContent = "Copied";
         setTimeout(() => (copyThink.textContent = "Copy"), 1400);
         return;
@@ -2289,7 +2360,7 @@
         : `Persona: ${mode}`;
     }
 
-    // Build mode cards: Agent Coding, Chat, Custom, plus installed Persona addons
+    // Build ONLY built-in mode cards here — Personas live in their own separated section below.
     const grid = $("mode-cards-grid");
     if (grid) {
       const cards = [
@@ -2312,14 +2383,6 @@
           desc: "Unlock full manual control over packs, individual commands, identity & system prompt.",
         },
       ];
-      (prof.personas || []).forEach((ps) => {
-        cards.push({
-          id: ps.name,
-          name: ps.agent_name || ps.name,
-          badge: ps.has_watcher ? "persona · watch" : "persona",
-          desc: ps.description || `Custom persona addon (${ps.name})`,
-        });
-      });
       grid.innerHTML = cards
         .map(
           (c) => `
@@ -2343,17 +2406,17 @@
     const chatBanner = $("chat-mode-banner");
     const packsWrap = $("packs-lists-wrap");
     const isCustom = mode === "custom";
-    state.builtinLocked = !isCustom && !isChat;
+    const isPersonaMode = !isCoding && !isChat && !isCustom;
+    state.builtinLocked = isCoding;
     const editorCard = $("profile-editor-card");
-    if (editorCard) editorCard.hidden = state.builtinLocked;
+    if (editorCard) editorCard.hidden = !isCustom && !isChat;
     const lockBanner = $("builtin-mode-banner");
     if (lockBanner) {
-      lockBanner.hidden = !state.builtinLocked;
-      if (state.builtinLocked) {
-        const isPersona = !isCoding && !isChat && !isCustom;
-        const msg = isPersona
-          ? `<strong>${esc(modeDisplayLabel(mode))}</strong> persona controls its packs, commands, identity and prompt. Edit the persona file below or switch to <strong>Custom</strong> for manual control.`
-          : `<strong>Agent Coding</strong> is a built-in preset — its packs, commands, identity and prompt are fixed. Switch to <strong>Custom</strong> to customize them.`;
+      lockBanner.hidden = isCustom || isChat;
+      if (!isCustom && !isChat) {
+        const msg = isPersonaMode
+          ? `Persona <strong>${esc(modeDisplayLabel(mode))}</strong> is active — it sets agent identity, prompt &amp; own skills, and locks only the packs it forces ON/OFF. Non-forced packs remain freely toggleable below.`
+          : `<strong>Agent Coding</strong> is a built-in preset — built-in packs are fixed while custom packs can be toggled freely. Switch to <strong>Custom</strong> to edit everything.`;
         lockBanner.innerHTML = `<div class="banner-text">${msg}</div><button type="button" class="btn-ghost btn-sm" id="btn-switch-custom">Switch to Custom</button>`;
         const swBtn = lockBanner.querySelector("#btn-switch-custom");
         if (swBtn) swBtn.addEventListener("click", () => switchAgentMode("custom"));
@@ -2361,8 +2424,10 @@
     }
     const builtinHint = $("builtin-packs-hint");
     if (builtinHint) {
-      builtinHint.textContent = state.builtinLocked
-        ? `Managed by ${modeDisplayLabel(mode)} (read-only)`
+      builtinHint.textContent = isCoding
+        ? "Managed by Agent Coding (read-only)"
+        : isPersonaMode
+        ? `Packs forced by ${modeDisplayLabel(mode)} are locked; others can be toggled freely`
         : "Toggle any pack or individual &command below";
     }
     if (idRow) idRow.hidden = isChat;
@@ -2377,8 +2442,6 @@
     if (pSub) {
       pSub.textContent = isChat
         ? "Sent directly as the model's system message (leave empty for no system prompt)."
-        : isCoding
-        ? "Add extra system instructions on top of Agent Coding, or switch to Custom / Chat above."
         : "Full control over agent identity, custom system prompt, and core protocol commands.";
     }
     if (pLbl) pLbl.textContent = isChat ? "System Prompt (sent verbatim)" : "Custom System Prompt";
@@ -2387,6 +2450,168 @@
     if ($("prof-agent-role")) $("prof-agent-role").value = prof.role_description || "";
     if ($("prof-system-prompt")) $("prof-system-prompt").value = prof.system_prompt || "";
     if ($("prof-replace-prompt")) $("prof-replace-prompt").checked = !!prof.replace_system_prompt;
+
+    if (prof.personas) {
+      state.personas = prof.personas;
+      renderPersonasGrid();
+    }
+  }
+
+  function renderPathRows(containerId, rows) {
+    const box = $(containerId);
+    if (!box) return;
+    box.innerHTML = rows
+      .filter((r) => r.path)
+      .map(
+        (r) =>
+          `<div class="path-row"><span class="path-key">${esc(r.label)}</span><code class="path-val" title="Click to copy" data-copy-path="${esc(r.path)}">${esc(r.path)}</code></div>`
+      )
+      .join("");
+    box.querySelectorAll("[data-copy-path]").forEach((el) => {
+      el.addEventListener("click", async () => {
+        const ok = await copyText(el.dataset.copyPath || "");
+        toast(ok ? "Path copied" : "Failed to copy path", ok ? "ok" : "err");
+      });
+    });
+  }
+
+  function splitCsvNames(s) {
+    return String(s || "")
+      .split(",")
+      .map((x) => x.trim())
+      .filter(Boolean);
+  }
+
+  function renderPersonasGrid() {
+    const grid = $("personas-grid");
+    if (!grid) return;
+    const personas = state.personas || [];
+    const activeMode = (state.profile && state.profile.mode) || "agent-coding";
+    const cnt = $("personas-count");
+    if (cnt) cnt.textContent = `${personas.length} persona${personas.length === 1 ? "" : "s"}`;
+
+    renderPathRows("personas-paths", [
+      { label: "Global", path: state.personasMeta.personas_dir },
+      { label: "Workspace", path: state.personasMeta.workspace_personas_dir },
+    ]);
+
+    if (!personas.length) {
+      grid.innerHTML = `<div class="card"><p class="muted-text" style="margin:0">No custom personas yet. Drop a <code>.lua</code> / <code>.ini</code> persona file above, click <strong>Upload File…</strong>, or use <strong>AI Build Persona</strong> to create one with custom identity, skills, and forced pack rules.</p></div>`;
+      return;
+    }
+
+    grid.innerHTML = personas
+      .map((ps) => {
+        const isActive = activeMode.toLowerCase() === (ps.name || "").toLowerCase();
+        const forcedOn = [...new Set([...splitCsvNames(ps.force_enable_packs), ...splitCsvNames(ps.preset_packs).filter((x) => x !== "none")])];
+        const forcedOff = splitCsvNames(ps.force_disable_packs);
+        const skills = ps.skills || [];
+        const cmds = ps.commands || [];
+        const rulesHtml = [
+          ...forcedOn.map((n) => `<span class="rule-chip on" title="Forced ON when persona is active">+${esc(n)}</span>`),
+          ...forcedOff.map((n) => `<span class="rule-chip off" title="Forced OFF when persona is active">-${esc(n)}</span>`),
+          ...skills.map((s) => `<span class="rule-chip skill" title="${esc(s.summary || "Persona skill")}">skill:${esc(s.name)}</span>`),
+          ...cmds.map((c) => `<span class="rule-chip" title="${esc(c.description || c.signature)}">&amp;${esc(c.name)}</span>`),
+        ].join("");
+        return `
+          <div class="pack-card persona-card ${isActive ? "active enabled" : ""}">
+            <div class="pack-card-hdr">
+              <div class="pack-title-row">
+                <span class="pack-name">${esc(ps.agent_name || ps.name)}</span>
+                <span class="pack-kind custom">${isActive ? "active" : "persona"}</span>
+                ${ps.agent_name && ps.agent_name !== ps.name ? `<span class="pack-kind">${esc(ps.name)}</span>` : ""}
+                ${ps.has_watcher ? `<span class="pack-kind">watch · ${ps.watch_interval_sec || 30}s</span>` : ""}
+              </div>
+              <button type="button" class="${isActive ? "btn-ghost btn-sm" : "btn-primary btn-sm"} persona-activate-btn" data-persona="${esc(ps.name)}">${isActive ? "Active" : "Activate"}</button>
+            </div>
+            <p class="pack-desc">${esc(ps.description || ps.role_description || "Custom agent persona")}</p>
+            ${rulesHtml ? `<div class="persona-rules-row">${rulesHtml}</div>` : ""}
+            <div class="pack-card-foot">
+              <span class="muted-text" style="font-size:11px;font-family:var(--font-mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0" title="${esc(ps.source_path || "")}">${esc(ps.source_path || "in-memory")}</span>
+              <div style="display:flex;gap:6px;flex-shrink:0">
+                ${ps.source_path ? `<button type="button" class="chip-btn edit-persona-btn" style="white-space:nowrap" data-persona="${esc(ps.name)}">${ps.source_path.endsWith(".lua") ? "Edit Lua" : "Edit INI"}</button>` : ""}
+                <button type="button" class="chip-btn del-persona-btn" data-persona="${esc(ps.name)}" style="color:var(--removed);white-space:nowrap">Delete</button>
+              </div>
+            </div>
+          </div>`;
+      })
+      .join("");
+
+    grid.querySelectorAll(".persona-activate-btn").forEach((b) => {
+      b.addEventListener("click", () => {
+        const name = b.dataset.persona;
+        const cur = (state.profile && state.profile.mode) || "agent-coding";
+        if (cur.toLowerCase() === name.toLowerCase()) {
+          switchAgentMode("agent-coding");
+        } else {
+          switchAgentMode(name);
+        }
+      });
+    });
+    grid.querySelectorAll(".edit-persona-btn").forEach((b) => {
+      b.addEventListener("click", async () => {
+        const ps = (state.personas || []).find((x) => x.name === b.dataset.persona);
+        if (!ps) return;
+        try {
+          const src = await api(`/api/personas/${encodeURIComponent(ps.name)}/source`);
+          const isLua = !!src.is_lua || (ps.source_path && ps.source_path.endsWith(".lua"));
+          openPackInstallModal({
+            title: `Edit Persona: ${ps.name}`,
+            kind: "persona",
+            filename: `${ps.name}.${isLua ? "lua" : "ini"}`,
+            content: src.content || "",
+            scope: ps.source_path && ps.source_path.includes(".colosseum") ? "workspace" : "global",
+          });
+        } catch (e) {
+          toast(e.message, "err");
+        }
+      });
+    });
+    grid.querySelectorAll(".del-persona-btn").forEach((b) => {
+      b.addEventListener("click", async () => {
+        const name = b.dataset.persona;
+        if (!confirm(`Delete persona '${name}' from disk?`)) return;
+        try {
+          await api(`/api/personas/${encodeURIComponent(name)}`, { method: "DELETE" });
+          await Promise.all([loadProfile(), loadPacks()]);
+          if (!$("prompt-preview-card").hidden) await loadPromptPreview();
+          toast(`Deleted persona '${name}'`);
+        } catch (e) {
+          toast(e.message, "err");
+        }
+      });
+    });
+  }
+
+  async function uploadAddonFiles(fileList, kind = "pack") {
+    const files = Array.from(fileList || []).filter((f) => /\.(lua|ini)$/i.test(f.name));
+    if (!files.length) {
+      toast("Select or drop .lua or .ini files", "err");
+      return;
+    }
+    const endpoint = kind === "persona" ? "/api/personas/install" : "/api/packs/install";
+    const installed = [];
+    const errors = [];
+    for (const file of files) {
+      try {
+        const content = await file.text();
+        const res = await api(endpoint, {
+          method: "POST",
+          body: { filename: file.name, content, scope: "global" },
+        });
+        installed.push(res.name || file.name);
+      } catch (err) {
+        errors.push(`${file.name}: ${err.message}`);
+      }
+    }
+    await Promise.all([loadProfile(), loadPacks()]);
+    if (!$("prompt-preview-card").hidden) await loadPromptPreview();
+    if (installed.length) {
+      toast(`Installed ${kind}${installed.length > 1 ? "s" : ""}: ${installed.join(", ")}`);
+    }
+    if (errors.length) {
+      toast(errors.join(" · "), "err");
+    }
   }
 
   async function loadProfile() {
@@ -2437,11 +2662,21 @@
 
   async function loadPacks() {
     const res = await api("/api/packs");
-    state.packs = res.packs || [];
+    state.packs = (res.packs || []).filter((p) => !p.is_persona);
     state.packsMeta = {
       packs_dir: res.packs_dir || "",
       workspace_packs_dir: res.workspace_packs_dir || "",
     };
+    state.personas = res.personas || state.personas || [];
+    state.personasMeta = {
+      personas_dir: res.personas_dir || state.personasMeta.personas_dir || "",
+      workspace_personas_dir: res.workspace_personas_dir || state.personasMeta.workspace_personas_dir || "",
+    };
+    if (res.profile) {
+      state.profile = res.profile;
+    }
+    renderPersonasGrid();
+
     const enabledCount = state.packs.filter((p) => p.enabled).length;
     $("badge-packs").textContent = `${enabledCount}/${state.packs.length}`;
     $("composer-packs-chip").textContent = `Packs: ${enabledCount}/${state.packs.length}`;
@@ -2451,37 +2686,40 @@
       .map((p) => `<span class="pack-pill ${p.builtin ? "" : "custom"} ${p.enabled ? "" : "off"}">${esc(p.name)}</span>`)
       .join("");
 
-    // Packs Studio view
-    const pathRows = [];
-    if (state.packsMeta.packs_dir) {
-      pathRows.push(`<div class="path-row"><span class="path-key">Global</span><code class="path-val" title="Click to copy" data-copy-path="${esc(state.packsMeta.packs_dir)}">${esc(state.packsMeta.packs_dir)}</code></div>`);
-    }
-    if (state.packsMeta.workspace_packs_dir) {
-      pathRows.push(`<div class="path-row"><span class="path-key">Workspace</span><code class="path-val" title="Click to copy" data-copy-path="${esc(state.packsMeta.workspace_packs_dir)}">${esc(state.packsMeta.workspace_packs_dir)}</code></div>`);
-    }
-    $("packs-paths").innerHTML = pathRows.join("");
-    $("packs-paths").querySelectorAll("[data-copy-path]").forEach((el) => {
-      el.addEventListener("click", () => {
-        copyText(el.dataset.copyPath || "");
-        toast("Path copied");
-      });
-    });
+    renderPathRows("packs-paths", [
+      { label: "Global", path: state.packsMeta.packs_dir },
+      { label: "Workspace", path: state.packsMeta.workspace_packs_dir },
+    ]);
 
     const builtins = state.packs.filter((p) => p.builtin);
     const customs = state.packs.filter((p) => !p.builtin);
     $("custom-packs-count").textContent = `${customs.length} custom pack${customs.length === 1 ? "" : "s"}`;
 
-    const renderCard = (pk) => `
+    const activeLabel = modeDisplayLabel(state.profile ? state.profile.mode : "agent-coding");
+    const renderCard = (pk) => {
+      const forced = pk.forced || "";
+      const isForced = forced === "on" || forced === "off";
+      const forcedBadge =
+        forced === "on"
+          ? `<span class="forced-badge on" title="Forced ON by ${esc(activeLabel)}">forced on</span>`
+          : forced === "off"
+          ? `<span class="forced-badge off" title="Forced OFF by ${esc(activeLabel)}">forced off</span>`
+          : "";
+      const lockTip = isForced
+        ? `Forced ${forced.toUpperCase()} by ${activeLabel}`
+        : `Toggle ${pk.name} pack`;
+      return `
       <div class="pack-card ${pk.enabled ? "enabled" : "disabled"}">
         <div class="pack-card-hdr">
           <div class="pack-title-row">
             <span class="pack-name">${esc(pk.name)}</span>
-            <span class="pack-kind ${pk.builtin ? "" : "custom"}">${pk.builtin ? "built-in" : pk.is_persona ? "persona" : "custom"}</span>
+            <span class="pack-kind ${pk.builtin ? "" : "custom"}">${pk.builtin ? "built-in" : "custom"}</span>
+            ${forcedBadge}
             ${pk.has_watcher ? `<span class="pack-kind">watch · ${pk.watch_interval_sec || 30}s</span>` : ""}
             ${(pk.skills && pk.skills.length) ? `<span class="pack-kind">${pk.skills.length} skill${pk.skills.length === 1 ? "" : "s"}</span>` : ""}
           </div>
-          <label class="switch ${pk.builtin && state.builtinLocked ? "locked" : ""}" title="${pk.builtin && state.builtinLocked ? "Fixed by the built-in mode — switch to Custom to change" : `Toggle ${esc(pk.name)} pack`}">
-            <input type="checkbox" class="pack-toggle" data-pack="${esc(pk.name)}" ${pk.enabled ? "checked" : ""} ${pk.builtin && state.builtinLocked ? "disabled" : ""}>
+          <label class="switch ${isForced ? "locked" : ""}" title="${esc(lockTip)}">
+            <input type="checkbox" class="pack-toggle" data-pack="${esc(pk.name)}" ${pk.enabled ? "checked" : ""} ${isForced ? "disabled" : ""}>
             <span class="slider"></span>
           </label>
         </div>
@@ -2490,10 +2728,10 @@
           ${(pk.commands || [])
             .map((c) => {
               const isSubOnly = !!c.subagent_only;
-              const isLocked = !!(pk.builtin && state.builtinLocked);
+              const isLocked = isForced;
               const cls = `cmd-chip ${c.enabled ? "" : "off"}${isSubOnly ? " subagent-only" : ""}${isLocked ? " locked" : ""}`;
               const tip = isLocked
-                ? `${c.signature} — Fixed by ${modeDisplayLabel(state.profile ? state.profile.mode : "agent-coding")}; switch to Custom to toggle`
+                ? `${c.signature} — Forced ${forced.toUpperCase()} by ${activeLabel}`
                 : isSubOnly
                 ? `${c.signature} — Always enabled for subagents (depth ≥ 1); main agent replies with &say.`
                 : `${c.signature} — ${c.description}${c.custom ? ` [${c.handler}]` : ""}`;
@@ -2505,7 +2743,7 @@
         ${
           !pk.builtin
             ? `<div class="pack-card-foot">
-                <span class="muted-text" style="font-size:11px;font-family:var(--font-mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0">${esc(pk.source_path || "in-memory")}</span>
+                <span class="muted-text" style="font-size:11px;font-family:var(--font-mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0" title="${esc(pk.source_path || "")}">${esc(pk.source_path || "in-memory")}</span>
                 <div style="display:flex;gap:6px;flex-shrink:0">
                   ${pk.source_path ? `<button type="button" class="chip-btn edit-code-btn" style="white-space:nowrap" data-pack="${esc(pk.name)}">${pk.source_path.endsWith(".lua") ? "Edit Lua" : "Edit INI"}</button>` : ""}
                   ${!pk.source_path || !pk.source_path.endsWith(".lua") ? `<button type="button" class="chip-btn edit-pack-btn" style="white-space:nowrap" data-pack="${esc(pk.name)}">${pk.source_path ? "Form" : "Edit"}</button>` : ""}
@@ -2515,11 +2753,12 @@
             : ""
         }
       </div>`;
+    };
 
     $("builtin-packs-grid").innerHTML = builtins.map(renderCard).join("");
     $("custom-packs-grid").innerHTML = customs.length
       ? customs.map(renderCard).join("")
-      : `<div class="card"><p class="muted-text" style="margin:0">No custom packs yet. Click <strong>+ New Custom Pack</strong> to add your own <code>&amp;</code> commands backed by local scripts (<code>exec</code>), HTTP webhooks, or external client callbacks.</p></div>`;
+      : `<div class="card"><p class="muted-text" style="margin:0">No custom packs yet. Drop a <code>.lua</code> / <code>.ini</code> pack file above, click <strong>Upload File…</strong>, or use <strong>AI Build Pack</strong> to generate one.</p></div>`;
 
     document.querySelectorAll(".pack-toggle").forEach((inp) => {
       inp.addEventListener("change", async () => {
@@ -2540,8 +2779,9 @@
 
     document.querySelectorAll(".cmd-chip").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        if (state.builtinLocked && state.packs.some((p) => p.name === btn.dataset.pack && p.builtin)) {
-          toast("Built-in mode is fixed — switch to Custom to change commands.");
+        const pk = state.packs.find((p) => p.name === btn.dataset.pack);
+        if (pk && pk.forced) {
+          toast(`Pack '${pk.name}' is forced ${pk.forced.toUpperCase()} by ${activeLabel}.`);
           return;
         }
         if (btn.dataset.subagentOnly === "1") {
@@ -2570,7 +2810,8 @@
           const src = await api(`/api/packs/${encodeURIComponent(pk.name)}/source`);
           const isLua = !!src.is_lua || (pk.source_path && pk.source_path.endsWith(".lua"));
           openPackInstallModal({
-            title: `Edit ${isLua ? "LuaJIT" : "INI"} Addon: ${pk.name}`,
+            title: `Edit ${isLua ? "LuaJIT" : "INI"} Pack: ${pk.name}`,
+            kind: "pack",
             filename: `${pk.name}.${isLua ? "lua" : "ini"}`,
             content: src.content || "",
             scope: pk.source_path && pk.source_path.includes(".colosseum") ? "workspace" : "global",
@@ -2589,10 +2830,11 @@
     });
     document.querySelectorAll(".del-pack-btn").forEach((b) => {
       b.addEventListener("click", async () => {
-        if (!confirm(`Delete custom pack '${b.dataset.pack}'?`)) return;
+        if (!confirm(`Delete custom pack '${b.dataset.pack}' from disk?`)) return;
         try {
           await api(`/api/packs/${encodeURIComponent(b.dataset.pack)}`, { method: "DELETE" });
           await Promise.all([loadProfile(), loadPacks()]);
+          if (!$("prompt-preview-card").hidden) await loadPromptPreview();
           toast(`Deleted pack '${b.dataset.pack}'`);
         } catch (e) {
           toast(e.message, "err");
@@ -2603,11 +2845,35 @@
     renderPlaygroundPacks();
   }
 
+  function syncPromptPreviewBtn() {
+    const card = $("prompt-preview-card");
+    const btn = $("btn-packs-prompt");
+    if (!card || !btn) return;
+    const visible = !card.hidden;
+    btn.classList.toggle("active", visible);
+    btn.textContent = visible ? "Hide Prompt" : "Preview Prompt";
+  }
+
   async function loadPromptPreview() {
     const res = await api("/api/prompt");
     $("prompt-preview-card").hidden = false;
     $("prompt-code").textContent = res.prompt || "";
     $("prompt-meta").textContent = `${(res.chars || 0).toLocaleString()} chars · ~${(res.approx_tokens || 0).toLocaleString()} tokens`;
+    syncPromptPreviewBtn();
+  }
+
+  async function togglePromptPreview() {
+    const card = $("prompt-preview-card");
+    if (!card.hidden) {
+      card.hidden = true;
+      syncPromptPreviewBtn();
+      return;
+    }
+    try {
+      await loadPromptPreview();
+    } catch (e) {
+      toast(e.message, "err");
+    }
   }
 
   const LUA_ADDON_TEMPLATE = `-- Colosseum Harness LuaJIT Addon / Persona
@@ -2698,51 +2964,25 @@ return {
 `,
     },
     "lua-persona": {
-      filename: "monitor-bot.lua",
-      content: `-- Autonomous Persona with zero-token Lua watcher + bundled skill
+      filename: "security-auditor.lua",
+      kind: "persona",
+      content: `-- Colosseum Persona: sets agent identity, system prompt, own skills & forced packs ON/OFF
 return {
-  name = "monitor-bot",
-  description = "Autonomous monitoring persona with stateful watcher",
+  name = "security-auditor",
+  description = "Read-only security reviewer persona with forced pack rules and OWASP skill",
   persona = true,
   agent_name = "Sentinel",
-  role = "autonomous monitoring assistant",
-  replace_prompt = true,
-  system_prompt = "You are Sentinel. Inspect alerts with &check, log notes with &journal, and finish each cycle with &final.",
-  packs = { "web", "skills" },
-  enable = { "timer", "wait", "say", "final" },
-  disable = { "status", "ask", "plan", "todo" },
-  wake_interval = 900,
-  wake_prompt = "Periodic check: inspect health and summarize changes.",
-  watch_interval = 30,
+  role = "an application security auditor",
+  replace_prompt = false,
+  system_prompt = "You are Sentinel, a careful security reviewer. Inspect code and dependencies thoroughly, cite exact file:line evidence, and never run destructive shell commands.",
+  -- Force specific packs ON and OFF (works for BOTH built-in & custom packs!).
+  -- Any pack not listed here stays freely toggleable by the user.
+  enable_packs = { "fs", "skills" },
+  disable_packs = { "exec", "web" },
   skills = {
-    ["runbook"] = "Escalate immediately on HTTP 5xx. Keep reports under 5 bullet points."
-  },
-  -- Runs on a timer with ZERO LLM tokens; return a string to wake the model.
-  watch = function(ctx)
-    local n = tonumber(colo.state_get("ticks") or "0") + 1
-    colo.state_set("ticks", tostring(n))
-    return nil
-  end,
-  commands = {
-    check = {
-      signature = "&check <url>",
-      description = "HTTP GET an endpoint and report status.",
-      header = true,
-      body = false,
-      run = function(ctx)
-        if ctx.arg == "" then return colo.err("missing <url>") end
-        local r = colo.http("GET", ctx.arg)
-        if not r.ok then return colo.err(r.error or ("HTTP " .. tostring(r.status))) end
-        return colo.ok("HTTP " .. r.status .. " (" .. #r.body .. " bytes)")
-      end
-    },
-    journal = {
-      handler = "event",
-      signature = "&journal <topic>",
-      description = "Body: note to store in the session log (no script).",
-      header = true,
-      body = true,
-      reply = "Journal entry recorded."
+    ["owasp-audit"] = {
+      summary = "OWASP Top 10 & injection/auth review checklist",
+      body = "# Security Audit Checklist\n1. Check input validation, SQL/shell injection, path traversal.\n2. Verify auth/permission checks on every endpoint.\n3. Check secret handling and error leakage."
     }
   }
 }
@@ -2792,6 +3032,230 @@ body = Always verify status codes before escalating. Keep updates brief.
     return fn.endsWith(".ini") || fn.endsWith(".cfg") || fn.endsWith(".conf") ? "ini" : "lua";
   }
 
+  function setEditorKind(kind) {
+    state.editorKind = kind === "persona" ? "persona" : "pack";
+    const kb = $("pi-kind-badge");
+    if (kb) kb.textContent = state.editorKind === "persona" ? "PERSONA" : "PACK";
+    document.querySelectorAll("#pi-kind-toggle .seg-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.kind === state.editorKind);
+    });
+    const saveBtn = $("btn-pi-save");
+    if (saveBtn) {
+      saveBtn.textContent = state.editorKind === "persona" ? "Save Persona" : "Save & Enable Pack";
+    }
+  }
+
+  function setEditorFullscreen(on) {
+    state.editorFullscreen = !!on;
+    const dlg = $("pack-editor-dialog");
+    const bd = $("pack-install-modal");
+    const btn = $("btn-pi-fullscreen");
+    if (dlg) dlg.classList.toggle("fullscreen", state.editorFullscreen);
+    if (bd) bd.classList.toggle("editor-fullscreen", state.editorFullscreen);
+    if (btn) {
+      btn.classList.toggle("active", state.editorFullscreen);
+      btn.textContent = state.editorFullscreen ? "⤡ Exit Fullscreen" : "⛶ Fullscreen";
+    }
+    requestAnimationFrame(syncPackEditorView);
+  }
+
+  function refreshAiBuilderModelBadge() {
+    const el = $("pi-ai-model-badge");
+    if (!el) return;
+    const st = state.status;
+    if (st && st.connected && st.model) {
+      el.textContent = `${st.provider_name || st.provider_kind || "provider"} · ${st.model}`;
+    } else {
+      el.textContent = "Not connected — configure a provider first";
+    }
+  }
+
+  function setAiBuilderOpen(on) {
+    state.aiBuilderOpen = !!on;
+    const pane = $("pi-ai-pane");
+    const btn = $("btn-pi-ai-toggle");
+    if (pane) pane.hidden = !state.aiBuilderOpen;
+    if (btn) btn.classList.toggle("active", state.aiBuilderOpen);
+    refreshAiBuilderModelBadge();
+    if (state.aiBuilderOpen && $("pi-ai-prompt")) {
+      requestAnimationFrame(() => $("pi-ai-prompt").focus());
+    }
+  }
+
+  function setEditorValStatus(kind, msg) {
+    const el = $("pi-val-status");
+    if (!el) return;
+    if (!msg) {
+      el.hidden = true;
+      el.textContent = "";
+      el.className = "editor-val-badge";
+      return;
+    }
+    el.hidden = false;
+    el.className = `editor-val-badge ${kind}`;
+    el.textContent = msg;
+  }
+
+  function renderAiBuilderLog() {
+    const log = $("pi-ai-log");
+    const empty = $("pi-ai-empty");
+    if (!log) return;
+    const items = state.aiBuilderHistory || [];
+    if (!items.length) {
+      if (empty) empty.hidden = false;
+      log.querySelectorAll(".editor-ai-msg").forEach((n) => n.remove());
+      return;
+    }
+    if (empty) empty.hidden = true;
+    log.querySelectorAll(".editor-ai-msg").forEach((n) => n.remove());
+    for (const m of items) {
+      const div = document.createElement("div");
+      div.className = `editor-ai-msg ${m.role === "user" ? "user" : m.isErr ? "ai err" : "ai"}`;
+      if (m.meta) {
+        const meta = document.createElement("div");
+        meta.className = "editor-ai-meta";
+        meta.innerHTML = m.meta;
+        div.appendChild(meta);
+      }
+      const body = document.createElement("div");
+      if (m.role === "assistant" && !m.isErr) {
+        body.className = "msg-body";
+        body.innerHTML = renderMarkdown(m.text || "");
+      } else {
+        body.textContent = m.text || "";
+      }
+      div.appendChild(body);
+      log.appendChild(div);
+    }
+    log.scrollTop = log.scrollHeight;
+  }
+
+  async function validatePackEditor() {
+    const content = $("pi-content").value;
+    const filename = $("pi-filename").value.trim() || "addon.lua";
+    if (!content.trim()) {
+      setEditorValStatus("err", "Editor is empty");
+      return false;
+    }
+    setEditorValStatus("", "Validating…");
+    try {
+      const res = await api("/api/packs/validate", {
+        method: "POST",
+        body: { filename, content, kind: state.editorKind },
+      });
+      if (res.valid) {
+        const cmds = (res.commands || []).length;
+        const sks = (res.skills || []).length;
+        const kindTag = res.is_persona ? "persona" : "pack";
+        setEditorValStatus(
+          "ok",
+          `✓ Valid ${kindTag} '${res.name}' (${cmds} cmd${cmds === 1 ? "" : "s"}${sks ? `, ${sks} skill${sks === 1 ? "" : "s"}` : ""})`
+        );
+        return true;
+      }
+      setEditorValStatus("err", `✗ ${res.error || "Invalid"}`);
+      return false;
+    } catch (e) {
+      setEditorValStatus("err", `✗ ${e.message}`);
+      return false;
+    }
+  }
+
+  async function runAiPackBuilder() {
+    if (state.aiBuilderBusy) return;
+    const promptEl = $("pi-ai-prompt");
+    const prompt = (promptEl && promptEl.value.trim()) || "";
+    if (!prompt) {
+      toast("Describe the Lua pack or persona you want to build", "err");
+      if (promptEl) promptEl.focus();
+      return;
+    }
+    if (!state.status || !state.status.connected) {
+      toast("Connect a provider & model first in Providers & Models", "err");
+      return;
+    }
+
+    state.aiBuilderBusy = true;
+    const sendBtn = $("btn-pi-ai-send");
+    const stEl = $("pi-ai-status");
+    if (sendBtn) {
+      sendBtn.disabled = true;
+      sendBtn.textContent = "Building…";
+    }
+    if (stEl) stEl.textContent = "Running sandboxed Colosseum agent + LuaJIT validator…";
+
+    const priorHistory = state.aiBuilderHistory
+      .filter((x) => !x.isErr)
+      .map((x) => ({ role: x.role, text: x.text }));
+    state.aiBuilderHistory.push({ role: "user", text: prompt });
+    renderAiBuilderLog();
+    if (promptEl) promptEl.value = "";
+
+    const prevCode = $("pi-content").value;
+    const prevFn = $("pi-filename").value;
+    try {
+      const res = await api("/api/packs/ai-build", {
+        method: "POST",
+        body: {
+          prompt,
+          kind: state.editorKind,
+          format: getPackEditorLang(),
+          filename: prevFn.trim(),
+          current_code: prevCode,
+          history: priorHistory,
+        },
+      });
+      if (res.has_draft && res.code) {
+        state.aiBuilderPrevCode = prevCode;
+        state.aiBuilderPrevFn = prevFn;
+        if ($("btn-pi-ai-undo")) $("btn-pi-ai-undo").hidden = false;
+        if (res.filename) $("pi-filename").value = res.filename;
+        if (typeof res.is_persona === "boolean") {
+          setEditorKind(res.is_persona ? "persona" : "pack");
+        }
+        $("pi-content").value = res.code;
+        $("pi-content").scrollTop = 0;
+        syncPackEditorView();
+      }
+      const badgeHtml = res.valid
+        ? `<span class="editor-val-badge ok">✓ Valid ${res.is_persona ? "persona" : "pack"}${res.pack_name ? ` '${esc(res.pack_name)}'` : ""}</span>`
+        : res.has_draft
+        ? `<span class="editor-val-badge err">✗ ${esc(res.validation_error || "Validation error")}</span>`
+        : `<span class="editor-val-badge err">No draft emitted</span>`;
+      const timing = res.elapsed_ms ? `<span class="muted-text">${(res.elapsed_ms / 1000).toFixed(1)}s</span>` : "";
+      const cmds = (res.commands || []).map((c) => `<code>&amp;${esc(c)}</code>`).join(" ");
+      setEditorValStatus(
+        res.valid ? "ok" : "err",
+        res.valid
+          ? `✓ Valid ${res.is_persona ? "persona" : "pack"} '${res.pack_name || ""}'`
+          : `✗ ${res.validation_error || res.error || "Check code"}`
+      );
+      state.aiBuilderHistory.push({
+        role: "assistant",
+        text: res.message || (res.valid ? "Generated and validated draft in editor." : res.error || "Failed to generate draft."),
+        meta: `${badgeHtml} ${cmds} ${timing}`,
+        isErr: !res.has_draft && !res.ok,
+      });
+      renderAiBuilderLog();
+      if (res.valid) {
+        toast(`AI built valid ${res.is_persona ? "persona" : "pack"} '${res.pack_name || res.filename}'`);
+      } else if (res.error) {
+        toast(res.error, "err");
+      }
+    } catch (err) {
+      state.aiBuilderHistory.push({ role: "assistant", text: err.message, isErr: true });
+      renderAiBuilderLog();
+      toast(err.message, "err");
+    } finally {
+      state.aiBuilderBusy = false;
+      if (sendBtn) {
+        sendBtn.disabled = false;
+        sendBtn.textContent = "Build with AI";
+      }
+      if (stEl) stEl.textContent = "";
+    }
+  }
+
   function syncPackEditorView() {
     const ta = $("pi-content");
     const hi = $("pi-highlight");
@@ -2800,6 +3264,10 @@ body = Always verify status codes before escalating. Keep updates brief.
     if (!ta || !hi) return;
     const text = ta.value || "";
     const lang = getPackEditorLang();
+
+    // Show starter/template buttons ONLY while the editor is empty so clicking one never wipes user code!
+    const tplWrap = $("pi-templates-wrap");
+    if (tplWrap) tplWrap.hidden = text.trim().length > 0;
 
     const badge = $("pi-lang-badge");
     if (badge) badge.textContent = lang.toUpperCase();
@@ -2810,7 +3278,7 @@ body = Always verify status codes before escalating. Keep updates brief.
     if (ref) {
       ref.textContent =
         lang === "ini"
-          ? "[pack] · [command.<name>] · exec / webhook / handler=event / lua · $COLO_ARG · [skill.<name>]"
+          ? "[pack]/[persona] · enable_packs / disable_packs · [command.<name>] · [skill.<name>]"
           : "ctx: arg, body, root · colo: ok, err, http, json_encode/decode, state_get/set, attach_image, exec";
     }
 
@@ -2840,15 +3308,30 @@ body = Always verify status codes before escalating. Keep updates brief.
   }
 
   function openPackInstallModal(opts = {}) {
-    $("pack-install-title").textContent = opts.title || "LuaJIT / INI Addon Editor";
-    $("pi-filename").value = opts.filename || "mytools.lua";
+    const kind = opts.kind === "persona" ? "persona" : "pack";
+    setEditorKind(kind);
+    $("pack-install-title").textContent =
+      opts.title || (kind === "persona" ? "Persona Code Editor" : "LuaJIT / INI Pack Editor");
+    $("pi-filename").value = opts.filename || (kind === "persona" ? "my-persona.lua" : "mytools.lua");
     $("pi-scope").value = opts.scope || "global";
     $("pi-source").value = "";
     if ($("pi-source-wrap")) $("pi-source-wrap").hidden = true;
-    $("pi-content").value = opts.content !== undefined ? opts.content : LUA_ADDON_TEMPLATE;
+    // Start EMPTY for new packs/personas so template buttons appear safely and never overwrite code!
+    $("pi-content").value = opts.content !== undefined ? opts.content : "";
+    state.aiBuilderHistory = [];
+    state.aiBuilderPrevCode = null;
+    state.aiBuilderPrevFn = null;
+    if ($("btn-pi-ai-undo")) $("btn-pi-ai-undo").hidden = true;
+    renderAiBuilderLog();
+    setEditorValStatus("", "");
+    setEditorFullscreen(!!opts.fullscreen);
+    setAiBuilderOpen(!!opts.openAI);
     $("pack-install-modal").hidden = false;
     syncPackEditorView();
-    requestAnimationFrame(() => $("pi-content").focus());
+    requestAnimationFrame(() => {
+      if (opts.openAI && $("pi-ai-prompt")) $("pi-ai-prompt").focus();
+      else $("pi-content").focus();
+    });
   }
 
   function addCmdEditorRow(cmd = {}) {
@@ -2973,12 +3456,10 @@ body = Always verify status codes before escalating. Keep updates brief.
       const enabledN = state.mcpServers.filter((s) => s.enabled).length;
       const badge = $("badge-mcp");
       if (badge) badge.textContent = `${enabledN}/${state.mcpServers.length}`;
-      const paths = $("mcp-paths");
-      if (paths) {
-        paths.innerHTML = `
-          <span class="path-tag">Global mcp.json: ${esc(state.mcpMeta.user_path)}</span>
-          <span class="path-tag">Workspace mcp.json: ${esc(state.mcpMeta.workspace_path)}</span>`;
-      }
+      renderPathRows("mcp-paths", [
+        { label: "Global", path: state.mcpMeta.user_path },
+        { label: "Workspace", path: state.mcpMeta.workspace_path },
+      ]);
       renderMcpServers();
     } catch (e) {
       toast(e.message, "err");
@@ -3854,6 +4335,15 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     } else {
       $("queue-chip").hidden = true;
     }
+    refreshAiBuilderModelBadge();
+  }
+
+  async function loadSessions() {
+    try {
+      const sl = await api("/api/sessions");
+      state.sessions = sl.sessions || [];
+      renderSessionsList();
+    } catch (_) {}
   }
 
   async function loadSession(sid, opts = {}) {
@@ -4131,7 +4621,12 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       state.liveStepOpen = false;
       updateBusyUI(false);
       if (d.error) toast(d.error, "err");
+      if (d.title && state.activeSession && state.activeSession.id === d.session_id) {
+        state.activeSession.title = d.title;
+        $("topbar-title").textContent = d.title;
+      }
       await refreshStatus();
+      await loadSessions();
       if (state.activeSession) {
         await loadSession(state.activeSession.id);
       }
@@ -4294,13 +4789,22 @@ webhook = http://127.0.0.1:9000/ops/notify`,
 
     $("btn-compact").addEventListener("click", async () => {
       if (!state.activeSession) return;
+      const btn = $("btn-compact");
+      if (btn.disabled) return;
+      btn.disabled = true;
+      const oldTxt = btn.textContent;
+      btn.textContent = "Compacting…";
       try {
-        toast("Compacting context...");
+        toast("Compacting context…");
         const res = await api(`/api/sessions/${state.activeSession.id}/compact`, { method: "POST" });
+        await refreshStatus();
         await loadSession(state.activeSession.id);
         toast(res.summary || "Context compacted");
       } catch (e) {
         toast(e.message, "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = oldTxt;
       }
     });
 
@@ -4387,25 +4891,156 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       toast("Cancellation requested");
     });
 
-    // Packs Studio controls
-    $("btn-packs-prompt").addEventListener("click", loadPromptPreview);
-    $("btn-close-prompt").addEventListener("click", () => ($("prompt-preview-card").hidden = true));
-    $("btn-copy-prompt").addEventListener("click", () => {
-      navigator.clipboard.writeText($("prompt-code").textContent);
-      toast("System prompt copied");
+    // Packs & Personas Studio controls
+    $("btn-packs-prompt").addEventListener("click", togglePromptPreview);
+    $("btn-close-prompt").addEventListener("click", () => {
+      $("prompt-preview-card").hidden = true;
+      syncPromptPreviewBtn();
+    });
+    $("btn-copy-prompt").addEventListener("click", async () => {
+      const ok = await copyText($("prompt-code").textContent);
+      toast(ok ? "System prompt copied" : "Failed to copy", ok ? "ok" : "err");
     });
     $("btn-packs-reload").addEventListener("click", async () => {
       await api("/api/packs/reload", { method: "POST" });
       await Promise.all([loadProfile(), loadPacks()]);
-      toast("Reloaded packs from disk");
+      if (!$("prompt-preview-card").hidden) await loadPromptPreview();
+      toast("Reloaded packs & personas from disk");
     });
-    $("btn-pack-install").addEventListener("click", () => openPackInstallModal());
-    $("pack-install-close").addEventListener("click", () => ($("pack-install-modal").hidden = true));
-    $("pack-install-cancel").addEventListener("click", () => ($("pack-install-modal").hidden = true));
+
+    // Direct upload + drag-and-drop for Personas & Packs separately
+    const wireInlineDropzone = (zoneId, inputId, btnId, kind) => {
+      const zone = $(zoneId);
+      const inp = $(inputId);
+      const btn = $(btnId);
+      if (btn && inp) btn.addEventListener("click", () => inp.click());
+      if (zone && inp) {
+        zone.addEventListener("click", () => inp.click());
+        zone.addEventListener("dragover", (e) => {
+          e.preventDefault();
+          zone.classList.add("dragover");
+        });
+        zone.addEventListener("dragleave", () => zone.classList.remove("dragover"));
+        zone.addEventListener("drop", (e) => {
+          e.preventDefault();
+          zone.classList.remove("dragover");
+          uploadAddonFiles(e.dataTransfer && e.dataTransfer.files, kind);
+        });
+      }
+      if (inp) {
+        inp.addEventListener("change", (e) => {
+          uploadAddonFiles(e.target.files, kind);
+          e.target.value = "";
+        });
+      }
+    };
+    wireInlineDropzone("persona-drop-zone", "persona-file-input", "btn-upload-persona", "persona");
+    wireInlineDropzone("pack-page-drop-zone", "pack-page-file-input", "btn-upload-pack", "pack");
+
+    $("btn-pack-install").addEventListener("click", () => openPackInstallModal({ kind: "pack" }));
+    if ($("btn-pack-editor-new")) {
+      $("btn-pack-editor-new").addEventListener("click", () => openPackInstallModal({ kind: "pack" }));
+    }
+    if ($("btn-pack-ai-open")) {
+      $("btn-pack-ai-open").addEventListener("click", () =>
+        openPackInstallModal({ kind: "pack", openAI: true, fullscreen: true })
+      );
+    }
+    if ($("btn-pack-ai-custom")) {
+      $("btn-pack-ai-custom").addEventListener("click", () =>
+        openPackInstallModal({ kind: "pack", openAI: true })
+      );
+    }
+    if ($("btn-persona-new")) {
+      $("btn-persona-new").addEventListener("click", () => openPackInstallModal({ kind: "persona" }));
+    }
+    if ($("btn-persona-ai")) {
+      $("btn-persona-ai").addEventListener("click", () =>
+        openPackInstallModal({ kind: "persona", openAI: true, fullscreen: true })
+      );
+    }
+
+    const closePackEditor = () => {
+      setEditorFullscreen(false);
+      $("pack-install-modal").hidden = true;
+    };
+    $("pack-install-close").addEventListener("click", closePackEditor);
+    $("pack-install-cancel").addEventListener("click", closePackEditor);
     $("pack-install-modal").addEventListener("click", (e) => {
-      if (e.target === $("pack-install-modal")) $("pack-install-modal").hidden = true;
+      if (e.target === $("pack-install-modal")) closePackEditor();
     });
+    if ($("btn-pi-fullscreen")) {
+      $("btn-pi-fullscreen").addEventListener("click", () => setEditorFullscreen(!state.editorFullscreen));
+    }
+    if ($("btn-pi-ai-toggle")) {
+      $("btn-pi-ai-toggle").addEventListener("click", () => setAiBuilderOpen(!state.aiBuilderOpen));
+    }
+    if ($("btn-pi-validate")) {
+      $("btn-pi-validate").addEventListener("click", validatePackEditor);
+    }
+    if ($("btn-pi-copy")) {
+      $("btn-pi-copy").addEventListener("click", async () => {
+        const ok = await copyText($("pi-content").value || "");
+        toast(ok ? "Code copied" : "Failed to copy", ok ? "ok" : "err");
+      });
+    }
+    if ($("btn-pi-clear")) {
+      $("btn-pi-clear").addEventListener("click", () => {
+        const ta = $("pi-content");
+        if (ta.value.trim() && !confirm("Clear editor contents?")) return;
+        ta.value = "";
+        setEditorValStatus("", "");
+        syncPackEditorView();
+        ta.focus();
+      });
+    }
+    if ($("btn-pi-ai-send")) {
+      $("btn-pi-ai-send").addEventListener("click", runAiPackBuilder);
+    }
+    if ($("pi-ai-prompt")) {
+      $("pi-ai-prompt").addEventListener("keydown", (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+          e.preventDefault();
+          runAiPackBuilder();
+        }
+      });
+    }
+    if ($("btn-pi-ai-undo")) {
+      $("btn-pi-ai-undo").addEventListener("click", () => {
+        if (state.aiBuilderPrevCode === null) return;
+        $("pi-content").value = state.aiBuilderPrevCode;
+        if (state.aiBuilderPrevFn) $("pi-filename").value = state.aiBuilderPrevFn;
+        state.aiBuilderPrevCode = null;
+        state.aiBuilderPrevFn = null;
+        $("btn-pi-ai-undo").hidden = true;
+        setEditorValStatus("", "");
+        syncPackEditorView();
+        toast("Reverted last AI edit");
+      });
+    }
+    if ($("btn-pi-ai-reset")) {
+      $("btn-pi-ai-reset").addEventListener("click", () => {
+        state.aiBuilderHistory = [];
+        renderAiBuilderLog();
+      });
+    }
+    document.querySelectorAll("[data-ai-idea]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idea = btn.dataset.aiIdea || "";
+        if (/persona/i.test(idea)) setEditorKind("persona");
+        if ($("pi-ai-prompt")) {
+          $("pi-ai-prompt").value = idea;
+          $("pi-ai-prompt").focus();
+        }
+      });
+    });
+
     $("pi-filename").addEventListener("input", syncPackEditorView);
+    document.querySelectorAll("#pi-kind-toggle .seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        setEditorKind(btn.dataset.kind);
+      });
+    });
     document.querySelectorAll("#pi-fmt-toggle .seg-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         const fmt = btn.dataset.fmt;
@@ -4418,11 +5053,15 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     });
     document.querySelectorAll("[data-pi-tpl]").forEach((btn) => {
       btn.addEventListener("click", () => {
+        // Safety guard: templates only insert when editor is empty!
+        if (($("pi-content").value || "").trim().length > 0) return;
         const tpl = ADDON_TEMPLATES[btn.dataset.piTpl];
         if (!tpl) return;
+        setEditorKind(tpl.kind === "persona" ? "persona" : "pack");
         $("pi-filename").value = tpl.filename;
         $("pi-content").value = tpl.content;
         $("pi-content").scrollTop = 0;
+        setEditorValStatus("", "");
         syncPackEditorView();
         $("pi-content").focus();
       });
@@ -4435,7 +5074,10 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       });
     }
     const piTa = $("pi-content");
-    piTa.addEventListener("input", syncPackEditorView);
+    piTa.addEventListener("input", () => {
+      setEditorValStatus("", "");
+      syncPackEditorView();
+    });
     piTa.addEventListener("click", syncPackEditorView);
     piTa.addEventListener("keyup", syncPackEditorView);
     piTa.addEventListener("scroll", () => {
@@ -4466,6 +5108,13 @@ webhook = http://127.0.0.1:9000/ops/notify`,
           piTa.value = v.slice(0, lineStart) + unindented + v.slice(end);
           piTa.selectionStart = Math.max(lineStart, s - (v.slice(lineStart).startsWith("  ") ? 2 : 0));
           piTa.selectionEnd = Math.max(piTa.selectionStart, end - diff);
+        } else if (s !== end && v.slice(s, end).includes("\n")) {
+          const lineStart = v.lastIndexOf("\n", s - 1) + 1;
+          const slice = v.slice(lineStart, end);
+          const indented = slice.replace(/^/gm, "  ");
+          piTa.value = v.slice(0, lineStart) + indented + v.slice(end);
+          piTa.selectionStart = s + 2;
+          piTa.selectionEnd = end + (indented.length - slice.length);
         } else {
           piTa.value = v.slice(0, s) + "  " + v.slice(end);
           piTa.selectionStart = piTa.selectionEnd = s + 2;
@@ -4496,6 +5145,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       const reader = new FileReader();
       reader.onload = () => {
         $("pi-content").value = String(reader.result || "");
+        setEditorValStatus("", "");
         syncPackEditorView();
         toast(`Loaded ${file.name}`);
       };
@@ -4521,18 +5171,21 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       e.preventDefault();
       const source = $("pi-source").value.trim();
       const content = $("pi-content").value;
-      const filename = $("pi-filename").value.trim() || "addon.lua";
+      const filename = $("pi-filename").value.trim() || (state.editorKind === "persona" ? "persona.lua" : "addon.lua");
       const scope = $("pi-scope").value;
+      const endpoint = state.editorKind === "persona" ? "/api/personas/install" : "/api/packs/install";
       try {
-        const res = await api("/api/packs/install", {
+        const res = await api(endpoint, {
           method: "POST",
           body: source ? { source, scope } : { filename, content, scope },
         });
-        $("pack-install-modal").hidden = true;
+        closePackEditor();
         await Promise.all([loadProfile(), loadPacks()]);
         if (!$("prompt-preview-card").hidden) await loadPromptPreview();
-        toast(`Installed pack addon '${res.name || filename}'`);
+        const label = res.is_persona ? "persona" : "pack";
+        toast(`Saved ${label} '${res.name || filename}'`);
       } catch (err) {
+        setEditorValStatus("err", `✗ ${err.message}`);
         toast(err.message, "err");
       }
     });
@@ -4547,6 +5200,10 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       if (e.key === "Escape") {
         closeProviderPopover();
         if ($("prov-model-menu")) $("prov-model-menu").hidden = true;
+        if (!$("pack-install-modal").hidden && state.editorFullscreen) {
+          setEditorFullscreen(false);
+          return;
+        }
         for (const mid of [
           "provider-modal",
           "pack-modal",
@@ -4992,9 +5649,9 @@ webhook = http://127.0.0.1:9000/ops/notify`,
         renderBackendView();
       });
     });
-    $("btn-copy-snippet").addEventListener("click", () => {
-      navigator.clipboard.writeText($("api-snippet-code").textContent);
-      toast("Snippet copied");
+    $("btn-copy-snippet").addEventListener("click", async () => {
+      const ok = await copyText($("api-snippet-code").textContent);
+      toast(ok ? "Snippet copied" : "Failed to copy", ok ? "ok" : "err");
     });
 
     $("playground-form").addEventListener("submit", async (e) => {

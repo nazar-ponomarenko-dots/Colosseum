@@ -777,9 +777,18 @@ static char *json_builder_finish_str(JsonBuilder *b) {
     return json_str;
 }
 
+static bool is_openrouter_url(const char *url) {
+    if (!url || !*url) {
+        return false;
+    }
+    g_autofree char *low = g_ascii_strdown(url, -1);
+    return strstr(low, "openrouter.ai") != NULL;
+}
+
 static char *build_openai_payload(const ColoConfig *cfg, GPtrArray *messages,
                                   const char *prompt_cache_key, bool send_stream_opts,
-                                  bool send_cache_key, bool send_effort, int max_tokens) {
+                                  bool send_cache_key, bool send_effort,
+                                  bool send_disable_reasoning, int max_tokens) {
     g_autoptr(JsonBuilder) b = json_builder_new();
     json_builder_begin_object(b);
 
@@ -797,6 +806,12 @@ static char *build_openai_payload(const ColoConfig *cfg, GPtrArray *messages,
     if (send_effort && cfg->effort && *cfg->effort && !g_str_equal(cfg->effort, "off")) {
         json_builder_set_member_name(b, "reasoning_effort");
         json_builder_add_string_value(b, cfg->effort);
+    } else if (send_disable_reasoning) {
+        json_builder_set_member_name(b, "reasoning");
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "enabled");
+        json_builder_add_boolean_value(b, FALSE);
+        json_builder_end_object(b);
     }
 
     if (send_cache_key && prompt_cache_key && *prompt_cache_key) {
@@ -1229,7 +1244,8 @@ static char *build_google_payload(const ColoConfig *cfg, GPtrArray *messages, bo
 
 static char *build_chat_payload(LlmProto proto, const ColoConfig *cfg, GPtrArray *messages,
                                 const char *prompt_cache_key, bool send_stream_opts,
-                                bool send_cache_key, bool send_effort, int max_tokens) {
+                                bool send_cache_key, bool send_effort,
+                                bool send_disable_reasoning, int max_tokens) {
     if (proto == LLM_PROTO_ANTHROPIC) {
         return build_anthropic_payload(cfg, messages, send_cache_key, send_effort, max_tokens);
     }
@@ -1237,7 +1253,7 @@ static char *build_chat_payload(LlmProto proto, const ColoConfig *cfg, GPtrArray
         return build_google_payload(cfg, messages, send_effort, max_tokens);
     }
     return build_openai_payload(cfg, messages, prompt_cache_key, send_stream_opts, send_cache_key,
-                                send_effort, max_tokens);
+                                send_effort, send_disable_reasoning, max_tokens);
 }
 
 typedef struct {
@@ -1989,7 +2005,8 @@ static bool err_mentions_ci(const LlmResponse *resp, const char *needle) {
 }
 
 static GMutex g_no_effort_lock;
-static GHashTable *g_no_effort_models = NULL; // "url\nmodel" -> GINT_TO_POINTER(1)
+static GHashTable *g_no_effort_models = NULL;            // "url\nmodel" -> GINT_TO_POINTER(1)
+static GHashTable *g_no_disable_reasoning_models = NULL; // "url\nmodel" -> GINT_TO_POINTER(1)
 
 static bool is_no_effort_model(const char *url, const char *model) {
     if (!url || !model) {
@@ -2012,6 +2029,33 @@ static void remember_no_effort_model(const char *url, const char *model) {
     }
     if (g_hash_table_size(g_no_effort_models) < 256) {
         g_hash_table_add(g_no_effort_models, g_strdup_printf("%s\n%s", url, model));
+    }
+    g_mutex_unlock(&g_no_effort_lock);
+}
+
+static bool is_no_disable_reasoning_model(const char *url, const char *model) {
+    if (!url || !model) {
+        return false;
+    }
+    g_autofree char *key = g_strdup_printf("%s\n%s", url, model);
+    g_mutex_lock(&g_no_effort_lock);
+    bool found = g_no_disable_reasoning_models &&
+                 g_hash_table_contains(g_no_disable_reasoning_models, key);
+    g_mutex_unlock(&g_no_effort_lock);
+    return found;
+}
+
+static void remember_no_disable_reasoning_model(const char *url, const char *model) {
+    if (!url || !model) {
+        return;
+    }
+    g_mutex_lock(&g_no_effort_lock);
+    if (!g_no_disable_reasoning_models) {
+        g_no_disable_reasoning_models =
+            g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    }
+    if (g_hash_table_size(g_no_disable_reasoning_models) < 256) {
+        g_hash_table_add(g_no_disable_reasoning_models, g_strdup_printf("%s\n%s", url, model));
     }
     g_mutex_unlock(&g_no_effort_lock);
 }
@@ -2081,6 +2125,9 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
                           (proto == LLM_PROTO_OPENAI && prompt_cache_key && *prompt_cache_key);
     bool send_effort = cfg->effort && *cfg->effort && !g_str_equal(cfg->effort, "off") &&
                        !is_no_effort_model(url, cfg->model);
+    bool send_disable_reasoning = (proto == LLM_PROTO_OPENAI) && is_openrouter_url(url) &&
+                                  cfg->effort && g_str_equal(cfg->effort, "off") &&
+                                  !is_no_disable_reasoning_model(url, cfg->model);
     int max_tokens = cfg->max_tokens > 0 ? cfg->max_tokens : 32768;
 
     int max_retries = 6;
@@ -2098,7 +2145,7 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
     for (;;) {
         g_autofree char *payload = build_chat_payload(
             proto, cfg, messages, prompt_cache_key, send_stream_opts, send_cache_key, send_effort,
-            max_tokens);
+            send_disable_reasoning, max_tokens);
         if (resp) {
             llm_response_free(resp);
         }
@@ -2106,6 +2153,18 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
         resp = run_stream_attempt(proto, cfg, url, payload, cb, &curl_rc);
         if (!resp->error || resp->cancelled) {
             return resp;
+        }
+
+        // OpenRouter models with mandatory reasoning (e.g. meta/muse-ember) reject
+        // reasoning:{enabled:false} with HTTP 400/422. Drop it, remember, and retry immediately.
+        if (send_disable_reasoning &&
+            (resp->http_status == 400 || resp->http_status == 422 ||
+             resp->error_kind == LLM_ERR_INVALID_REQUEST) &&
+            param_fallbacks < 5) {
+            send_disable_reasoning = false;
+            remember_no_disable_reasoning_model(url, cfg->model);
+            param_fallbacks++;
+            continue;
         }
 
         // Targeted HTTP 400/422 fallback for incompatible optional parameters.
