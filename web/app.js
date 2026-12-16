@@ -15,6 +15,8 @@
     packsMeta: { packs_dir: "", workspace_packs_dir: "" },
     personas: [],
     personasMeta: { personas_dir: "", workspace_personas_dir: "" },
+    skills: [],
+    skillsMeta: { skills_dir: "", workspace_skills_dir: "" },
     editorKind: "pack",
     editorFullscreen: false,
     aiBuilderOpen: false,
@@ -2843,6 +2845,161 @@
     });
 
     renderPlaygroundPacks();
+    loadSkills().catch(() => {});
+  }
+
+  function fmtBytes(n) {
+    const b = Number(n || 0);
+    if (b < 1024) return `${b} B`;
+    if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+    return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  async function loadSkills() {
+    const res = await api("/api/skills");
+    state.skills = res.skills || [];
+    state.skillsMeta = {
+      skills_dir: res.skills_dir || "",
+      workspace_skills_dir: res.workspace_skills_dir || "",
+    };
+    renderSkillsGrid();
+  }
+
+  function renderSkillsGrid() {
+    const grid = $("skills-grid");
+    if (!grid) return;
+    renderPathRows("skills-paths", [
+      { label: "Global", path: state.skillsMeta.skills_dir },
+      { label: "Workspace", path: state.skillsMeta.workspace_skills_dir },
+    ]);
+    const list = state.skills || [];
+    const cnt = $("skills-count");
+    if (cnt) cnt.textContent = `${list.length} skill${list.length === 1 ? "" : "s"}`;
+    if (!list.length) {
+      grid.innerHTML = `<div class="card"><p class="muted-text" style="margin:0">No skills found yet. Drop a <code>.md</code> or Claude <code>SKILL.md</code> file above, click <strong>Upload .md…</strong>, or create one with <strong>+ New Skill</strong>.</p></div>`;
+      return;
+    }
+    grid.innerHTML = list
+      .map((sk) => {
+        const isDisk = sk.source === "global" || sk.source === "workspace";
+        const srcBadge =
+          sk.source === "global"
+            ? `<span class="pack-kind custom">global</span>`
+            : sk.source === "workspace"
+            ? `<span class="pack-kind">workspace</span>`
+            : sk.source === "addon"
+            ? `<span class="pack-kind">addon · ${esc(sk.pack_name || "")}</span>`
+            : `<span class="pack-kind">built-in</span>`;
+        const folderBadge = sk.is_folder ? `<span class="pack-kind">SKILL.md folder</span>` : "";
+        const szBadge = sk.size_bytes ? `<span class="muted-text" style="font-size:11px;margin-left:auto">${esc(fmtBytes(sk.size_bytes))}</span>` : "";
+        return `
+        <div class="pack-card enabled skill-card">
+          <div class="pack-card-hdr">
+            <div class="pack-title-row" style="width:100%">
+              <span class="pack-name">${esc(sk.name)}</span>
+              ${srcBadge}
+              ${folderBadge}
+              ${szBadge}
+            </div>
+          </div>
+          <p class="pack-desc">${esc(sk.description || "Markdown skill")}</p>
+          <div class="cmd-chips">
+            <button type="button" class="cmd-chip copy-skill-invoke" data-skill="${esc(sk.name)}" title="Click to copy &amp;skill ${esc(sk.name)}">&amp;skill ${esc(sk.name)}</button>
+          </div>
+          ${
+            isDisk
+              ? `<div class="pack-card-foot">
+                  <span class="muted-text" style="font-size:11px;font-family:var(--font-mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0" title="${esc(sk.path || "")}">${esc(sk.path || "")}</span>
+                  <div style="display:flex;gap:6px;flex-shrink:0">
+                    <button type="button" class="chip-btn edit-skill-btn" data-skill="${esc(sk.name)}" data-scope="${esc(sk.source)}" style="white-space:nowrap">Edit</button>
+                    <button type="button" class="chip-btn del-skill-btn" data-skill="${esc(sk.name)}" data-scope="${esc(sk.source)}" style="color:var(--removed);white-space:nowrap">Delete</button>
+                  </div>
+                </div>`
+              : ""
+          }
+        </div>`;
+      })
+      .join("");
+
+    grid.querySelectorAll(".copy-skill-invoke").forEach((b) => {
+      b.addEventListener("click", async () => {
+        const ok = await copyText(`&skill ${b.dataset.skill}`);
+        toast(ok ? `Copied "&skill ${b.dataset.skill}"` : "Failed to copy", ok ? "ok" : "err");
+      });
+    });
+    grid.querySelectorAll(".edit-skill-btn").forEach((b) => {
+      b.addEventListener("click", async () => {
+        const name = b.dataset.skill;
+        const scope = b.dataset.scope || "global";
+        try {
+          const src = await api(`/api/skills/${encodeURIComponent(name)}/source?scope=${encodeURIComponent(scope)}`);
+          openSkillEditorModal({
+            title: `Edit ${scope === "workspace" ? "Workspace" : "Global"} Skill: ${name}`,
+            filename: `${name}.md`,
+            scope: src.source || scope,
+            content: src.content || "",
+          });
+        } catch (e) {
+          toast(e.message, "err");
+        }
+      });
+    });
+    grid.querySelectorAll(".del-skill-btn").forEach((b) => {
+      b.addEventListener("click", async () => {
+        const name = b.dataset.skill;
+        const scope = b.dataset.scope || "global";
+        if (!confirm(`Delete ${scope} skill '${name}' from disk?`)) return;
+        try {
+          await api(`/api/skills/${encodeURIComponent(name)}?scope=${encodeURIComponent(scope)}`, {
+            method: "DELETE",
+          });
+          await loadSkills();
+          toast(`Deleted skill '${name}'`);
+        } catch (e) {
+          toast(e.message, "err");
+        }
+      });
+    });
+  }
+
+  function openSkillEditorModal(opts = {}) {
+    const modal = $("skill-editor-modal");
+    if (!modal) return;
+    const defaultSkillMd = `---\nname: my-skill\ndescription: Describe when the agent should load this skill\n---\n\n# My Skill\n\n`;
+    $("skill-modal-title").textContent = opts.title || "New Global Skill";
+    $("sk-filename").value = opts.filename || "";
+    $("sk-scope").value = opts.scope || "global";
+    $("sk-content").value = opts.content !== undefined ? opts.content : defaultSkillMd;
+    modal.hidden = false;
+    setTimeout(() => $("sk-content").focus(), 30);
+  }
+
+  async function uploadSkillFiles(fileList) {
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
+    let okCount = 0;
+    const names = [];
+    for (const f of files) {
+      if (!/\.(md|markdown|txt)$/i.test(f.name)) {
+        toast(`Skipped ${f.name}: expected .md skill file`, "err");
+        continue;
+      }
+      try {
+        const text = await f.text();
+        const res = await api("/api/skills/install", {
+          method: "POST",
+          body: { filename: f.name, content: text, scope: "global" },
+        });
+        okCount++;
+        names.push(res.installed || f.name);
+      } catch (e) {
+        toast(`${f.name}: ${e.message}`, "err");
+      }
+    }
+    if (okCount > 0) {
+      await loadSkills();
+      toast(`Installed ${okCount} global skill${okCount === 1 ? "" : "s"}: ${names.join(", ")}`);
+    }
   }
 
   function syncPromptPreviewBtn() {
@@ -2901,7 +3058,18 @@ return {
   -- wake_interval = 300,
   -- watch_interval = 30,
   -- watch = function(ctx) return nil end,
-  -- skills = { ["guide"] = { summary = "Domain guide", body = "# Guide\\n..." } },
+  -- skills = {
+  --   [[
+  -- ---
+  -- name: domain-guide
+  -- description: Detailed domain guide loaded on demand via &skill domain-guide
+  -- ---
+  --
+  -- # Domain Guide
+  --
+  -- Write full multi-line Markdown instructions here.
+  -- ]]
+  -- },
   instructions = "Use &hello <name> when asked for a custom greeting.",
   commands = {
     hello = {
@@ -2980,10 +3148,18 @@ return {
   enable_packs = { "fs", "skills" },
   disable_packs = { "exec", "web" },
   skills = {
-    ["owasp-audit"] = {
-      summary = "OWASP Top 10 & injection/auth review checklist",
-      body = "# Security Audit Checklist\n1. Check input validation, SQL/shell injection, path traversal.\n2. Verify auth/permission checks on every endpoint.\n3. Check secret handling and error leakage."
-    }
+    [[
+---
+name: owasp-audit
+description: OWASP Top 10 & injection/auth review checklist
+---
+
+# Security Audit Checklist
+
+1. Check input validation, SQL/shell injection, SSRF, and path traversal.
+2. Verify authentication and authorization checks on every endpoint.
+3. Check secret handling, unsafe memory/parsing, and error leakage.
+]]
   }
 }
 `,
@@ -3021,8 +3197,17 @@ handler = event
 reply = Note recorded.
 
 [skill.ops-rules]
-summary = Concise operational rules loaded via &skill ops-rules
-body = Always verify status codes before escalating. Keep updates brief.
+body = |
+  ---
+  name: ops-rules
+  description: Operational triage and escalation guide loaded via &skill ops-rules
+  ---
+
+  # Operational Rules
+
+  1. Verify HTTP status codes and response payloads before escalating.
+  2. Check recent deploys and error logs first.
+  3. Keep incident updates concise, timestamped, and actionable.
 `,
     },
   };
@@ -4905,7 +5090,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       await api("/api/packs/reload", { method: "POST" });
       await Promise.all([loadProfile(), loadPacks()]);
       if (!$("prompt-preview-card").hidden) await loadPromptPreview();
-      toast("Reloaded packs & personas from disk");
+      toast("Reloaded packs, personas & skills from disk");
     });
 
     // Direct upload + drag-and-drop for Personas & Packs separately
@@ -4936,6 +5121,67 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     };
     wireInlineDropzone("persona-drop-zone", "persona-file-input", "btn-upload-persona", "persona");
     wireInlineDropzone("pack-page-drop-zone", "pack-page-file-input", "btn-upload-pack", "pack");
+
+    // Global Skills dropzone, file upload & Markdown modal
+    const skZone = $("skill-drop-zone");
+    const skInp = $("skill-file-input");
+    const skUpBtn = $("btn-upload-skill");
+    if (skUpBtn && skInp) skUpBtn.addEventListener("click", () => skInp.click());
+    if (skZone && skInp) {
+      skZone.addEventListener("click", () => skInp.click());
+      skZone.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        skZone.classList.add("dragover");
+      });
+      skZone.addEventListener("dragleave", () => skZone.classList.remove("dragover"));
+      skZone.addEventListener("drop", (e) => {
+        e.preventDefault();
+        skZone.classList.remove("dragover");
+        uploadSkillFiles(e.dataTransfer && e.dataTransfer.files);
+      });
+    }
+    if (skInp) {
+      skInp.addEventListener("change", (e) => {
+        uploadSkillFiles(e.target.files);
+        e.target.value = "";
+      });
+    }
+    if ($("btn-skill-new")) {
+      $("btn-skill-new").addEventListener("click", () => openSkillEditorModal());
+    }
+    const closeSkillModal = () => {
+      if ($("skill-editor-modal")) $("skill-editor-modal").hidden = true;
+    };
+    if ($("skill-modal-close")) $("skill-modal-close").addEventListener("click", closeSkillModal);
+    if ($("skill-modal-cancel")) $("skill-modal-cancel").addEventListener("click", closeSkillModal);
+    if ($("skill-editor-modal")) {
+      $("skill-editor-modal").addEventListener("click", (e) => {
+        if (e.target === $("skill-editor-modal")) closeSkillModal();
+      });
+    }
+    if ($("skill-editor-form")) {
+      $("skill-editor-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const filename = ($("sk-filename").value || "").trim() || "skill.md";
+        const content = $("sk-content").value || "";
+        const scope = $("sk-scope").value || "global";
+        if (!content.trim()) {
+          toast("Skill content cannot be empty", "err");
+          return;
+        }
+        try {
+          const res = await api("/api/skills/install", {
+            method: "POST",
+            body: { filename, content, scope },
+          });
+          closeSkillModal();
+          await loadSkills();
+          toast(`Saved ${scope} skill '${res.installed || filename}'`);
+        } catch (err) {
+          toast(err.message, "err");
+        }
+      });
+    }
 
     $("btn-pack-install").addEventListener("click", () => openPackInstallModal({ kind: "pack" }));
     if ($("btn-pack-editor-new")) {
@@ -5208,6 +5454,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
           "provider-modal",
           "pack-modal",
           "pack-install-modal",
+          "skill-editor-modal",
           "workspace-modal",
           "unsaved-modal",
           "mcp-modal",

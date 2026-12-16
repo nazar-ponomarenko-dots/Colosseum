@@ -1078,27 +1078,288 @@ void profile_set_pack_forced_packs(PackInfo *pk, const char *force_enable_packs,
         (force_disable_packs && *force_disable_packs) ? g_strdup(force_disable_packs) : NULL;
 }
 
+bool profile_valid_skill_name(const char *name) {
+    if (!name || !*name) {
+        return false;
+    }
+    size_t len = strlen(name);
+    if (len > 64 || !g_ascii_isalnum(name[0])) {
+        return false;
+    }
+    if (strstr(name, "..") != NULL) {
+        return false;
+    }
+    for (const char *p = name; *p; p++) {
+        if (!g_ascii_isalnum(*p) && *p != '-' && *p != '_' && *p != '.') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static char *normalize_skill_desc_p(const char *raw) {
+    if (!raw || !*raw) {
+        return g_strdup("");
+    }
+    g_autofree char *valid = g_utf8_make_valid(raw, -1);
+    GString *out = g_string_new(NULL);
+    bool prev_ws = true;
+    for (const char *p = valid; *p; p++) {
+        unsigned char ch = (unsigned char)*p;
+        if (ch == '\r' || ch == '\n' || ch == '\t' || ch == ' ') {
+            if (!prev_ws) {
+                g_string_append_c(out, ' ');
+                prev_ws = true;
+            }
+        } else {
+            g_string_append_c(out, (char)ch);
+            prev_ws = false;
+        }
+    }
+    while (out->len > 0 && out->str[out->len - 1] == ' ') {
+        g_string_truncate(out, out->len - 1);
+    }
+    if (out->len > 300) {
+        const char *end = out->str + 297;
+        while (end > out->str && (((unsigned char)*end) & 0xC0) == 0x80) {
+            end--;
+        }
+        g_string_truncate(out, (gsize)(end - out->str));
+        while (out->len > 0 && out->str[out->len - 1] == ' ') {
+            g_string_truncate(out, out->len - 1);
+        }
+        g_string_append(out, "...");
+    }
+    return g_string_free(out, false);
+}
+
+static char *unquote_yaml_scalar_p(const char *s) {
+    if (!s) {
+        return g_strdup("");
+    }
+    g_autofree char *trimmed = g_strstrip(g_strdup(s));
+    size_t len = strlen(trimmed);
+    if (len >= 2 && ((trimmed[0] == '"' && trimmed[len - 1] == '"') ||
+                     (trimmed[0] == '\'' && trimmed[len - 1] == '\''))) {
+        char q = trimmed[0];
+        GString *out = g_string_new(NULL);
+        for (size_t i = 1; i + 1 < len; i++) {
+            if (q == '"' && trimmed[i] == '\\' && i + 2 < len) {
+                char next = trimmed[++i];
+                if (next == 'n' || next == 't') {
+                    g_string_append_c(out, ' ');
+                } else {
+                    g_string_append_c(out, next);
+                }
+            } else if (q == '\'' && trimmed[i] == '\'' && i + 2 < len && trimmed[i + 1] == '\'') {
+                g_string_append_c(out, '\'');
+                i++;
+            } else {
+                g_string_append_c(out, trimmed[i]);
+            }
+        }
+        return g_string_free(out, false);
+    }
+    return g_strdup(trimmed);
+}
+
+static bool is_yaml_delim_line_p(const char *line, size_t len, bool allow_dots) {
+    while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == ' ' || line[len - 1] == '\t')) {
+        len--;
+    }
+    if (len == 3 && line[0] == '-' && line[1] == '-' && line[2] == '-') {
+        return true;
+    }
+    if (allow_dots && len == 3 && line[0] == '.' && line[1] == '.' && line[2] == '.') {
+        return true;
+    }
+    return false;
+}
+
+const char *profile_parse_skill_markdown(const char *raw, char **name_out, char **desc_out) {
+    if (name_out) {
+        *name_out = NULL;
+    }
+    if (desc_out) {
+        *desc_out = NULL;
+    }
+    if (!raw || !*raw) {
+        return raw ? raw : "";
+    }
+    const char *p = raw;
+    if (g_str_has_prefix(p, "\xef\xbb\xbf")) {
+        p += 3;
+    }
+    const char *start = p;
+    const char *scan = p;
+    while (*scan == ' ' || *scan == '\t' || *scan == '\r' || *scan == '\n') {
+        scan++;
+    }
+    const char *first_nl = strchr(scan, '\n');
+    size_t first_len = first_nl ? (size_t)(first_nl - scan) : strlen(scan);
+    if (first_nl && is_yaml_delim_line_p(scan, first_len, false)) {
+        const char *cur = first_nl + 1;
+        const char *fm_start = cur;
+        const char *fm_end = NULL;
+        const char *after_fm = NULL;
+        while (*cur) {
+            const char *nl = strchr(cur, '\n');
+            size_t llen = nl ? (size_t)(nl - cur) : strlen(cur);
+            if (is_yaml_delim_line_p(cur, llen, true)) {
+                fm_end = cur;
+                after_fm = nl ? (nl + 1) : (cur + llen);
+                break;
+            }
+            if (!nl) {
+                break;
+            }
+            cur = nl + 1;
+        }
+        if (fm_end) {
+            g_autofree char *fm_text = g_strndup(fm_start, (size_t)(fm_end - fm_start));
+            g_auto(GStrv) lines = g_strsplit(fm_text, "\n", -1);
+            g_autofree char *found_name = NULL;
+            g_autofree char *found_desc = NULL;
+            for (int i = 0; lines[i]; i++) {
+                char *ln = lines[i];
+                size_t ll = strlen(ln);
+                if (ll > 0 && ln[ll - 1] == '\r') {
+                    ln[--ll] = '\0';
+                }
+                if (ln[0] == ' ' || ln[0] == '\t' || ln[0] == '#' || !ln[0]) {
+                    continue;
+                }
+                char *colon = strchr(ln, ':');
+                if (!colon) {
+                    continue;
+                }
+                g_autofree char *key = g_strstrip(g_strndup(ln, (size_t)(colon - ln)));
+                const char *val = colon + 1;
+                while (*val == ' ' || *val == '\t') {
+                    val++;
+                }
+                if (g_ascii_strcasecmp(key, "name") == 0 && *val) {
+                    g_free(found_name);
+                    found_name = unquote_yaml_scalar_p(val);
+                } else if (g_ascii_strcasecmp(key, "description") == 0) {
+                    bool is_block = (!*val || g_str_equal(val, ">") || g_str_equal(val, ">-") ||
+                                     g_str_equal(val, ">+") || g_str_equal(val, "|") ||
+                                     g_str_equal(val, "|-") || g_str_equal(val, "|+"));
+                    GString *acc = g_string_new(NULL);
+                    if (!is_block) {
+                        g_string_append(acc, val);
+                    }
+                    while (lines[i + 1]) {
+                        char *nxt = lines[i + 1];
+                        size_t nl2 = strlen(nxt);
+                        if (nl2 > 0 && nxt[nl2 - 1] == '\r') {
+                            nxt[--nl2] = '\0';
+                        }
+                        if (nxt[0] == ' ' || nxt[0] == '\t') {
+                            const char *s = nxt;
+                            while (*s == ' ' || *s == '\t') {
+                                s++;
+                            }
+                            if (*s) {
+                                if (acc->len > 0) {
+                                    g_string_append_c(acc, ' ');
+                                }
+                                g_string_append(acc, s);
+                            }
+                            i++;
+                        } else if (!*nxt && is_block) {
+                            i++;
+                        } else {
+                            break;
+                        }
+                    }
+                    g_autofree char *raw_d = g_string_free(acc, false);
+                    g_autofree char *unq = is_block ? g_strdup(raw_d) : unquote_yaml_scalar_p(raw_d);
+                    g_free(found_desc);
+                    found_desc = normalize_skill_desc_p(unq);
+                }
+            }
+            if (name_out && found_name && profile_valid_skill_name(found_name)) {
+                *name_out = g_steal_pointer(&found_name);
+            }
+            if (desc_out && found_desc && *found_desc) {
+                *desc_out = g_steal_pointer(&found_desc);
+            }
+            while (*after_fm == '\r' || *after_fm == '\n') {
+                after_fm++;
+            }
+            if (desc_out && !*desc_out && *after_fm) {
+                const char *bnl = strchr(after_fm, '\n');
+                g_autofree char *fl =
+                    g_strndup(after_fm, bnl ? (size_t)(bnl - after_fm) : strlen(after_fm));
+                const char *d = g_strstrip(fl);
+                while (*d == '#' || *d == ' ') {
+                    d++;
+                }
+                if (*d) {
+                    *desc_out = normalize_skill_desc_p(d);
+                }
+            }
+            return *after_fm ? after_fm : start;
+        }
+    }
+
+    const char *cur = start;
+    while (*cur) {
+        const char *nl = strchr(cur, '\n');
+        size_t llen = nl ? (size_t)(nl - cur) : strlen(cur);
+        g_autofree char *line = g_strndup(cur, llen);
+        const char *d = g_strstrip(line);
+        while (*d == '#' || *d == ' ') {
+            d++;
+        }
+        if (*d) {
+            if (desc_out) {
+                *desc_out = normalize_skill_desc_p(d);
+            }
+            break;
+        }
+        if (!nl) {
+            break;
+        }
+        cur = nl + 1;
+    }
+    return start;
+}
+
 void profile_add_addon_skill(ProtocolProfile *p, const char *pack_name, const char *name,
                              const char *summary, const char *body) {
-    if (!p || !p->addon_skills || !name || !*name || !body || !*body) {
+    if (!p || !p->addon_skills || !body || !*body) {
         return;
     }
+    g_autofree char *fm_name = NULL;
+    g_autofree char *fm_desc = NULL;
+    profile_parse_skill_markdown(body, &fm_name, &fm_desc);
+
+    const char *resolved_name = (name && *name) ? name : fm_name;
+    if (!resolved_name || !*resolved_name || !profile_valid_skill_name(resolved_name)) {
+        return;
+    }
+    const char *resolved_sum =
+        (summary && *summary) ? summary : ((fm_desc && *fm_desc) ? fm_desc : "");
     const char *pname = (pack_name && *pack_name) ? pack_name : "custom";
     for (guint i = 0; i < p->addon_skills->len; i++) {
         AddonSkill *ex = p->addon_skills->pdata[i];
-        if (g_str_equal(ex->name, name)) {
+        if (g_ascii_strcasecmp(ex->name, resolved_name) == 0) {
+            g_free(ex->name);
             g_free(ex->summary);
             g_free(ex->body);
             g_free(ex->pack_name);
-            ex->summary = g_strdup(summary ? summary : "");
+            ex->name = g_strdup(resolved_name);
+            ex->summary = g_strdup(resolved_sum);
             ex->body = g_strdup(body);
             ex->pack_name = g_strdup(pname);
             return;
         }
     }
     AddonSkill *sk = g_new0(AddonSkill, 1);
-    sk->name = g_strdup(name);
-    sk->summary = g_strdup(summary ? summary : "");
+    sk->name = g_strdup(resolved_name);
+    sk->summary = g_strdup(resolved_sum);
     sk->body = g_strdup(body);
     sk->pack_name = g_strdup(pname);
     g_ptr_array_add(p->addon_skills, sk);
@@ -1438,6 +1699,143 @@ char *profile_workspace_personas_dir(const char *workspace_root) {
     return normalize_native_path(g_build_filename(workspace_root, ".colosseum", "personas", NULL));
 }
 
+char *profile_skills_dir(void) {
+    const char *xdg = g_getenv("XDG_CONFIG_HOME");
+    const char *base = (xdg && *xdg) ? xdg : g_get_user_config_dir();
+    return normalize_native_path(g_build_filename(base, "colosseum", "skills", NULL));
+}
+
+char *profile_workspace_skills_dir(const char *workspace_root) {
+    if (!workspace_root || !*workspace_root) {
+        return NULL;
+    }
+    return normalize_native_path(g_build_filename(workspace_root, ".colosseum", "skills", NULL));
+}
+
+static void append_gkeyfile_escaped(GString *dst, const char *s) {
+    for (const char *p = s; p && *p; p++) {
+        if (*p == '\\') {
+            g_string_append(dst, "\\\\");
+        } else if (*p == '\n') {
+            g_string_append(dst, "\\n");
+        } else if (*p == '\r') {
+            // strip CR
+        } else {
+            g_string_append_c(dst, *p);
+        }
+    }
+}
+
+// Preprocess INI multiline blocks (`key = |` followed by indented lines, or `key = first` followed
+// by indented continuation lines) into standard GKeyFile single-line `\n`-escaped entries.
+static char *preprocess_ini_multiline(const char *raw) {
+    if (!raw) {
+        return g_strdup("");
+    }
+    const char *src = g_str_has_prefix(raw, "\xef\xbb\xbf") ? (raw + 3) : raw;
+    g_auto(GStrv) lines = g_strsplit(src, "\n", -1);
+    GString *out = g_string_new(NULL);
+    for (int i = 0; lines[i]; i++) {
+        char *ln = lines[i];
+        size_t ll = strlen(ln);
+        if (ll > 0 && ln[ll - 1] == '\r') {
+            ln[--ll] = '\0';
+        }
+        char *eq = (ln[0] && ln[0] != ' ' && ln[0] != '\t' && ln[0] != '[' && ln[0] != '#' &&
+                    ln[0] != ';')
+                       ? strchr(ln, '=')
+                       : NULL;
+        if (!eq) {
+            g_string_append(out, ln);
+            g_string_append_c(out, '\n');
+            continue;
+        }
+        const char *val = eq + 1;
+        while (*val == ' ' || *val == '\t') {
+            val++;
+        }
+        bool is_pipe = (g_str_equal(val, "|") || g_str_equal(val, "|-") || g_str_equal(val, ">") ||
+                        g_str_equal(val, ">-"));
+        bool has_indented_next = false;
+        if (lines[i + 1]) {
+            char c0 = lines[i + 1][0];
+            has_indented_next = (c0 == ' ' || c0 == '\t');
+        }
+        if (!is_pipe && !has_indented_next) {
+            g_string_append(out, ln);
+            g_string_append_c(out, '\n');
+            continue;
+        }
+
+        int start_j = i + 1;
+        int end_j = start_j;
+        int j = start_j;
+        while (lines[j]) {
+            char *nxt = lines[j];
+            size_t nl = strlen(nxt);
+            if (nl > 0 && nxt[nl - 1] == '\r') {
+                nxt[--nl] = '\0';
+            }
+            if (nxt[0] == ' ' || nxt[0] == '\t') {
+                j++;
+                end_j = j;
+            } else if (nxt[0] == '\0') {
+                int k = j + 1;
+                while (lines[k] && (lines[k][0] == '\0' ||
+                                    (lines[k][0] == '\r' && lines[k][1] == '\0'))) {
+                    k++;
+                }
+                if (lines[k] && (lines[k][0] == ' ' || lines[k][0] == '\t')) {
+                    j++;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        gsize min_indent = G_MAXSIZE;
+        for (int k = start_j; k < end_j; k++) {
+            const char *s = lines[k];
+            if (!s[0]) {
+                continue;
+            }
+            gsize ind = 0;
+            while (s[ind] == ' ' || s[ind] == '\t') {
+                ind++;
+            }
+            if (s[ind] && ind < min_indent) {
+                min_indent = ind;
+            }
+        }
+        if (min_indent == G_MAXSIZE) {
+            min_indent = 0;
+        }
+
+        g_string_append_len(out, ln, (gssize)(eq - ln));
+        g_string_append(out, "= ");
+        bool first_out = true;
+        if (!is_pipe && *val) {
+            append_gkeyfile_escaped(out, val);
+            first_out = false;
+        }
+        for (int k = start_j; k < end_j; k++) {
+            const char *s = lines[k];
+            gsize slen = strlen(s);
+            const char *trimmed = (slen >= min_indent) ? (s + min_indent) : "";
+            if (!first_out) {
+                g_string_append(out, "\\n");
+            }
+            append_gkeyfile_escaped(out, trimmed);
+            first_out = false;
+        }
+        g_string_append_c(out, '\n');
+        i = end_j - 1;
+    }
+    return g_string_free(out, false);
+}
+
 bool profile_load_pack_file(ProtocolProfile *p, const char *path, char *err, size_t err_size) {
     if (!p || !path || !*path) {
         if (err && err_size) {
@@ -1463,9 +1861,17 @@ bool profile_load_pack_file(ProtocolProfile *p, const char *path, char *err, siz
     if (g_str_has_suffix(path, ".lua")) {
         return lua_pack_load_file(p, path, err, err_size);
     }
-    g_autoptr(GKeyFile) kf = g_key_file_new();
+    g_autofree char *raw_ini = NULL;
     g_autoptr(GError) gerr = NULL;
-    if (!g_key_file_load_from_file(kf, path, G_KEY_FILE_NONE, &gerr)) {
+    if (!g_file_get_contents(path, &raw_ini, NULL, &gerr)) {
+        if (err && err_size) {
+            snprintf(err, err_size, "%s", gerr ? gerr->message : "failed to read INI file");
+        }
+        return false;
+    }
+    g_autofree char *norm_ini = preprocess_ini_multiline(raw_ini);
+    g_autoptr(GKeyFile) kf = g_key_file_new();
+    if (!g_key_file_load_from_data(kf, norm_ini, -1, G_KEY_FILE_NONE, &gerr)) {
         if (err && err_size) {
             snprintf(err, err_size, "%s", gerr->message);
         }
@@ -1559,11 +1965,8 @@ bool profile_load_pack_file(ProtocolProfile *p, const char *path, char *err, siz
                 continue;
             }
             parse_command_group(kf, *g, cname, p, name, enabled);
-        } else if (g_str_has_prefix(*g, "skill.")) {
-            const char *sname = *g + strlen("skill.");
-            if (!*sname || !profile_valid_slug(sname)) {
-                continue;
-            }
+        } else if (g_str_equal(*g, "skill") || g_str_has_prefix(*g, "skill.")) {
+            const char *sname = g_str_has_prefix(*g, "skill.") ? (*g + strlen("skill.")) : "";
             g_autofree char *sum = g_key_file_get_string(kf, *g, "summary", NULL);
             g_autofree char *sbody = g_key_file_get_string(kf, *g, "body", NULL);
             g_autofree char *sfile = g_key_file_get_string(kf, *g, "file", NULL);
@@ -1576,7 +1979,13 @@ bool profile_load_pack_file(ProtocolProfile *p, const char *path, char *err, siz
                 g_file_get_contents(fp, &sbody, NULL, NULL);
             }
             if (sbody && *sbody) {
-                profile_add_addon_skill(p, name, sname, sum ? sum : "", sbody);
+                g_autofree char *fm_name = NULL;
+                profile_parse_skill_markdown(sbody, &fm_name, NULL);
+                const char *use_name =
+                    (fm_name && *fm_name) ? fm_name : (profile_valid_skill_name(sname) ? sname : NULL);
+                if (use_name && *use_name) {
+                    profile_add_addon_skill(p, name, use_name, sum ? sum : "", sbody);
+                }
             }
         }
     }

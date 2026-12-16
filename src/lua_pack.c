@@ -920,38 +920,51 @@ bool lua_pack_load_file(ProtocolProfile *p, const char *path, char *err, size_t 
     }
     lua_pop(L, 1);
 
-    // Optional bundled skills: skills = { ["risk-rules"] = { summary = "...", body = "..." } }
-    // or skills = { ["risk-rules"] = "markdown..." }
+    // Optional bundled skills in unified Claude SKILL.md format (YAML frontmatter name:/description:):
+    //   skills = { [[---\nname: risk-rules\ndescription: ...\n---\n\n# Guide\n...]] }
+    //   skills = { { file = "skills/risk-rules/SKILL.md" } }
+    // Also supports keyed forms (legacy & convenience):
+    //   skills = { ["risk-rules"] = [[...]] }
+    //   skills = { ["risk-rules"] = { summary = "...", body = [[...]] } }
     lua_getfield(L, root_idx, "skills");
     if (lua_istable(L, -1)) {
         int skills_idx = lua_gettop(L);
         lua_pushnil(L);
         while (lua_next(L, skills_idx) != 0) {
             int val_idx = lua_gettop(L);
-            if (lua_type(L, -2) == LUA_TSTRING) {
-                const char *sname = lua_tostring(L, -2);
-                if (sname && profile_valid_slug(sname)) {
-                    if (lua_isstring(L, val_idx)) {
-                        const char *sbody = lua_tostring(L, val_idx);
-                        if (sbody && *sbody) {
-                            profile_add_addon_skill(p, name, sname, "", sbody);
-                        }
-                    } else if (lua_istable(L, val_idx)) {
-                        g_autofree char *sum = lua_field_dup_str(L, val_idx, "summary");
-                        g_autofree char *sbody = lua_field_dup_str(L, val_idx, "body");
-                        g_autofree char *sfile = lua_field_dup_str(L, val_idx, "file");
-                        if ((!sbody || !*sbody) && sfile && *sfile) {
-                            g_autofree char *fp =
-                                g_path_is_absolute(sfile)
-                                    ? g_strdup(sfile)
-                                    : g_build_filename(pack_dir, sfile, NULL);
-                            g_free(sbody);
-                            sbody = NULL;
-                            g_file_get_contents(fp, &sbody, NULL, NULL);
-                        }
-                        if (sbody && *sbody) {
-                            profile_add_addon_skill(p, name, sname, sum ? sum : "", sbody);
-                        }
+            int ktype = lua_type(L, -2);
+            const char *key_name = (ktype == LUA_TSTRING) ? lua_tostring(L, -2) : NULL;
+            if (ktype == LUA_TSTRING || ktype == LUA_TNUMBER) {
+                g_autofree char *sum = NULL;
+                g_autofree char *sbody = NULL;
+                if (lua_isstring(L, val_idx)) {
+                    sbody = g_strdup(lua_tostring(L, val_idx));
+                } else if (lua_istable(L, val_idx)) {
+                    sum = lua_field_dup_str(L, val_idx, "summary");
+                    if (!sum) {
+                        sum = lua_field_dup_str(L, val_idx, "description");
+                    }
+                    sbody = lua_field_dup_str(L, val_idx, "body");
+                    g_autofree char *sfile = lua_field_dup_str(L, val_idx, "file");
+                    if ((!sbody || !*sbody) && sfile && *sfile) {
+                        g_autofree char *fp =
+                            g_path_is_absolute(sfile)
+                                ? g_strdup(sfile)
+                                : g_build_filename(pack_dir, sfile, NULL);
+                        g_free(sbody);
+                        sbody = NULL;
+                        g_file_get_contents(fp, &sbody, NULL, NULL);
+                    }
+                }
+                if (sbody && *sbody) {
+                    g_autofree char *fm_name = NULL;
+                    profile_parse_skill_markdown(sbody, &fm_name, NULL);
+                    const char *use_name =
+                        (fm_name && *fm_name)
+                            ? fm_name
+                            : ((key_name && profile_valid_skill_name(key_name)) ? key_name : NULL);
+                    if (use_name && *use_name) {
+                        profile_add_addon_skill(p, name, use_name, sum ? sum : "", sbody);
                     }
                 }
             }

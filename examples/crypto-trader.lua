@@ -14,7 +14,18 @@ return {
   wake_prompt = "Periodic check: review positions, prices and news; adjust stops.",
   watch_interval = 30,
   skills = {
-    ["risk-management"] = "Never risk more than 1% per trade. Every order needs a stop-loss. Do not average down."
+    [[
+---
+name: risk-management
+description: Position sizing, stop-loss, and drawdown limits
+---
+
+# Risk Management Rules
+
+1. Never risk more than 1% of account equity per trade.
+2. Every order must define an explicit stop-loss before entry.
+3. Do not average down into a losing position.
+]],
   },
   watch = function(ctx)
     local r = colo.http("GET", "https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT")

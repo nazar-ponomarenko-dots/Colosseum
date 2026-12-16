@@ -165,10 +165,16 @@ int profile_pack_forced_state(const ProtocolProfile *p, const char *pack_name);
 // True if path resides in a `personas/` directory or is named persona.lua / persona.ini.
 bool profile_path_is_persona_dir(const char *path);
 // Addon-bundled skills (automatically exposed in §env and loadable via &skill <name>).
+// Supports the unified Claude SKILL.md format (YAML frontmatter with `name:` and `description:`).
 void profile_add_addon_skill(ProtocolProfile *p, const char *pack_name, const char *name,
                              const char *summary, const char *body);
 void profile_clear_pack_skills(ProtocolProfile *p, const char *pack_name);
 const AddonSkill *profile_find_addon_skill(const ProtocolProfile *p, const char *name);
+// Validate a skill slug (1..64 chars, starts with alphanumeric, [a-zA-Z0-9._-], no "..").
+bool profile_valid_skill_name(const char *name);
+// Parse unified Claude SKILL.md YAML frontmatter (`name:`, `description:`) or plain Markdown heading.
+// Returns pointer into `raw` for the clean Markdown body (frontmatter stripped when present).
+const char *profile_parse_skill_markdown(const char *raw, char **name_out, char **desc_out);
 // Remove all commands belonging to a custom pack (used before replacing its commands).
 void profile_clear_pack_commands(ProtocolProfile *p, const char *pack_name);
 // Delete a custom pack from the profile (and optionally unlink its .ini file).
@@ -182,13 +188,16 @@ unsigned profile_parse_pack_list(const char *csv, bool *ok);
 const char *profile_handler_name(CustomCommandHandler kind);
 bool profile_valid_slug(const char *name);
 
-// Standard pack & persona directories:
+// Standard pack, persona & skill directories:
 //   $XDG_CONFIG_HOME/colosseum/packs      and <root>/.colosseum/packs
 //   $XDG_CONFIG_HOME/colosseum/personas   and <root>/.colosseum/personas
+//   $XDG_CONFIG_HOME/colosseum/skills     and <root>/.colosseum/skills
 char *profile_packs_dir(void);
 char *profile_workspace_packs_dir(const char *workspace_root);
 char *profile_personas_dir(void);
 char *profile_workspace_personas_dir(const char *workspace_root);
+char *profile_skills_dir(void);
+char *profile_workspace_skills_dir(const char *workspace_root);
 
 // Load a single custom pack .ini file ([pack] + [command.<name>]).
 bool profile_load_pack_file(ProtocolProfile *p, const char *path, char *err, size_t err_size);

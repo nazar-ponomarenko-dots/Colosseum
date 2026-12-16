@@ -74,9 +74,39 @@ char *tool_execute(ToolContext *tc, const Block *block, const char **kind);
 char *tool_execute_with_profile(ToolContext *tc, const ProtocolProfile *prof, const Block *block,
                                 const char **kind);
 
-// List available skills from .colosseum/skills/*.md + addon skills + built-in skills, or NULL if none.
+// Structured metadata for an available skill (workspace, global, addon, or built-in).
+typedef struct {
+    char *name;        // slug used with &skill <name>
+    char *description; // one-line summary (from YAML frontmatter description: or first heading)
+    char *source;      // "workspace" | "global" | "addon" | "builtin"
+    char *path;        // file path for workspace/global skills, pack name for addon, or ""
+    char *pack_name;   // non-NULL for addon skills
+    bool is_folder;    // true when loaded from <dir>/<slug>/SKILL.md
+    gsize size_bytes;  // raw file/body size in bytes
+} SkillInfo;
+
+void skill_info_free(gpointer data);
+
+// Collect all available skills (workspace > global > addon > built-in) in deterministic order.
+// Returns GPtrArray* of SkillInfo* (never NULL; owns elements via skill_info_free).
+GPtrArray *tools_collect_skills(const char *root_path, const ProtocolProfile *prof);
+
+// List available skills from workspace/global skills dirs + addon skills + built-in skills.
 char *tools_list_skills(const char *root_path);
 char *tools_list_skills_for_profile(const char *root_path, const ProtocolProfile *prof);
+
+// Install/save a Markdown skill file (supports Claude YAML frontmatter name:/description:)
+// into global (<config>/colosseum/skills) or workspace (<root>/.colosseum/skills).
+bool tools_install_skill_content(const char *filename, const char *content,
+                                 const char *workspace_root_or_null, char **installed_name_out,
+                                 char **installed_path_out, char *err, size_t err_size);
+// Read raw source content of an installed global or workspace skill.
+bool tools_read_skill_source(const char *root_path, const char *name, const char *scope_or_null,
+                             char **content_out, char **path_out, char **source_out, char *err,
+                             size_t err_size);
+// Delete an installed global or workspace skill (flat .md file or <slug>/SKILL.md folder).
+bool tools_delete_skill(const char *root_path, const char *name, const char *scope_or_null,
+                        char *err, size_t err_size);
 
 // Escape protocol sigils at column 0 in tool output body.
 char *tools_escape_sigils(const char *text);

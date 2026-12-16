@@ -17,7 +17,7 @@
 #endif
 
 #ifndef COLOSSEUM_VERSION
-#define COLOSSEUM_VERSION "1.6.2"
+#define COLOSSEUM_VERSION "1.6.3"
 #endif
 
 #define COLOSSEUM_RELEASES_API "https://api.github.com/repos/pka-human/Colosseum/releases/latest"
@@ -943,21 +943,42 @@ bool updater_execute_restart(const char *stage_dir, bool strip_open, bool is_tui
             "Remove-Item -LiteralPath %s -Recurse -Force -ErrorAction SilentlyContinue\n",
             q_cwd, arg_arr->str, q_exe, q_stage);
     } else {
+        // Preserve console visibility across WebUI self-update restarts:
+        // - If colo was launched via the Desktop/Start Menu shortcut or a terminal (visible
+        //   conhost, Windows Terminal, or ConPTY), reopen the restarted server in a visible
+        //   console window (-WindowStyle Normal / Minimized) instead of hiding it forever.
+        // - Only use -WindowStyle Hidden if colo itself was launched headless/hidden.
+        HWND cw = GetConsoleWindow();
+        STARTUPINFOW cur_si = {.cb = sizeof cur_si};
+        GetStartupInfoW(&cur_si);
+        bool explicit_hide =
+            (cur_si.dwFlags & STARTF_USESHOWWINDOW) && (cur_si.wShowWindow == SW_HIDE);
+        bool in_wt = (g_getenv("WT_SESSION") != NULL);
+        DWORD con_mode = 0;
+        HANDLE h_out = GetStdHandle(STD_OUTPUT_HANDLE);
+        bool has_con_tty = (h_out != NULL && h_out != INVALID_HANDLE_VALUE &&
+                            GetConsoleMode(h_out, &con_mode) != 0);
+        bool has_visible_console =
+            !explicit_hide && (in_wt || (cw != NULL && (IsWindowVisible(cw) || has_con_tty)));
+        bool is_minimized = !in_wt && cw != NULL && IsWindowVisible(cw) && IsIconic(cw);
+        const char *win_style =
+            !has_visible_console ? "Hidden" : (is_minimized ? "Minimized" : "Normal");
+
         g_string_append_printf(
             ps,
             "$argsList = %s\n"
             "try {\n"
             "  if ($argsList.Count -gt 0) {\n"
-            "    Start-Process -FilePath %s -ArgumentList $argsList -WorkingDirectory %s -WindowStyle Hidden -ErrorAction Stop\n"
+            "    Start-Process -FilePath %s -ArgumentList $argsList -WorkingDirectory %s -WindowStyle %s -ErrorAction Stop\n"
             "  } else {\n"
-            "    Start-Process -FilePath %s -WorkingDirectory %s -WindowStyle Hidden -ErrorAction Stop\n"
+            "    Start-Process -FilePath %s -WorkingDirectory %s -WindowStyle %s -ErrorAction Stop\n"
             "  }\n"
             "} catch {\n"
             "  Add-Content -LiteralPath $logPath -Value \"Restart failed: $($_.Exception.Message)\" -Encoding UTF8\n"
             "}\n"
             "Start-Sleep -Milliseconds 500\n"
             "Remove-Item -LiteralPath %s -Recurse -Force -ErrorAction SilentlyContinue\n",
-            arg_arr->str, q_exe, q_cwd, q_exe, q_cwd, q_stage);
+            arg_arr->str, q_exe, q_cwd, win_style, q_exe, q_cwd, win_style, q_stage);
     }
     g_string_free(arg_arr, true);
 

@@ -39,7 +39,7 @@ typedef int srv_sock_t;
 #endif
 
 #ifndef COLOSSEUM_VERSION
-#define COLOSSEUM_VERSION "1.6.2"
+#define COLOSSEUM_VERSION "1.6.3"
 #endif
 
 #define MAX_HTTP_HEADER (64 * 1024)
@@ -484,6 +484,32 @@ static void json_add_packs_array(JsonBuilder *b, const ProtocolProfile *prof) {
         json_builder_set_member_name(b, "watch_interval_sec");
         json_builder_add_int_value(b, pk->watch_interval_sec);
         json_add_pack_skills_and_cmds(b, prof, pk);
+        json_builder_end_object(b);
+    }
+    json_builder_end_array(b);
+}
+
+static void json_add_skills_array(JsonBuilder *b, const char *root_path,
+                                  const ProtocolProfile *prof) {
+    g_autoptr(GPtrArray) skills = tools_collect_skills(root_path, prof);
+    json_builder_begin_array(b);
+    for (guint i = 0; skills && i < skills->len; i++) {
+        const SkillInfo *sk = skills->pdata[i];
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "name");
+        json_builder_add_string_value(b, sk->name ? sk->name : "");
+        json_builder_set_member_name(b, "description");
+        json_builder_add_string_value(b, sk->description ? sk->description : "");
+        json_builder_set_member_name(b, "source");
+        json_builder_add_string_value(b, sk->source ? sk->source : "");
+        json_builder_set_member_name(b, "path");
+        json_builder_add_string_value(b, sk->path ? sk->path : "");
+        json_builder_set_member_name(b, "pack_name");
+        json_builder_add_string_value(b, sk->pack_name ? sk->pack_name : "");
+        json_builder_set_member_name(b, "is_folder");
+        json_builder_add_boolean_value(b, sk->is_folder);
+        json_builder_set_member_name(b, "size_bytes");
+        json_builder_add_int_value(b, (gint64)sk->size_bytes);
         json_builder_end_object(b);
     }
     json_builder_end_array(b);
@@ -2131,7 +2157,12 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
         "packs ON (`enable_packs = { ... }`) and/or OFF (`disable_packs = { ... }`) — both "
         "built-in (`core`, `fs`, `exec`, `web`, `vision`, `subagents`, `skills`, `mcp`) and "
         "installed custom pack names.\n"
-        "7. After `&set_draft` succeeds, reply with `&final` (in the user's language) briefly "
+        "7. Always write bundled `skills` in the unified Claude SKILL.md format (YAML frontmatter "
+        "`---\\nname: <slug>\\ndescription: <when to load>\\n---\\n\\n# Title\\n...`) as rich, "
+        "multi-line Markdown: use `skills = { [[ ... ]] }` in `.lua`, or `[skill.<slug>]` with "
+        "`body = |` followed by indented lines (or `file = ./guide.md`) in `.ini`. Skills exist "
+        "specifically to hold large, thorough multi-line guides off-prompt until loaded via `&skill <name>`.\n"
+        "8. After `&set_draft` succeeds, reply with `&final` (in the user's language) briefly "
         "summarizing what you created, its `&commands` / `skills` / pack rules, and any env vars "
         "or setup notes, followed by `&end`.\n\n"
         "## Official Colosseum Addons Documentation\n%s\n",
@@ -3098,6 +3129,134 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         g_autofree char *js = json_build_to_string(b);
         send_json(srv, fd, 200, js);
         return;
+    }
+
+    // ---------- Skills (Global & Workspace, incl. Claude SKILL.md YAML frontmatter) ----------
+    if (g_str_equal(m, "GET") && g_str_equal(p, "/api/skills")) {
+        g_autofree char *gdir = profile_skills_dir();
+        if (gdir && *gdir) {
+            g_mkdir_with_parents(gdir, 0700);
+        }
+        g_mutex_lock(&srv->lock);
+        g_autofree char *wdir = profile_workspace_skills_dir(srv->session->path);
+        g_autoptr(JsonBuilder) b = json_builder_new();
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "ok");
+        json_builder_add_boolean_value(b, TRUE);
+        json_builder_set_member_name(b, "skills_dir");
+        json_builder_add_string_value(b, gdir ? gdir : "");
+        json_builder_set_member_name(b, "workspace_skills_dir");
+        json_builder_add_string_value(b, wdir ? wdir : "");
+        json_builder_set_member_name(b, "skills");
+        json_add_skills_array(b, srv->session->path, srv->prof);
+        json_builder_end_object(b);
+        g_autofree char *js = json_build_to_string(b);
+        g_mutex_unlock(&srv->lock);
+        send_json(srv, fd, 200, js);
+        return;
+    }
+    if (g_str_equal(m, "POST") && g_str_equal(p, "/api/skills/install")) {
+        JsonParser *parser = NULL;
+        JsonObject *obj = parse_json_obj(req->body, req->body_len, &parser);
+        if (!obj) {
+            send_json_error(srv, fd, 400, "Invalid JSON");
+            return;
+        }
+        const char *filename = jstr(obj, "filename");
+        const char *content = jstr(obj, "content");
+        const char *scope = jstr(obj, "scope");
+        if (!content || !*content) {
+            g_object_unref(parser);
+            send_json_error(srv, fd, 400, "Missing 'content' field");
+            return;
+        }
+        g_mutex_lock(&srv->lock);
+        const char *ws =
+            (scope && g_ascii_strcasecmp(scope, "workspace") == 0) ? srv->session->path : NULL;
+        g_autofree char *inst_name = NULL;
+        g_autofree char *inst_path = NULL;
+        char serr[256] = {0};
+        bool ok = tools_install_skill_content(filename ? filename : "skill.md", content, ws,
+                                              &inst_name, &inst_path, serr, sizeof serr);
+        g_autoptr(JsonBuilder) b = json_builder_new();
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "ok");
+        json_builder_add_boolean_value(b, ok);
+        if (!ok) {
+            json_builder_set_member_name(b, "error");
+            json_builder_add_string_value(b, serr[0] ? serr : "Failed to save skill");
+        } else {
+            json_builder_set_member_name(b, "installed");
+            json_builder_add_string_value(b, inst_name ? inst_name : "");
+            json_builder_set_member_name(b, "path");
+            json_builder_add_string_value(b, inst_path ? inst_path : "");
+            json_builder_set_member_name(b, "skills");
+            json_add_skills_array(b, srv->session->path, srv->prof);
+        }
+        json_builder_end_object(b);
+        g_autofree char *js = json_build_to_string(b);
+        g_mutex_unlock(&srv->lock);
+        g_object_unref(parser);
+        send_json(srv, fd, ok ? 200 : 400, js);
+        return;
+    }
+    if (g_str_has_prefix(p, "/api/skills/")) {
+        const char *sk_rest = p + strlen("/api/skills/");
+        const char *slash = strchr(sk_rest, '/');
+        g_autofree char *scope_q = srv_query_param(req->query, "scope");
+        if (g_str_equal(m, "GET") && slash && g_str_equal(slash, "/source")) {
+            g_autofree char *sk_name = srv_url_decode(sk_rest, (size_t)(slash - sk_rest));
+            g_mutex_lock(&srv->lock);
+            g_autofree char *content = NULL;
+            g_autofree char *spath = NULL;
+            g_autofree char *src = NULL;
+            char serr[256] = {0};
+            bool ok = tools_read_skill_source(srv->session->path, sk_name, scope_q, &content,
+                                              &spath, &src, serr, sizeof serr);
+            g_mutex_unlock(&srv->lock);
+            if (!ok) {
+                send_json_error(srv, fd, 404, serr[0] ? serr : "Skill not found");
+                return;
+            }
+            g_autoptr(JsonBuilder) b = json_builder_new();
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "ok");
+            json_builder_add_boolean_value(b, TRUE);
+            json_builder_set_member_name(b, "name");
+            json_builder_add_string_value(b, sk_name);
+            json_builder_set_member_name(b, "source");
+            json_builder_add_string_value(b, src ? src : "");
+            json_builder_set_member_name(b, "path");
+            json_builder_add_string_value(b, spath ? spath : "");
+            json_builder_set_member_name(b, "content");
+            json_builder_add_string_value(b, content ? content : "");
+            json_builder_end_object(b);
+            g_autofree char *js = json_build_to_string(b);
+            send_json(srv, fd, 200, js);
+            return;
+        }
+        if (g_str_equal(m, "DELETE") && !slash) {
+            g_autofree char *sk_name = srv_url_decode(sk_rest, strlen(sk_rest));
+            g_mutex_lock(&srv->lock);
+            char derr[256] = {0};
+            bool ok = tools_delete_skill(srv->session->path, sk_name, scope_q, derr, sizeof derr);
+            g_autoptr(JsonBuilder) b = json_builder_new();
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "ok");
+            json_builder_add_boolean_value(b, ok);
+            if (!ok) {
+                json_builder_set_member_name(b, "error");
+                json_builder_add_string_value(b, derr[0] ? derr : "Failed to delete skill");
+            } else {
+                json_builder_set_member_name(b, "skills");
+                json_add_skills_array(b, srv->session->path, srv->prof);
+            }
+            json_builder_end_object(b);
+            g_autofree char *js = json_build_to_string(b);
+            g_mutex_unlock(&srv->lock);
+            send_json(srv, fd, ok ? 200 : 400, js);
+            return;
+        }
     }
 
     // ---------- Personas (separated from Packs) ----------

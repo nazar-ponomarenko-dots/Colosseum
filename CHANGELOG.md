@@ -2,6 +2,16 @@
 
 All notable changes to Colosseum (`colo`) are documented in this file.
 
+## [1.6.3] - 2026-12-16
+
+### Added
+- **Unified Claude `SKILL.md` Format & Global Skills Directory:** Standardized **all** skills in Colosseum — global (`%LOCALAPPDATA%\colosseum\skills` on Windows, `~/.config/colosseum/skills` / `$XDG_CONFIG_HOME/colosseum/skills` on Linux/macOS), workspace (`.colosseum/skills/`), addon-bundled Lua (`skills = { [[ ... ]] }`) and INI (`body = |` multiline blocks or `file =`), and built-in `design-review` — on the Claude / Agent Skills Markdown format (`name:` + single/multi-line `description:` YAML frontmatter + full multi-line guide, stripped on `&skill` load). Supports both flat `<name>.md` files and `<name>/SKILL.md` folders with companion files, with `Workspace > Global > Addon > Built-in` precedence (legacy plain Markdown and `{ summary, body }` formats remain supported).
+- **Web UI Skills Manager & API (`/api/skills`):** Added `GET /api/skills`, `POST /api/skills/install`, `GET /api/skills/:name/source`, and `DELETE /api/skills/:name`, plus a dedicated **Skills** section in Web UI Packs Studio with click-to-copy Global/Workspace paths, drag-and-drop `.md` / `SKILL.md` upload, in-place Markdown creation/editing, and deletion.
+- **Linux & macOS Installer Banner (`scripts/install.sh`):** Added the Vesper-styled Colosseum concentric-ring emblem rendered in Unicode half-blocks alongside the `Colosseum` wordmark in `install.sh` (with automatic `NO_COLOR`/non-TTY fallback).
+
+### Fixed
+- **Windows Web UI auto-update hiding the console window:** Fixed `updater_execute_restart()` on Windows unconditionally launching the restarted server with `-WindowStyle Hidden` — when Colosseum was launched via the Desktop/Start Menu shortcut or a visible terminal (conhost, Windows Terminal, or ConPTY), the restarted `colo serve` now preserves console visibility (`-WindowStyle Normal` / `Minimized`) instead of vanishing into the background.
+
 ## [1.6.2] - 2026-12-16
 
 ### Added

@@ -30,7 +30,7 @@
           </div>
           <div class="brand-text">
             <span class="brand-name">Colosseum</span>
-            <button type="button" class="brand-ver" id="brand-ver" title="Check for updates">v1.6.2</button>
+            <button type="button" class="brand-ver" id="brand-ver" title="Check for updates">v1.6.3</button>
           </div>
         </div>
         <div class="brand-right">
@@ -350,6 +350,27 @@
                 <span class="muted-text">Reusable tool packs providing <code>&amp;commands</code>, instructions &amp; skills</span>
               </div>
               <div class="packs-grid" id="custom-packs-grid"></div>
+            </div>
+
+            <!-- SKILLS SECTION (GLOBAL & WORKSPACE, CLAUDE SKILL.MD COMPATIBLE) -->
+            <div id="skills-studio-section" class="studio-section">
+              <div class="section-row">
+                <div class="section-title-group">
+                  <h3 class="section-label">Skills</h3>
+                  <span class="muted-text" id="skills-count">0 skills</span>
+                </div>
+                <div class="section-actions">
+                  <input type="file" id="skill-file-input" accept=".md,.markdown,.txt" multiple hidden>
+                  <button type="button" class="chip-btn" id="btn-upload-skill">Upload .md…</button>
+                  <button type="button" class="chip-btn" id="btn-skill-new">+ New Skill</button>
+                </div>
+              </div>
+              <div class="packs-paths" id="skills-paths"></div>
+              <div class="inline-dropzone" id="skill-drop-zone">
+                <span>Drop <code>.md</code> or Claude <code>SKILL.md</code> files here to install into <strong>Global Skills</strong></span>
+                <span class="muted-text">Supports YAML frontmatter (<code>name:</code>, <code>description:</code>) &amp; folders (<code>&lt;name&gt;/SKILL.md</code>) · loaded on demand via <code>&amp;skill &lt;name&gt;</code></span>
+              </div>
+              <div class="packs-grid" id="skills-grid"></div>
             </div>
           </div>
         </section>
@@ -897,6 +918,36 @@
     </div>
   </div>
 
+  <!-- Markdown Skill Editor Modal -->
+  <div class="modal-backdrop" id="skill-editor-modal" hidden>
+    <div class="modal modal-wide">
+      <div class="modal-hdr">
+        <h3 id="skill-modal-title">New Global Skill</h3>
+        <button class="icon-btn" id="skill-modal-close">&times;</button>
+      </div>
+      <form id="skill-editor-form" class="modal-body form-stack">
+        <div class="form-row">
+          <label>Filename <span class="muted-text" style="font-weight:400">(optional — auto from <code>name:</code>)</span>
+            <input class="field-input mono-input" id="sk-filename" placeholder="auto from frontmatter name (e.g. frontend-design.md)">
+          </label>
+          <label>Scope
+            <select class="field-input" id="sk-scope">
+              <option value="global">Global (available in every workspace)</option>
+              <option value="workspace">Workspace (.colosseum/skills)</option>
+            </select>
+          </label>
+        </div>
+        <label>Skill Markdown <span class="muted-text" style="font-weight:400">(Claude <code>SKILL.md</code> format: <code>name:</code> + <code>description:</code> YAML frontmatter + multi-line guide)</span>
+          <textarea class="field-input mono-textarea" id="sk-content" rows="16" spellcheck="false" placeholder="---&#10;name: frontend-design&#10;description: Create distinctive, production-grade frontend interfaces with high design quality.&#10;---&#10;&#10;# Frontend Design&#10;&#10;..."></textarea>
+        </label>
+        <div class="modal-footer">
+          <button type="button" class="btn-ghost" id="skill-modal-cancel">Cancel</button>
+          <button type="submit" class="btn-primary">Save Skill</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- Auto-Update Modal -->
   <div class="modal-backdrop" id="update-modal" hidden>
     <div class="modal">
@@ -906,9 +957,9 @@
       </div>
       <div class="modal-body form-stack">
         <div class="update-version-bar" id="update-version-bar">
-          <span class="update-ver-pill current" id="update-ver-cur">v1.6.2</span>
+          <span class="update-ver-pill current" id="update-ver-cur">v1.6.3</span>
           <span class="muted-text">&rarr;</span>
-          <span class="update-ver-pill next" id="update-ver-new">v1.6.2</span>
+          <span class="update-ver-pill next" id="update-ver-new">v1.6.3</span>
           <a class="popover-link" id="update-release-link" href="#" target="_blank" rel="noopener" style="margin-left:auto">GitHub Release &nearr;</a>
         </div>
         <div class="update-progress-wrap" id="update-progress-wrap" hidden>

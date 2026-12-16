@@ -55,8 +55,37 @@ EOF
   shift
 done
 
-say() { printf '==> %s\n' "$*"; }
-err() { printf 'Error: %s\n' "$*" >&2; exit 1; }
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != "dumb" ]; then
+  C_ACCENT="$(printf '\033[38;5;223m')"
+  C_BOLD="$(printf '\033[1;97m')"
+  C_DIM="$(printf '\033[38;5;245m')"
+  C_OK="$(printf '\033[38;5;158m')"
+  C_ERR="$(printf '\033[1;31m')"
+  C_RST="$(printf '\033[0m')"
+else
+  C_ACCENT=""
+  C_BOLD=""
+  C_DIM=""
+  C_OK=""
+  C_ERR=""
+  C_RST=""
+fi
+
+print_banner() {
+  printf '\n'
+  printf '  %s     ▄▄▄▄████▄▄▄▄ %s   %s▄████        ██%s\n'                                               "$C_ACCENT" "$C_RST" "$C_BOLD" "$C_RST"
+  printf '  %s  ▄█▀▀  ▄▄▄▄▄▄  ▀▀%s   %s██    ▄███▄  ██  ▄███▄  ▄███  ▄███  ▄███▄  █  █  █▄ ▄█%s\n'   "$C_ACCENT" "$C_RST" "$C_BOLD" "$C_RST"
+  printf '  %s ██  ▄█▀▀    ▀▀█▄ %s   %s██    █   █  ██  █   █  ▀██▄  ▀██▄  ██▄█▀  █  █  █ █ █%s\n'   "$C_ACCENT" "$C_RST" "$C_BOLD" "$C_RST"
+  printf '  %s ██  ▀█▄▄    ▄▄█▀ %s   %s▀████ ▀███▀  ██  ▀███▀  ███▀  ███▀  ▀███▀  ▀██▀  █   █%s\n'   "$C_ACCENT" "$C_RST" "$C_BOLD" "$C_RST"
+  printf '  %s  ▀█▄▄  ▀▀▀▀▀▀  ▄▄%s\n'                                                                  "$C_ACCENT" "$C_RST"
+  printf '  %s     ▀▀▀▀████▀▀▀▀ %s   %sAI Agent Harness · Linux & macOS Installer%s\n'                  "$C_ACCENT" "$C_RST" "$C_DIM"  "$C_RST"
+  printf '\n'
+}
+
+say() { printf '%s==>%s %s\n' "$C_ACCENT" "$C_RST" "$*"; }
+err() { printf '%sError:%s %s\n' "$C_ERR" "$C_RST" "$*" >&2; exit 1; }
+
+print_banner
 
 need_cmd() {
   command -v "$1" >/dev/null 2>&1 || err "Required command not found: $1"
@@ -250,13 +279,13 @@ if ! VER_OUT="$("${INSTALL_DIR}/colo" --version 2>&1)"; then
   err "Installed binary failed to start: ${VER_OUT}"
 fi
 printf '\n'
-say "Installed ${VER_OUT}"
-printf '    Runtime:  %s\n' "$INSTALL_DIR"
-printf '    Command:  %s\n' "$LAUNCHER"
+printf '%s✓ Installed%s %s%s%s\n' "$C_OK" "$C_RST" "$C_BOLD" "$VER_OUT" "$C_RST"
+printf '  %sRuntime:%s  %s\n' "$C_DIM" "$C_RST" "$INSTALL_DIR"
+printf '  %sCommand:%s  %s\n' "$C_DIM" "$C_RST" "$LAUNCHER"
 if [ "$PATH_UPDATED" = "1" ]; then
-  printf '\nRestart your shell or run:\n  export PATH="%s:$PATH"\n' "$BIN_DIR"
+  printf '\nRestart your shell or run:\n  %sexport PATH="%s:$PATH"%s\n' "$C_BOLD" "$BIN_DIR" "$C_RST"
 fi
-printf '\nRun:\n'
-printf '  colo            # Native terminal TUI\n'
-printf '  colo web        # Local Web UI (http://127.0.0.1:4096)\n'
-printf '  colo update     # Check and install updates\n'
+printf '\n%sRun:%s\n' "$C_DIM" "$C_RST"
+printf '  %scolo%s            %s# Native terminal TUI%s\n' "$C_BOLD" "$C_RST" "$C_DIM" "$C_RST"
+printf '  %scolo web%s        %s# Local Web UI (http://127.0.0.1:4096)%s\n' "$C_BOLD" "$C_RST" "$C_DIM" "$C_RST"
+printf '  %scolo update%s     %s# Check and install updates%s\n' "$C_BOLD" "$C_RST" "$C_DIM" "$C_RST"

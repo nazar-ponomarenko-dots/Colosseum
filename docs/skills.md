@@ -6,58 +6,109 @@ A **skill** is a markdown note the model can load on demand with `&skill <name>`
 
 | Source | Location | Notes |
 | --- | --- | --- |
-| **Workspace skill** | `<workspace>/.colosseum/skills/<name>.md` | Plain markdown file. Create the folder yourself. Available in modes that have file access (Agent Coding, or any mode with the `fs` pack on). |
-| **Addon-bundled skill** | Inside an addon: `skills = { ["name"] = "text" }` (Lua) or `[skill.name]` section (INI) | Ship it with a persona/pack, so it works in any workspace. |
+| **Workspace skill** | `<workspace>/.colosseum/skills/<name>.md` or `<name>/SKILL.md` | Project-local skill. Available when workspace file access (`fs`) is enabled. |
+| **Global skill** | `<config>/colosseum/skills/<name>.md` or `<name>/SKILL.md` | Available across **every** workspace and in any mode where `&skill` is enabled (`%LOCALAPPDATA%\colosseum\skills` on Windows, `~/.config/colosseum/skills` on Linux/macOS). |
+| **Addon-bundled skill** | Inside a pack or persona: `skills = { ["name"] = "text" }` (Lua) or `[skill.name]` (INI) | Shipped with a persona/pack (persona skills only load while that persona is active). |
 | **Built-in** | `design-review` | Ships with Colosseum. |
 
-If a workspace skill and an addon skill have the same name, the workspace file wins.
+**Precedence:** Workspace > Global > Addon > Built-in. A workspace skill overrides a global skill with the same name, and a global skill can override an addon or built-in skill.
 
 The `skills` pack must be enabled (it is by default) — it provides `&skill`, `&digest`, `&handover`.
 
-## Creating a workspace skill (step by step)
+## One unified format everywhere (Claude `SKILL.md` protocol)
 
-1. In your project folder create `.colosseum/skills/` (`mkdir -p .colosseum/skills`, on Windows `mkdir .colosseum\skills`).
-2. Create `.colosseum/skills/release-checklist.md`:
+Every skill in Colosseum — global, workspace, addon-bundled (Lua or INI), and built-in — uses the **same** Claude / Agent Skills Markdown format with YAML frontmatter (`name:` and `description:`):
+
+```markdown
+---
+name: frontend-design
+description: Create distinctive, production-grade frontend interfaces with high design quality. Use this skill when the user asks to build web components, pages, or applications.
+---
+
+# Frontend Design
+...full multi-line skill instructions...
+```
+
+- `name:` sets the slug used with `&skill <name>` (falls back to the filename or folder name).
+- `description:` (single-line, quoted, or multi-line YAML `>` / `|`) becomes the summary shown to the model in `§env` (plain `.md` files without frontmatter are still supported as fallback using their first heading/line).
+- When the model calls `&skill frontend-design`, Colosseum strips the YAML header and delivers the full Markdown instructions (plus a note listing bundled companion files when loaded from a `<name>/SKILL.md` folder).
+- You can drop `.md` / `SKILL.md` files directly into the **Skills** section of **Packs & Personas Studio** in Web UI, create/edit them in-place, or copy the global skills folder path with one click.
+
+## Creating a global or workspace skill (step by step)
+
+1. Drop a `.md` file or Claude skill folder (`frontend-design/SKILL.md`) into:
+   - **Global (all workspaces):** `%LOCALAPPDATA%\colosseum\skills\` (Windows) or `~/.config/colosseum/skills/` (Linux/macOS), or upload via **Web UI → Packs Studio → Skills**.
+   - **Workspace-only:** `<project>/.colosseum/skills/`.
+2. Example `release-checklist.md`:
    ```markdown
-   # Release checklist: steps to follow before tagging a release
+   ---
+   name: release-checklist
+   description: Steps to follow before tagging and publishing a release
+   ---
+
+   # Release Checklist
 
    1. Run the full test suite.
    2. Update CHANGELOG.md.
    3. Bump the version in CMakeLists.txt.
    ```
-   The **first line** (without the leading `#`) becomes the description the model sees in its environment listing.
-3. Start `colo` in that project. The model sees `release-checklist` in its list of skills and can call:
+3. Start `colo` in any project. The model sees the skill in `§env` and loads it on demand:
    ```
    &skill release-checklist
    &end
    ```
-   It receives the whole file as the tool result.
+   It receives the complete Markdown guide as the tool result.
 
-Ask it directly: *"Use the release-checklist skill and prepare the release."*
+Ask it directly: *"Use the frontend-design skill to redesign the landing page."*
 
-## Addon-bundled skills
+## Addon-bundled skills (same Claude format)
 
-Lua:
+Packs and Personas bundle skills using the **exact same** multi-line Claude `SKILL.md` format — no duplicate `summary` fields needed!
+
+Lua (list of multi-line `[[ ... ]]` skills, or `{ file = "skills/frontend-design/SKILL.md" }`):
 ```lua
 return {
-  name = "trader", persona = true,
-  skills = { ["risk-management"] = "Never risk more than 1% per trade.\nEvery order needs a stop-loss." },
+  name = "trader",
+  persona = true,
+  skills = {
+    [[
+---
+name: risk-management
+description: Position sizing, stop-loss, and drawdown limits
+---
+
+# Risk Management
+
+1. Never risk more than 1% of account equity per trade.
+2. Every order must define an explicit stop-loss before entry.
+3. Do not average down into a losing position.
+]],
+  },
 }
 ```
 
-INI:
+INI (multi-line `body = |` or `file = ./refund-policy/SKILL.md`):
 ```ini
 [pack]
 name = support-kit
 
 [skill.refund-policy]
-summary = Refund rules for support answers
-body = Refunds are possible within 30 days. Always ask for the order number first.
+body = |
+  ---
+  name: refund-policy
+  description: Refund rules and escalation guide for support answers
+  ---
+
+  # Refund Policy
+
+  1. Refunds are possible within 30 days of purchase.
+  2. Always ask for the order number and verify eligibility first.
+  3. Escalate chargeback or fraud cases to billing ops.
 ```
-(`body` is the text; alternatively `file = /absolute/path/to/policy.md` loads it from a file. `summary` is the one-line description.)
+(`file = ./policy.md` or an absolute path also works and reads `name:` / `description:` directly from the file's YAML frontmatter; legacy keyed Lua tables and separate `summary =` keys remain supported for backward compatibility.)
 
 ## Tips
 
-- Keep each skill focused (under ~100 lines). Several small skills beat one large one.
+- Put large, thorough, multi-line guides, rubrics, and design systems (like `frontend-design/SKILL.md`) into skills — that is the entire reason skills live in separate files and load on demand via `&skill <name>`: they cost zero tokens until the model actually needs them, keeping the base system prompt lean.
 - In your persona's `system_prompt`, tell the model *when* to load a skill ("Before opening any position, load `risk-management`").
 - Loaded skills are remembered by the harness so the model is not re-sent unchanged skills needlessly.

@@ -3882,6 +3882,205 @@ static void v162_personas_activity_compact_builder_test(void) {
     }
 }
 
+static void v163_global_skills_and_frontmatter_test(void) {
+    g_autofree char *tmp = g_dir_make_tmp("colo-v163-skills-XXXXXX", NULL);
+    const char *old_xdg = g_getenv("XDG_CONFIG_HOME");
+    g_autofree char *saved_xdg = old_xdg ? g_strdup(old_xdg) : NULL;
+    g_setenv("XDG_CONFIG_HOME", tmp, TRUE);
+
+    // 1. Create a global Claude-style folder skill (frontend-design/SKILL.md) with multiline YAML
+    //    frontmatter + companion references/ directory, AND a global flat skill with YAML name:.
+    g_autofree char *gskills = profile_skills_dir();
+    g_autofree char *fd_dir = g_build_filename(gskills, "frontend-design", NULL);
+    g_autofree char *fd_refs = g_build_filename(fd_dir, "references", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(fd_refs, 0700), ==, 0);
+    g_autofree char *fd_md = g_build_filename(fd_dir, "SKILL.md", NULL);
+    const char *fd_src =
+        "---\n"
+        "name: frontend-design\n"
+        "description: >\n"
+        "  Create distinctive, production-grade frontend interfaces\n"
+        "  with high design quality.\n"
+        "license: MIT\n"
+        "---\n\n"
+        "# Frontend Design\n"
+        "Use bold typography and cohesive palettes.\n";
+    g_assert_true(g_file_set_contents(fd_md, fd_src, -1, NULL));
+    g_autofree char *fd_ref_file = g_build_filename(fd_refs, "palette.md", NULL);
+    g_assert_true(g_file_set_contents(fd_ref_file, "Vesper palette", -1, NULL));
+
+    g_autofree char *flat_md = g_build_filename(gskills, "custom-file-name.md", NULL);
+    const char *flat_src =
+        "---\n"
+        "name: rust-audit\n"
+        "description: \"Check unsafe blocks and lifetime soundness\"\n"
+        "---\n"
+        "Always review unsafe invariants.\n";
+    g_assert_true(g_file_set_contents(flat_md, flat_src, -1, NULL));
+
+    // Global skills MUST appear even when PACK_FS is disabled (as long as &skill is enabled)!
+    ProtocolProfile *no_fs = profile_new_default();
+    profile_set_pack_enabled(no_fs, "fs", false);
+    g_autofree char *listed = tools_list_skills_for_profile(tmp, no_fs);
+    g_assert_nonnull(strstr(listed, "frontend-design: Create distinctive, production-grade frontend interfaces with high design quality."));
+    g_assert_nonnull(strstr(listed, "rust-audit: Check unsafe blocks and lifetime soundness"));
+    g_assert_null(strstr(listed, "frontend-design: ---"));
+
+    // Load global folder skill via &skill: strips YAML frontmatter and lists bundled companion dir!
+    int rfd = workspace_open_root(tmp);
+    g_assert_cmpint(rfd, >=, 0);
+    ToolContext *tc = tool_context_new(rfd, tmp);
+    const char *kind = NULL;
+    Block sb1 = {.name = "skill", .argument = "frontend-design", .body = g_string_new("")};
+    g_autofree char *out1 = tool_execute_with_profile(tc, no_fs, &sb1, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(out1, "# Frontend Design"));
+    g_assert_nonnull(strstr(out1, "Use bold typography"));
+    g_assert_null(strstr(out1, "license: MIT"));
+    g_assert_nonnull(strstr(out1, "Bundled files: references/"));
+    g_string_free(sb1.body, true);
+
+    // Load global flat skill by its YAML frontmatter `name:` (rust-audit) even though filename differs!
+    Block sb2 = {.name = "skill", .argument = "rust-audit", .body = g_string_new("")};
+    g_autofree char *out2 = tool_execute_with_profile(tc, no_fs, &sb2, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(out2, "Always review unsafe invariants."));
+    g_string_free(sb2.body, true);
+
+    // 2. Workspace skill overrides global skill with the same name when FS is enabled.
+    g_autofree char *wskills = profile_workspace_skills_dir(tmp);
+    g_assert_cmpint(g_mkdir_with_parents(wskills, 0700), ==, 0);
+    g_autofree char *ws_fd = g_build_filename(wskills, "frontend-design.md", NULL);
+    g_assert_true(g_file_set_contents(ws_fd, "# Workspace Frontend Override\nLocal rules win.\n",
+                                      -1, NULL));
+    ProtocolProfile *full_p = profile_new_default();
+    Block sb3 = {.name = "skill", .argument = "frontend-design", .body = g_string_new("")};
+    g_autofree char *out3 = tool_execute_with_profile(tc, full_p, &sb3, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(out3, "Local rules win."));
+    g_assert_null(strstr(out3, "Use bold typography"));
+    g_string_free(sb3.body, true);
+
+    // 3. HTTP /api/skills CRUD (list, install raw SKILL.md via YAML name, read source, delete file & folder).
+    Session s;
+    g_assert_true(session_open(&s, tmp, ":memory:"));
+    ColoConfig *cfg = config_load();
+    ColoServerConfig opts = {.host = "127.0.0.1", .port = 0, .api_only = true};
+    char err[256] = {0};
+    ColoServer *srv = colo_server_new(&s, cfg, full_p, &opts, err, sizeof err);
+    g_assert_nonnull(srv);
+    g_assert_true(colo_server_start_async(srv));
+    int port = colo_server_port(srv);
+
+    g_autofree char *r = NULL;
+    g_autofree char *u_sk = g_strdup_printf("http://127.0.0.1:%d/api/skills", port);
+    g_assert_cmpint(test_http_call("GET", u_sk, NULL, NULL, &r), ==, 200);
+    g_assert_nonnull(strstr(r, "\"skills_dir\""));
+    g_assert_nonnull(strstr(r, "\"rust-audit\""));
+    g_assert_nonnull(strstr(r, "\"frontend-design\""));
+    g_clear_pointer(&r, g_free);
+
+    g_autofree char *u_inst = g_strdup_printf("http://127.0.0.1:%d/api/skills/install", port);
+    g_assert_cmpint(
+        test_http_call("POST", u_inst,
+                       "{\"filename\":\"SKILL.md\",\"scope\":\"global\",\"content\":"
+                       "\"---\\nname: ui-craft\\ndescription: Craft crisp UIs\\n---\\n# UI Craft\\nBody here.\\n\"}",
+                       NULL, &r),
+        ==, 200);
+    g_assert_nonnull(strstr(r, "\"installed\":\"ui-craft\""));
+    g_clear_pointer(&r, g_free);
+
+    g_autofree char *u_src =
+        g_strdup_printf("http://127.0.0.1:%d/api/skills/ui-craft/source?scope=global", port);
+    g_assert_cmpint(test_http_call("GET", u_src, NULL, NULL, &r), ==, 200);
+    g_assert_nonnull(strstr(r, "Craft crisp UIs"));
+    g_clear_pointer(&r, g_free);
+
+    g_autofree char *u_del_flat =
+        g_strdup_printf("http://127.0.0.1:%d/api/skills/ui-craft?scope=global", port);
+    g_assert_cmpint(test_http_call("DELETE", u_del_flat, NULL, NULL, &r), ==, 200);
+    g_assert_nonnull(strstr(r, "\"ok\":true"));
+    g_clear_pointer(&r, g_free);
+
+    g_autofree char *u_del_dir =
+        g_strdup_printf("http://127.0.0.1:%d/api/skills/frontend-design?scope=global", port);
+    g_assert_cmpint(test_http_call("DELETE", u_del_dir, NULL, NULL, &r), ==, 200);
+    g_assert_nonnull(strstr(r, "\"ok\":true"));
+    g_assert_false(g_file_test(fd_dir, G_FILE_TEST_EXISTS));
+    g_clear_pointer(&r, g_free);
+
+    // 4. Unified Claude SKILL.md format inside INI (`body = |`) and Lua list (`skills = { [[...]] }`)
+    //    auto-extracts name + description from YAML frontmatter and strips frontmatter on &skill load.
+    const char *ml_ini =
+        "[pack]\n"
+        "name = ops-ml\n"
+        "description = Multiline INI Claude skill test\n"
+        "enabled = true\n\n"
+        "[skill.runbook]\n"
+        "body = |\n"
+        "  ---\n"
+        "  name: runbook\n"
+        "  description: Incident triage runbook\n"
+        "  ---\n\n"
+        "  # Incident Runbook\n\n"
+        "  1. Inspect logs.\n"
+        "  2. Verify rollback path.\n";
+    g_autofree char *ml_ini_name = NULL;
+    g_assert_true(profile_install_pack_content(full_p, "ops-ml.ini", ml_ini, NULL, &ml_ini_name,
+                                               err, sizeof err));
+    const AddonSkill *rb_sk = profile_find_addon_skill(full_p, "runbook");
+    g_assert_nonnull(rb_sk);
+    g_assert_cmpstr(rb_sk->summary, ==, "Incident triage runbook");
+    Block sb_rb = {.name = "skill", .argument = "runbook", .body = g_string_new("")};
+    g_autofree char *out_rb = tool_execute_with_profile(tc, full_p, &sb_rb, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(out_rb, "# Incident Runbook\n\n1. Inspect logs.\n2. Verify rollback path."));
+    g_assert_null(strstr(out_rb, "description: Incident triage runbook"));
+    g_string_free(sb_rb.body, true);
+
+    const char *ml_lua =
+        "return {\n"
+        "  name = 'design-kit', description = 'Unified Claude Lua skill list', enabled = true,\n"
+        "  skills = {\n"
+        "    [[\n"
+        "---\n"
+        "name: ui-guide\n"
+        "description: Detailed UI rubric for design audits\n"
+        "---\n\n"
+        "# UI Guide\n\n"
+        "- Strong typography hierarchy.\n"
+        "- Cohesive contrast tokens.\n"
+        "]]\n"
+        "  }\n"
+        "}\n";
+    g_autofree char *ml_lua_name = NULL;
+    g_assert_true(profile_install_pack_content(full_p, "design-kit.lua", ml_lua, NULL,
+                                               &ml_lua_name, err, sizeof err));
+    const AddonSkill *ui_sk = profile_find_addon_skill(full_p, "ui-guide");
+    g_assert_nonnull(ui_sk);
+    g_assert_cmpstr(ui_sk->summary, ==, "Detailed UI rubric for design audits");
+    Block sb_ui = {.name = "skill", .argument = "ui-guide", .body = g_string_new("")};
+    g_autofree char *out_ui = tool_execute_with_profile(tc, full_p, &sb_ui, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(out_ui, "# UI Guide"));
+    g_assert_nonnull(strstr(out_ui, "Cohesive contrast tokens."));
+    g_assert_null(strstr(out_ui, "name: ui-guide"));
+    g_string_free(sb_ui.body, true);
+
+    colo_server_free(srv);
+    config_free(cfg);
+    session_close(&s);
+    tool_context_free(tc);
+    workspace_close_root(rfd);
+    profile_free(full_p);
+    profile_free(no_fs);
+    if (saved_xdg) {
+        g_setenv("XDG_CONFIG_HOME", saved_xdg, TRUE);
+    } else {
+        g_unsetenv("XDG_CONFIG_HOME");
+    }
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -3929,5 +4128,7 @@ int main(int argc, char **argv) {
     g_test_add_func("/server/headless-auth-profile-events", headless_auth_profile_events_test);
     g_test_add_func("/v162/personas-activity-compact-builder",
                     v162_personas_activity_compact_builder_test);
+    g_test_add_func("/v163/global-skills-and-frontmatter",
+                    v163_global_skills_and_frontmatter_test);
     return g_test_run();
 }

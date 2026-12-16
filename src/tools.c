@@ -7,6 +7,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <glib/gstdio.h>
 #include <json-glib/json-glib.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -139,6 +140,11 @@ static bool bg_job_poll_locked(BgJob *j) {
 }
 
 static const char *const BUILTIN_DESIGN_REVIEW_SKILL =
+    "---\n"
+    "name: design-review\n"
+    "description: 3-layer UI/design critique rubric (measurements, conventions, taste)\n"
+    "---\n"
+    "\n"
     "# Design & UI Review Skill (Colosseum Rubric)\n"
     "\n"
     "You are an independent, skeptical reviewer (`role=review`). Never praise mediocre work, "
@@ -3099,105 +3105,522 @@ static char *do_digest(ToolContext *tc, const char *arg, const char *body, const
     return g_string_free(fb, false);
 }
 
+void skill_info_free(gpointer data) {
+    SkillInfo *sk = data;
+    if (!sk) {
+        return;
+    }
+    g_free(sk->name);
+    g_free(sk->description);
+    g_free(sk->source);
+    g_free(sk->path);
+    g_free(sk->pack_name);
+    g_free(sk);
+}
+
+static char *sanitize_skill_slug(const char *raw) {
+    if (!raw || !*raw) {
+        return g_strdup("skill");
+    }
+    g_autofree char *base = g_path_get_basename(raw);
+    char *dot = strrchr(base, '.');
+    if (dot && (g_ascii_strcasecmp(dot, ".md") == 0 || g_ascii_strcasecmp(dot, ".markdown") == 0 ||
+                g_ascii_strcasecmp(dot, ".txt") == 0)) {
+        *dot = '\0';
+    }
+    GString *slug = g_string_new(NULL);
+    for (const char *p = base; *p && slug->len < 60; p++) {
+        if (g_ascii_isalnum(*p) || *p == '-' || *p == '_') {
+            g_string_append_c(slug, g_ascii_tolower(*p));
+        } else if (slug->len > 0 && slug->str[slug->len - 1] != '-') {
+            g_string_append_c(slug, '-');
+        }
+    }
+    while (slug->len > 0 && !g_ascii_isalnum(slug->str[0])) {
+        g_string_erase(slug, 0, 1);
+    }
+    while (slug->len > 0 && slug->str[slug->len - 1] == '-') {
+        g_string_truncate(slug, slug->len - 1);
+    }
+    if (slug->len == 0) {
+        g_string_assign(slug, "skill");
+    }
+    return g_string_free(slug, false);
+}
+
+static gint cmp_str_ptr_tools(gconstpointer a, gconstpointer b) {
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+    return g_ascii_strcasecmp(sa, sb);
+}
+
+static char *find_folder_skill_md(const char *dir_path, const char *folder_name) {
+    const char *cands[] = {"SKILL.md", "skill.md", "Skill.md"};
+    for (size_t i = 0; i < G_N_ELEMENTS(cands); i++) {
+        char *fp = g_build_filename(dir_path, cands[i], NULL);
+        if (g_file_test(fp, G_FILE_TEST_IS_REGULAR)) {
+            return fp;
+        }
+        g_free(fp);
+    }
+    if (folder_name && *folder_name) {
+        g_autofree char *same = g_strdup_printf("%s.md", folder_name);
+        char *fp = g_build_filename(dir_path, same, NULL);
+        if (g_file_test(fp, G_FILE_TEST_IS_REGULAR)) {
+            return fp;
+        }
+        g_free(fp);
+    }
+    return NULL;
+}
+
+static void scan_skills_directory(const char *dir_path, const char *source_label,
+                                  const char *fallback_desc, GPtrArray *out, GHashTable *seen) {
+    if (!dir_path || !*dir_path || !g_file_test(dir_path, G_FILE_TEST_IS_DIR)) {
+        return;
+    }
+    GDir *d = g_dir_open(dir_path, 0, NULL);
+    if (!d) {
+        return;
+    }
+    g_autoptr(GPtrArray) entries = g_ptr_array_new_with_free_func(g_free);
+    const char *ent;
+    while ((ent = g_dir_read_name(d)) != NULL) {
+        if (ent[0] == '.') {
+            continue;
+        }
+        g_ptr_array_add(entries, g_strdup(ent));
+    }
+    g_dir_close(d);
+    g_ptr_array_sort(entries, cmp_str_ptr_tools);
+
+    for (guint i = 0; i < entries->len; i++) {
+        const char *en = entries->pdata[i];
+        g_autofree char *full = g_build_filename(dir_path, en, NULL);
+        g_autofree char *skill_file = NULL;
+        g_autofree char *default_slug = NULL;
+        bool is_folder = false;
+
+        if (g_file_test(full, G_FILE_TEST_IS_DIR)) {
+            skill_file = find_folder_skill_md(full, en);
+            if (!skill_file) {
+                continue;
+            }
+            default_slug = g_strdup(en);
+            is_folder = true;
+        } else if (g_file_test(full, G_FILE_TEST_IS_REGULAR)) {
+            size_t elen = strlen(en);
+            if (elen <= 3 || g_ascii_strcasecmp(en + elen - 3, ".md") != 0) {
+                continue;
+            }
+            skill_file = g_strdup(full);
+            default_slug = g_strndup(en, elen - 3);
+        } else {
+            continue;
+        }
+
+        g_autofree char *data = NULL;
+        gsize sz = 0;
+        if (!g_file_get_contents(skill_file, &data, &sz, NULL)) {
+            continue;
+        }
+        g_autofree char *fm_name = NULL;
+        g_autofree char *fm_desc = NULL;
+        profile_parse_skill_markdown(data, &fm_name, &fm_desc);
+
+        g_autofree char *slug =
+            (fm_name && profile_valid_skill_name(fm_name))
+                ? g_strdup(fm_name)
+                : (profile_valid_skill_name(default_slug) ? g_strdup(default_slug)
+                                                          : sanitize_skill_slug(default_slug));
+        if (!slug || !*slug) {
+            continue;
+        }
+        g_autofree char *key = g_ascii_strdown(slug, -1);
+        if (g_hash_table_contains(seen, key)) {
+            continue;
+        }
+        g_hash_table_add(seen, g_steal_pointer(&key));
+
+        SkillInfo *sk = g_new0(SkillInfo, 1);
+        sk->name = g_steal_pointer(&slug);
+        sk->description = g_strdup((fm_desc && *fm_desc) ? fm_desc : fallback_desc);
+        sk->source = g_strdup(source_label);
+        sk->path = g_steal_pointer(&skill_file);
+        sk->is_folder = is_folder;
+        sk->size_bytes = sz;
+        g_ptr_array_add(out, sk);
+    }
+}
+
+GPtrArray *tools_collect_skills(const char *root_path, const ProtocolProfile *prof) {
+    GPtrArray *out = g_ptr_array_new_with_free_func(skill_info_free);
+    g_autoptr(GHashTable) seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    bool include_ws = !prof || profile_has_pack_enabled(prof, PACK_FS) ||
+                      (prof->active_mode && g_str_equal(prof->active_mode, "agent-coding"));
+
+    // 1. Workspace skills (<workspace>/.colosseum/skills/*.md or <slug>/SKILL.md)
+    if (include_ws && root_path && *root_path) {
+        g_autofree char *ws_dir = profile_workspace_skills_dir(root_path);
+        scan_skills_directory(ws_dir, "workspace", "workspace skill", out, seen);
+    }
+
+    // 2. Global skills (<config>/colosseum/skills/*.md or <slug>/SKILL.md) — available in any mode with &skill!
+    g_autofree char *global_dir = profile_skills_dir();
+    scan_skills_directory(global_dir, "global", "global skill", out, seen);
+
+    // 3. Addon-bundled skills (from enabled packs / active persona)
+    if (prof && prof->addon_skills) {
+        for (guint i = 0; i < prof->addon_skills->len; i++) {
+            const AddonSkill *ask = prof->addon_skills->pdata[i];
+            PackInfo *pk = profile_find_pack(prof, ask->pack_name);
+            if (pk && !pk->enabled) {
+                continue;
+            }
+            if (pk && pk->is_persona) {
+                if (!prof->active_mode || g_ascii_strcasecmp(prof->active_mode, pk->name) != 0) {
+                    continue;
+                }
+            }
+            g_autofree char *key = g_ascii_strdown(ask->name, -1);
+            if (g_hash_table_contains(seen, key)) {
+                continue;
+            }
+            g_hash_table_add(seen, g_steal_pointer(&key));
+            SkillInfo *sk = g_new0(SkillInfo, 1);
+            sk->name = g_strdup(ask->name);
+            sk->description = g_strdup((ask->summary && *ask->summary) ? ask->summary : "addon skill");
+            sk->source = g_strdup("addon");
+            sk->path = g_strdup(ask->pack_name ? ask->pack_name : "");
+            sk->pack_name = g_strdup(ask->pack_name ? ask->pack_name : "");
+            sk->size_bytes = ask->body ? strlen(ask->body) : 0;
+            g_ptr_array_add(out, sk);
+        }
+    }
+
+    // 4. Built-in design-review skill (unless overridden by workspace/global/addon skill)
+    if (include_ws && !g_hash_table_contains(seen, "design-review")) {
+        g_autofree char *bi_name = NULL;
+        g_autofree char *bi_desc = NULL;
+        profile_parse_skill_markdown(BUILTIN_DESIGN_REVIEW_SKILL, &bi_name, &bi_desc);
+        SkillInfo *sk = g_new0(SkillInfo, 1);
+        sk->name = g_strdup((bi_name && *bi_name) ? bi_name : "design-review");
+        sk->description = g_strdup(
+            (bi_desc && *bi_desc)
+                ? bi_desc
+                : "3-layer UI/design critique rubric (measurements, conventions, taste)");
+        sk->source = g_strdup("builtin");
+        sk->path = g_strdup("");
+        sk->size_bytes = strlen(BUILTIN_DESIGN_REVIEW_SKILL);
+        g_ptr_array_add(out, sk);
+    }
+
+    return out;
+}
+
+static char *describe_folder_companions(const char *skill_file) {
+    if (!skill_file || !*skill_file) {
+        return NULL;
+    }
+    g_autofree char *dir = g_path_get_dirname(skill_file);
+    g_autofree char *self = g_path_get_basename(skill_file);
+    GDir *d = g_dir_open(dir, 0, NULL);
+    if (!d) {
+        return NULL;
+    }
+    g_autoptr(GPtrArray) others = g_ptr_array_new_with_free_func(g_free);
+    const char *ent;
+    while ((ent = g_dir_read_name(d)) != NULL) {
+        if (ent[0] == '.' || g_ascii_strcasecmp(ent, self) == 0) {
+            continue;
+        }
+        g_autofree char *fp = g_build_filename(dir, ent, NULL);
+        g_ptr_array_add(others, g_file_test(fp, G_FILE_TEST_IS_DIR) ? g_strconcat(ent, "/", NULL)
+                                                                    : g_strdup(ent));
+    }
+    g_dir_close(d);
+    if (others->len == 0) {
+        return NULL;
+    }
+    g_ptr_array_sort(others, cmp_str_ptr_tools);
+    GString *s = g_string_new(NULL);
+    g_string_append_printf(s, "\n\n---\nSkill directory: %s\nBundled files: ", dir);
+    guint limit = MIN(others->len, (guint)16);
+    for (guint i = 0; i < limit; i++) {
+        g_string_append_printf(s, "%s%s", i ? ", " : "", (const char *)others->pdata[i]);
+    }
+    if (others->len > limit) {
+        g_string_append_printf(s, ", ... (+%u more)", others->len - limit);
+    }
+    return g_string_free(s, false);
+}
+
 static char *do_skill(ToolContext *tc, const ProtocolProfile *prof, const char *arg,
                       const char **kind) {
     g_autoptr(GPtrArray) toks = tools_tokenize(arg);
-    if (!toks->len || !valid_job_name(toks->pdata[0])) {
+    if (!toks->len || !profile_valid_skill_name(toks->pdata[0])) {
         *kind = "err";
         return g_strdup("skill parse: invalid skill name");
     }
     const char *name = toks->pdata[0];
-    g_autofree char *path =
-        g_strdup_printf("%s/.colosseum/skills/%s.md", tc->root_path, name);
-    g_autofree char *data = NULL;
-    if (g_file_get_contents(path, &data, NULL, NULL)) {
-        record_loaded_skill(tc, name);
-        *kind = "out";
-        return g_strdup_printf("skill %s\n%s", name, data);
-    }
-    if (prof) {
-        const AddonSkill *ask = profile_find_addon_skill(prof, name);
-        if (ask && ask->body) {
-            record_loaded_skill(tc, name);
+
+    g_autoptr(GPtrArray) skills = tools_collect_skills(tc ? tc->root_path : NULL, prof);
+    for (guint i = 0; i < skills->len; i++) {
+        const SkillInfo *sk = skills->pdata[i];
+        if (g_ascii_strcasecmp(sk->name, name) != 0) {
+            continue;
+        }
+        if (g_str_equal(sk->source, "workspace") || g_str_equal(sk->source, "global")) {
+            g_autofree char *data = NULL;
+            if (sk->path && g_file_get_contents(sk->path, &data, NULL, NULL)) {
+                const char *body = profile_parse_skill_markdown(data, NULL, NULL);
+                g_autofree char *extra =
+                    sk->is_folder ? describe_folder_companions(sk->path) : NULL;
+                record_loaded_skill(tc, sk->name);
+                *kind = "out";
+                return g_strdup_printf("skill %s\n%s%s", sk->name, body ? body : data,
+                                       extra ? extra : "");
+            }
+        } else if (g_str_equal(sk->source, "addon") && prof) {
+            const AddonSkill *ask = profile_find_addon_skill(prof, sk->name);
+            if (ask && ask->body) {
+                const char *body = profile_parse_skill_markdown(ask->body, NULL, NULL);
+                record_loaded_skill(tc, sk->name);
+                *kind = "out";
+                return g_strdup_printf("skill %s\n%s", sk->name, body ? body : ask->body);
+            }
+        } else if (g_str_equal(sk->source, "builtin") &&
+                   g_ascii_strcasecmp(sk->name, "design-review") == 0) {
+            const char *body =
+                profile_parse_skill_markdown(BUILTIN_DESIGN_REVIEW_SKILL, NULL, NULL);
+            record_loaded_skill(tc, "design-review");
             *kind = "out";
-            return g_strdup_printf("skill %s\n%s", name, ask->body);
+            return g_strdup_printf("skill design-review\n%s",
+                                   body ? body : BUILTIN_DESIGN_REVIEW_SKILL);
         }
     }
-    if (g_str_equal(name, "design-review")) {
-        record_loaded_skill(tc, name);
-        *kind = "out";
-        return g_strdup_printf("skill design-review\n%s", BUILTIN_DESIGN_REVIEW_SKILL);
-    }
+
     *kind = "err";
     return g_strdup_printf("skill notfound: %s", name);
 }
 
 char *tools_list_skills_for_profile(const char *root_path, const ProtocolProfile *prof) {
+    g_autoptr(GPtrArray) skills = tools_collect_skills(root_path, prof);
     GString *out = g_string_new(NULL);
-    g_autoptr(GHashTable) seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-    bool has_design_review = false;
-    bool include_ws = !prof || profile_has_pack_enabled(prof, PACK_FS) ||
-                      (prof->active_mode && g_str_equal(prof->active_mode, "agent-coding"));
-    if (include_ws && root_path && *root_path) {
-        g_autofree char *dir_path = g_build_filename(root_path, ".colosseum", "skills", NULL);
-        DIR *d = opendir(dir_path);
-        if (d) {
-            struct dirent *e;
-            while ((e = readdir(d)) != NULL) {
-                if (!g_str_has_suffix(e->d_name, ".md")) {
-                    continue;
-                }
-                g_autofree char *name = g_strndup(e->d_name, strlen(e->d_name) - 3);
-                if (g_str_equal(name, "design-review")) {
-                    has_design_review = true;
-                }
-                g_autofree char *full = g_build_filename(dir_path, e->d_name, NULL);
-                g_autofree char *data = NULL;
-                const char *desc = "";
-                g_autofree char *first_line = NULL;
-                if (g_file_get_contents(full, &data, NULL, NULL)) {
-                    char *nl = strchr(data, '\n');
-                    first_line = g_strndup(data, nl ? (size_t)(nl - data) : strlen(data));
-                    desc = g_strstrip(first_line);
-                    while (*desc == '#' || *desc == ' ') {
-                        desc++;
-                    }
-                }
-                g_hash_table_add(seen, g_strdup(name));
-                g_string_append_printf(out, "%s%s: %s", out->len ? "\n" : "", name,
-                                       *desc ? desc : "workspace skill");
-            }
-            closedir(d);
-        }
-    }
-    if (prof && prof->addon_skills) {
-        for (guint i = 0; i < prof->addon_skills->len; i++) {
-            const AddonSkill *sk = prof->addon_skills->pdata[i];
-            PackInfo *pk = profile_find_pack(prof, sk->pack_name);
-            if (pk && !pk->enabled) {
-                continue;
-            }
-            if (g_hash_table_contains(seen, sk->name)) {
-                continue;
-            }
-            if (g_str_equal(sk->name, "design-review")) {
-                has_design_review = true;
-            }
-            g_hash_table_add(seen, g_strdup(sk->name));
-            const char *sum = (sk->summary && *sk->summary) ? sk->summary : "addon skill";
-            g_string_append_printf(out, "%s%s: %s", out->len ? "\n" : "", sk->name, sum);
-        }
-    }
-    if (!has_design_review && include_ws) {
-        g_string_append_printf(
-            out, "%sdesign-review: 3-layer UI/design critique rubric (measurements, conventions, taste)",
-            out->len ? "\n" : "");
+    for (guint i = 0; i < skills->len; i++) {
+        const SkillInfo *sk = skills->pdata[i];
+        g_string_append_printf(out, "%s%s: %s", out->len ? "\n" : "", sk->name,
+                               (sk->description && *sk->description) ? sk->description : "skill");
     }
     return g_string_free(out, false);
 }
 
 char *tools_list_skills(const char *root_path) {
     return tools_list_skills_for_profile(root_path, NULL);
+}
+
+static bool remove_dir_recursive_safe(const char *dir) {
+    if (!dir || !*dir || !g_file_test(dir, G_FILE_TEST_IS_DIR)) {
+        return false;
+    }
+    GDir *d = g_dir_open(dir, 0, NULL);
+    if (!d) {
+        return false;
+    }
+    bool ok = true;
+    const char *ent;
+    while ((ent = g_dir_read_name(d)) != NULL) {
+        g_autofree char *child = g_build_filename(dir, ent, NULL);
+        if (g_file_test(child, G_FILE_TEST_IS_DIR) && !g_file_test(child, G_FILE_TEST_IS_SYMLINK)) {
+            if (!remove_dir_recursive_safe(child)) {
+                ok = false;
+            }
+        } else {
+            if (g_unlink(child) != 0) {
+                ok = false;
+            }
+        }
+    }
+    g_dir_close(d);
+    if (g_rmdir(dir) != 0) {
+        ok = false;
+    }
+    return ok;
+}
+
+bool tools_install_skill_content(const char *filename, const char *content,
+                                 const char *workspace_root_or_null, char **installed_name_out,
+                                 char **installed_path_out, char *err, size_t err_size) {
+    if (installed_name_out) {
+        *installed_name_out = NULL;
+    }
+    if (installed_path_out) {
+        *installed_path_out = NULL;
+    }
+    if (!content || !*content) {
+        if (err && err_size) {
+            snprintf(err, err_size, "Skill content is empty");
+        }
+        return false;
+    }
+    g_autofree char *fm_name = NULL;
+    profile_parse_skill_markdown(content, &fm_name, NULL);
+
+    g_autofree char *slug = NULL;
+    if (fm_name && profile_valid_skill_name(fm_name)) {
+        slug = g_strdup(fm_name);
+    } else if (filename && *filename) {
+        slug = sanitize_skill_slug(filename);
+    }
+    if (!slug || !profile_valid_skill_name(slug)) {
+        if (err && err_size) {
+            snprintf(err, err_size,
+                     "Skill name must start with alphanumeric and use only [a-zA-Z0-9._-]");
+        }
+        return false;
+    }
+
+    g_autofree char *dest_dir =
+        (workspace_root_or_null && *workspace_root_or_null)
+            ? profile_workspace_skills_dir(workspace_root_or_null)
+            : profile_skills_dir();
+    if (!dest_dir || g_mkdir_with_parents(dest_dir, 0700) < 0) {
+        if (err && err_size) {
+            snprintf(err, err_size, "Failed to create skills directory: %s", g_strerror(errno));
+        }
+        return false;
+    }
+
+    // If a folder skill (<dest_dir>/<slug>/SKILL.md) already exists in this scope, update it in place.
+    g_autofree char *existing_folder = g_build_filename(dest_dir, slug, NULL);
+    g_autofree char *target = NULL;
+    if (g_file_test(existing_folder, G_FILE_TEST_IS_DIR)) {
+        target = find_folder_skill_md(existing_folder, slug);
+    }
+    if (!target) {
+        g_autofree char *fname = g_strdup_printf("%s.md", slug);
+        target = g_build_filename(dest_dir, fname, NULL);
+    }
+
+    g_autoptr(GError) gerr = NULL;
+    if (!g_file_set_contents_full(target, content, -1, G_FILE_SET_CONTENTS_CONSISTENT, 0600,
+                                  &gerr)) {
+        if (err && err_size) {
+            snprintf(err, err_size, "%s", gerr ? gerr->message : "Failed to save skill");
+        }
+        return false;
+    }
+    if (installed_name_out) {
+        *installed_name_out = g_steal_pointer(&slug);
+    }
+    if (installed_path_out) {
+        *installed_path_out = g_steal_pointer(&target);
+    }
+    return true;
+}
+
+static bool find_disk_skill_by_name(const char *root_path, const char *name,
+                                    const char *scope_or_null, SkillInfo **found_out) {
+    *found_out = NULL;
+    if (!name || !*name) {
+        return false;
+    }
+    bool want_ws = !scope_or_null || !*scope_or_null ||
+                   g_ascii_strcasecmp(scope_or_null, "workspace") == 0;
+    bool want_gl =
+        !scope_or_null || !*scope_or_null || g_ascii_strcasecmp(scope_or_null, "global") == 0;
+
+    g_autoptr(GPtrArray) list = g_ptr_array_new_with_free_func(skill_info_free);
+    g_autoptr(GHashTable) seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    if (want_ws && root_path && *root_path) {
+        g_autofree char *ws_dir = profile_workspace_skills_dir(root_path);
+        scan_skills_directory(ws_dir, "workspace", "workspace skill", list, seen);
+    }
+    if (want_gl) {
+        g_autofree char *gl_dir = profile_skills_dir();
+        scan_skills_directory(gl_dir, "global", "global skill", list, seen);
+    }
+    for (guint i = 0; i < list->len; i++) {
+        SkillInfo *sk = list->pdata[i];
+        if (g_ascii_strcasecmp(sk->name, name) == 0) {
+            SkillInfo *copy = g_new0(SkillInfo, 1);
+            copy->name = g_strdup(sk->name);
+            copy->description = g_strdup(sk->description);
+            copy->source = g_strdup(sk->source);
+            copy->path = g_strdup(sk->path);
+            copy->is_folder = sk->is_folder;
+            copy->size_bytes = sk->size_bytes;
+            *found_out = copy;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool tools_read_skill_source(const char *root_path, const char *name, const char *scope_or_null,
+                             char **content_out, char **path_out, char **source_out, char *err,
+                             size_t err_size) {
+    if (content_out) {
+        *content_out = NULL;
+    }
+    if (path_out) {
+        *path_out = NULL;
+    }
+    if (source_out) {
+        *source_out = NULL;
+    }
+    SkillInfo *sk = NULL;
+    if (!find_disk_skill_by_name(root_path, name, scope_or_null, &sk) || !sk || !sk->path) {
+        skill_info_free(sk);
+        if (err && err_size) {
+            snprintf(err, err_size, "Skill '%s' not found on disk", name ? name : "");
+        }
+        return false;
+    }
+    g_autofree char *data = NULL;
+    g_autoptr(GError) gerr = NULL;
+    if (!g_file_get_contents(sk->path, &data, NULL, &gerr)) {
+        if (err && err_size) {
+            snprintf(err, err_size, "%s", gerr ? gerr->message : "Failed to read skill file");
+        }
+        skill_info_free(sk);
+        return false;
+    }
+    if (content_out) {
+        *content_out = g_steal_pointer(&data);
+    }
+    if (path_out) {
+        *path_out = g_strdup(sk->path);
+    }
+    if (source_out) {
+        *source_out = g_strdup(sk->source);
+    }
+    skill_info_free(sk);
+    return true;
+}
+
+bool tools_delete_skill(const char *root_path, const char *name, const char *scope_or_null,
+                        char *err, size_t err_size) {
+    SkillInfo *sk = NULL;
+    if (!find_disk_skill_by_name(root_path, name, scope_or_null, &sk) || !sk || !sk->path) {
+        skill_info_free(sk);
+        if (err && err_size) {
+            snprintf(err, err_size, "Skill '%s' not found on disk", name ? name : "");
+        }
+        return false;
+    }
+    bool ok = false;
+    if (sk->is_folder) {
+        g_autofree char *folder = g_path_get_dirname(sk->path);
+        ok = remove_dir_recursive_safe(folder);
+    } else {
+        ok = (g_unlink(sk->path) == 0);
+    }
+    if (!ok && err && err_size) {
+        snprintf(err, err_size, "Failed to delete skill '%s': %s", sk->name, g_strerror(errno));
+    }
+    skill_info_free(sk);
+    return ok;
 }
 
 static char *do_custom_exec(ToolContext *tc, const CommandSpec *spec, const char *arg,

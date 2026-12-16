@@ -4,7 +4,7 @@ An **addon** is one file (or folder) that adds commands (`&name ...`) the model 
 
 | Format | File | Needs a script? | Best for |
 | --- | --- | --- | --- |
-| **INI** | `name.ini` | No | Shell one-liners, webhooks, fixed replies, small skills |
+| **INI** | `name.ini` | No | Shell one-liners, webhooks, fixed replies, reusable skills |
 | **Lua** | `name.lua` | Yes (LuaJIT, built in, nothing to install) | HTTP APIs, JSON, state, images, watchers |
 | **Folder** | `name/pack.lua` or `name/pack.ini` (+ helper `.lua` files) | Optional | Bigger addons split across files |
 
@@ -238,12 +238,27 @@ return {
 
 Paths: relative → workspace; `~/` → home; absolute as is. Folder addons can `require("helper")` for `helper.lua` next to `pack.lua`.
 
-### Bundled skills
+### Bundled skills (unified Claude `SKILL.md` format)
+
+All skills in Colosseum use the same Claude YAML frontmatter format (`name:` + `description:` + multi-line Markdown body), loaded on demand via `&skill <name>` so they can hold rich, thorough guides without bloating the base prompt. In Lua, list multi-line `[[ ... ]]` skill documents directly (or `{ file = "skills/guide/SKILL.md" }`):
 
 ```lua
-skills = { ["risk-rules"] = "Never risk more than 1% per trade." }
+skills = {
+  [[
+---
+name: risk-rules
+description: Position sizing, stop-loss, and exposure limits
+---
+
+# Risk Rules
+
+1. Never risk more than 1% of equity per trade.
+2. Always attach a stop-loss order before entering.
+3. Pause trading after 3% daily drawdown.
+]],
+}
 ```
-The model sees the skill name in its environment and loads it with `&skill risk-rules`. (Workspace `.md` skills are covered in [skills.md](skills.md).)
+The model sees the `name` and `description` in `§env` and loads the full guide with `&skill risk-rules`. (Global & workspace `.md` / Claude `SKILL.md` skills are covered in [skills.md](skills.md).)
 
 ---
 
@@ -276,16 +291,24 @@ return {
   watch_interval = 30,                    -- seconds between watch() runs (default 30)
   watch = function(ctx) return nil end,   -- zero-token watcher, see below
   skills = {
-    ["owasp-audit"] = {
-      summary = "OWASP Top 10 review checklist",
-      body = "# OWASP Checklist\n1. Injection & input validation\n2. Auth & access control",
-    },
+    [[
+---
+name: owasp-audit
+description: OWASP Top 10 & injection/auth review checklist
+---
+
+# OWASP Security Audit Checklist
+
+1. Injection & input validation (SQL, shell, SSRF, path traversal).
+2. Authentication, session integrity, and access control on every endpoint.
+3. Secret handling, cryptography, and error leakage.
+]],
   },
   -- Personas can also optionally define persona-specific commands = { ... }
 }
 ```
 
-In INI format, use `[persona]` (or `[pack]` with `persona = true`) plus `enable_packs = fs, skills` and `disable_packs = exec, web`.
+In INI format, use `[persona]` (or `[pack]` with `persona = true`) plus `enable_packs = fs, skills` and `disable_packs = exec, web`. For multi-line skills or prompts in INI, use `body = |` followed by indented lines (or `file = ./guide.md`).
 
 **`watch(ctx)`** runs on a timer **without calling the model** (zero tokens). Return a string to wake the agent with that text ("BTC moved 2%"); return `nil` to stay silent. `ctx` has `pack`, `root`, `now`. Use `colo.state_get/set` to remember values between runs. Only runs under `colo daemon` / `colo serve`.
 
