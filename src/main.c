@@ -16,7 +16,7 @@
 #include <sys/stat.h>
 
 #ifndef COLOSSEUM_VERSION
-#define COLOSSEUM_VERSION "1.5.0"
+#define COLOSSEUM_VERSION "1.5.1"
 #endif
 
 static int replay(Session *s, const char *path, Finish finish, bool verbose) {

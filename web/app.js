@@ -1517,6 +1517,10 @@
       </details>`;
   }
 
+  function formatMetaCounts(text) {
+    return esc(text).replace(/\b(\d+\s+errors?)\b/g, '<span class="meta-err">$1</span>');
+  }
+
   function renderStatusBlock(sid, entry, compactLive = false) {
     const open = state.openKeys.has(entry.key);
     const dots =
@@ -1525,21 +1529,21 @@
     const metaParts = [];
     if (compactLive) {
       if (entry.actionCount > 0) {
-        metaParts.push(`${entry.actionCount} action${entry.actionCount === 1 ? "" : "s"}`);
+        metaParts.push(esc(`${entry.actionCount} action${entry.actionCount === 1 ? "" : "s"}`));
       }
       if (entry.errorCount > 0) {
-        metaParts.push(`${entry.errorCount} error${entry.errorCount === 1 ? "" : "s"}`);
+        metaParts.push(`<span class="meta-err">${entry.errorCount} error${entry.errorCount === 1 ? "" : "s"}</span>`);
       }
-      if (dur) metaParts.push(dur);
+      if (dur) metaParts.push(esc(dur));
     } else {
-      if (entry.counts) metaParts.push(entry.counts);
+      if (entry.counts) metaParts.push(formatMetaCounts(entry.counts));
       else if (entry.actionCount > 0) {
-        metaParts.push(`${entry.actionCount} action${entry.actionCount === 1 ? "" : "s"}`);
+        metaParts.push(esc(`${entry.actionCount} action${entry.actionCount === 1 ? "" : "s"}`));
       }
-      if (dur) metaParts.push(dur);
+      if (dur) metaParts.push(esc(dur));
     }
     const metaHtml = metaParts.length
-      ? `<span class="sb-meta${entry.hasError ? " err" : ""}">${esc(metaParts.join(" · "))}</span>`
+      ? `<span class="sb-meta">${metaParts.join(" · ")}</span>`
       : "";
     const hasTurns = entry.turns.length > 0;
     const hasThoughts = entry.thoughts && entry.thoughts.length > 0;
@@ -1601,10 +1605,10 @@
         ? statusItems[0].entry.label
         : `${seg.items.length} activity items`;
     const metaParts = [];
-    if (totalActions > 0) metaParts.push(`${totalActions} action${totalActions === 1 ? "" : "s"}`);
-    if (totalErrors > 0) metaParts.push(`${totalErrors} error${totalErrors === 1 ? "" : "s"}`);
+    if (totalActions > 0) metaParts.push(esc(`${totalActions} action${totalActions === 1 ? "" : "s"}`));
+    if (totalErrors > 0) metaParts.push(`<span class="meta-err">${totalErrors} error${totalErrors === 1 ? "" : "s"}</span>`);
     const dur = fmtDuration(totalMs);
-    if (dur) metaParts.push(dur);
+    if (dur) metaParts.push(esc(dur));
     const inner = seg.items
       .map((it) => (it.kind === "status" ? renderStatusBlock(sid, it.entry, false) : it.html))
       .join("");
@@ -1613,7 +1617,7 @@
         <summary class="work-summary-head">
           <span class="sb-chev" aria-hidden="true"></span>
           <span class="work-summary-title">${esc(title)}</span>
-          ${metaParts.length ? `<span class="work-summary-meta${totalErrors > 0 ? " err" : ""}">${esc(metaParts.join(" · "))}</span>` : ""}
+          ${metaParts.length ? `<span class="work-summary-meta">${metaParts.join(" · ")}</span>` : ""}
         </summary>
         <div class="work-summary-body">${inner}</div>
       </details>`;
@@ -1788,9 +1792,42 @@
       </details>`;
   }
 
-  function liveSignature() {
-    const statusTxt = (state.status && state.status.live_status) || "";
-    return `${statusTxt}|${state.liveTools.map((t) => `${t.name}|${t.argument}|${t.kind}|${(t.output || "").length}`).join(";")}`;
+  function liveToolsSignature() {
+    return state.liveTools
+      .map((t, i) => `${i}|${t.name}|${t.argument}|${t.kind}|${(t.output || "").length}|${state.openKeys.has(`live-${i}`) ? 1 : 0}`)
+      .join(";");
+  }
+
+  function ensureLiveRegionShell(el) {
+    if (el.querySelector("[data-live-rail]")) return;
+    el.innerHTML = `
+      <div class="work-rail live" data-live-rail hidden>
+        <div class="live-step" data-live-step-wrap>
+          <button type="button" class="live-step-toggle" data-live-step>
+            <span class="spinner accent" aria-hidden="true"></span>
+            <span class="sb-label shimmer" data-live-label></span>
+            <span class="sb-meta live-step-meta"></span>
+            <span class="chev" aria-hidden="true" data-live-chev></span>
+          </button>
+          <div class="live-step-body" data-live-body hidden>
+            <div class="think think-live" data-live-think-box hidden>
+              <button type="button" class="think-head" data-live-think>
+                <span class="spinner accent" aria-hidden="true"></span>
+                <span class="think-title shimmer">Thinking</span>
+                <span class="think-meta" data-live-think-meta></span>
+                <span class="think-mode-hint" data-live-think-hint></span>
+                <span class="chev" aria-hidden="true"></span>
+              </button>
+              <div class="think-window" data-live-think-win></div>
+            </div>
+            <div class="live-tools" data-live-tools hidden></div>
+          </div>
+        </div>
+      </div>
+      <article class="msg-agent streaming" data-live-say hidden>
+        <span class="agent-dot live" aria-hidden="true">●</span>
+        <div class="msg-agent-inner"><div class="msg-body" data-live-say-body></div></div>
+      </article>`;
   }
 
   function renderLiveRegion() {
@@ -1799,85 +1836,84 @@
     if (!busy && !state.streamSay && !state.streamReasoning && !state.liveTools.length) {
       el.hidden = true;
       el.innerHTML = "";
-      el.dataset.sig = "";
+      el.dataset.toolsSig = "";
+      el.dataset.sayLen = "";
       return;
     }
     el.hidden = false;
+    ensureLiveRegionShell(el);
 
     const actCount = state.liveTools.length;
     const lbl = (state.status && state.status.live_status) || (state.streamReasoning ? "Thinking" : "Working");
     const dots = /(\.\.\.|…)$/.test(lbl) ? "" : "...";
+    const fullLabel = lbl + dots;
     const metaLabel =
       actCount > 0
         ? `${actCount} action${actCount === 1 ? "" : "s"}`
         : state.streamReasoning
         ? `${fmtChars(state.streamReasoning.length)} chars`
         : "";
+    const canExpand = !!(state.streamReasoning || actCount > 0);
+    const showRail = busy || canExpand;
 
-    // Fast path: only live reasoning grew -> update counters/ticker in place without re-rendering DOM.
-    const sig = `${state.streamReasoning ? 1 : 0}|${state.liveStepOpen ? 1 : 0}|${state.liveThinkOpen ? 1 : 0}|${liveSignature()}|${state.streamSay.length}`;
-    if (el.dataset.sig === sig) {
-      const stepMeta = el.querySelector(".live-step-meta");
-      if (stepMeta) stepMeta.textContent = metaLabel;
-      const win = el.querySelector(".think-window");
-      if (win) {
-        win.textContent = state.streamReasoning;
-        const meta = el.querySelector(".think-live .think-meta");
-        if (meta) meta.textContent = `${fmtChars(state.streamReasoning.length)} chars`;
-        if (!state.liveThinkOpen) win.scrollTop = win.scrollHeight;
-      }
-      scrollChatBottom();
-      return;
-    }
-    el.dataset.sig = sig;
+    // Update persistent live rail in place so .spinner and .shimmer animations NEVER reset/twitch.
+    const rail = el.querySelector("[data-live-rail]");
+    rail.hidden = !showRail;
+    if (showRail) {
+      const wrap = el.querySelector("[data-live-step-wrap]");
+      const toggle = el.querySelector("[data-live-step]");
+      const labelEl = el.querySelector("[data-live-label]");
+      const metaEl = el.querySelector(".live-step-meta");
+      const chevEl = el.querySelector("[data-live-chev]");
+      const bodyEl = el.querySelector("[data-live-body]");
 
-    const canExpand = !!(state.streamReasoning || state.liveTools.length);
-    let bodyHtml = "";
-    if (state.liveStepOpen && canExpand) {
-      if (state.streamReasoning) {
-        bodyHtml += `
-          <div class="think think-live${state.liveThinkOpen ? " open" : ""}">
-            <button type="button" class="think-head" data-live-think>
-              <span class="think-icon spin" aria-hidden="true">✻</span>
-              <span class="think-title shimmer">Thinking</span>
-              <span class="think-meta">${fmtChars(state.streamReasoning.length)} chars</span>
-              <span class="think-mode-hint">${state.liveThinkOpen ? "fold" : "expand"}</span>
-              <span class="chev" aria-hidden="true"></span>
-            </button>
-            <div class="think-window">${esc(state.streamReasoning)}</div>
-          </div>`;
-      }
-      if (state.liveTools.length) {
-        bodyHtml += `<div class="live-tools">${state.liveTools.map(liveToolRowHtml).join("")}</div>`;
+      wrap.classList.toggle("open", state.liveStepOpen && canExpand);
+      toggle.disabled = !canExpand;
+      if (labelEl.textContent !== fullLabel) labelEl.textContent = fullLabel;
+      if (metaEl.textContent !== metaLabel) metaEl.textContent = metaLabel;
+      chevEl.hidden = !canExpand;
+
+      const showBody = state.liveStepOpen && canExpand;
+      bodyEl.hidden = !showBody;
+      if (showBody) {
+        const thinkBox = el.querySelector("[data-live-think-box]");
+        const hasThink = !!state.streamReasoning;
+        thinkBox.hidden = !hasThink;
+        if (hasThink) {
+          thinkBox.classList.toggle("open", state.liveThinkOpen);
+          const tMeta = el.querySelector("[data-live-think-meta]");
+          const tHint = el.querySelector("[data-live-think-hint]");
+          const tWin = el.querySelector("[data-live-think-win]");
+          const metaStr = `${fmtChars(state.streamReasoning.length)} chars`;
+          const hintStr = state.liveThinkOpen ? "fold" : "expand";
+          if (tMeta.textContent !== metaStr) tMeta.textContent = metaStr;
+          if (tHint.textContent !== hintStr) tHint.textContent = hintStr;
+          if (tWin.textContent !== state.streamReasoning) tWin.textContent = state.streamReasoning;
+          if (!state.liveThinkOpen) tWin.scrollTop = tWin.scrollHeight;
+        }
+
+        const toolsEl = el.querySelector("[data-live-tools]");
+        toolsEl.hidden = actCount === 0;
+        const toolsSig = liveToolsSignature();
+        if (el.dataset.toolsSig !== toolsSig) {
+          el.dataset.toolsSig = toolsSig;
+          toolsEl.innerHTML = actCount ? state.liveTools.map(liveToolRowHtml).join("") : "";
+        }
       }
     }
 
-    let html = "";
-    if (busy || canExpand) {
-      html += `
-        <div class="work-rail live">
-          <div class="live-step${state.liveStepOpen && canExpand ? " open" : ""}">
-            <button type="button" class="live-step-toggle" data-live-step${canExpand ? "" : " disabled"}>
-              <span class="spinner accent" aria-hidden="true"></span>
-              <span class="sb-label shimmer">${esc(lbl + dots)}</span>
-              <span class="sb-meta live-step-meta">${esc(metaLabel)}</span>
-              ${canExpand ? `<span class="chev" aria-hidden="true"></span>` : ""}
-            </button>
-            ${bodyHtml ? `<div class="live-step-body">${bodyHtml}</div>` : ""}
-          </div>
-        </div>`;
-    }
+    const sayBox = el.querySelector("[data-live-say]");
+    sayBox.hidden = !state.streamSay;
     if (state.streamSay) {
-      html += `
-        <article class="msg-agent streaming">
-          <span class="agent-dot live" aria-hidden="true">●</span>
-          <div class="msg-agent-inner"><div class="msg-body">${renderMarkdown(state.streamSay)}</div></div>
-        </article>`;
+      const saySig = `${state.streamSay.length}:${state.streamSay.slice(-16)}`;
+      if (el.dataset.sayLen !== saySig) {
+        el.dataset.sayLen = saySig;
+        el.querySelector("[data-live-say-body]").innerHTML = renderMarkdown(state.streamSay);
+      }
+    } else {
+      el.dataset.sayLen = "";
     }
 
-    el.innerHTML = html;
-    const w = el.querySelector(".think-window");
-    if (w && !state.liveThinkOpen) w.scrollTop = w.scrollHeight;
     scrollChatBottom();
   }
 
@@ -2022,13 +2058,11 @@
       }
       if (ev.target.closest("[data-live-step]")) {
         state.liveStepOpen = !state.liveStepOpen;
-        $("live-region").dataset.sig = "";
         renderLiveRegion();
         return;
       }
       if (ev.target.closest("[data-live-think]")) {
         state.liveThinkOpen = !state.liveThinkOpen;
-        $("live-region").dataset.sig = "";
         renderLiveRegion();
       }
     });

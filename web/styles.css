@@ -1290,10 +1290,11 @@ code, pre {
   white-space: nowrap;
   flex-shrink: 0;
 }
-.work-summary-meta.err { color: var(--removed); }
+.meta-err {
+  color: color-mix(in srgb, var(--removed) 88%, var(--text-soft));
+}
 .work-summary > .work-summary-head .sb-chev { align-self: center; }
 .work-summary[open] > .work-summary-head .sb-chev::before { transform: rotate(90deg); }
-.work-summary.has-err > .work-summary-head .sb-chev::before { border-left-color: var(--removed); }
 .work-summary-body {
   padding: 6px 8px 6px 12px;
   border: 1px solid var(--hairline);
@@ -1384,13 +1385,7 @@ code, pre {
 }
 .think[open] > .think-head .think-icon,
 .think-live .think-icon { color: var(--accent); }
-.think-icon.spin {
-  display: inline-block;
-  animation: slowspin 3.2s linear infinite;
-}
-@keyframes slowspin {
-  to { transform: rotate(360deg); }
-}
+.think-head .spinner { align-self: center; }
 
 .think-title {
   font-weight: 500;
@@ -1501,19 +1496,23 @@ details[open] > summary .chev,
   background: linear-gradient(
     90deg,
     var(--text-soft) 0%,
-    var(--accent) 45%,
-    var(--text) 55%,
+    var(--text-soft) 30%,
+    var(--accent) 46%,
+    var(--text) 52%,
+    var(--accent) 58%,
+    var(--text-soft) 74%,
     var(--text-soft) 100%
   );
-  background-size: 220% 100%;
+  background-size: 200% 100%;
+  background-repeat: repeat-x;
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
-  animation: shimmer 2.2s linear infinite;
+  animation: shimmer 2.4s linear infinite;
 }
 @keyframes shimmer {
-  0% { background-position: 100% 0; }
-  100% { background-position: -120% 0; }
+  0% { background-position: 200% 0; }
+  100% { background-position: 0% 0; }
 }
 
 /* Terminal Status Blocks (exact TUI status_row vibe) */
@@ -1559,8 +1558,6 @@ details[open] > summary .chev,
   transition: transform 0.15s ease;
 }
 .status-block[open] > .sb-head .sb-chev::before { transform: rotate(90deg); }
-.status-block.has-err > .sb-head .sb-chev::before { border-left-color: var(--removed); }
-.status-block.has-err:not([open]) > .sb-head .sb-label { color: var(--removed); }
 
 .sb-dot {
   color: var(--text-quiet);
@@ -1596,7 +1593,6 @@ details[open] > summary .chev,
   padding-bottom: 4px;
   border-bottom: 1px solid var(--hairline);
 }
-.sb-meta.err { color: var(--removed); }
 
 .sb-body {
   margin: 3px 0 8px 10px;
@@ -1865,15 +1861,23 @@ details.act-cmd > summary.act-cmd-head:hover { background: var(--surface-hover);
 
 .status-strip {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   gap: 8px;
   padding: 4px 4px 8px;
   font-size: 12px;
+  line-height: 1.45;
   color: var(--text-quiet);
+}
+.status-strip .spinner {
+  align-self: center;
+}
+#status-strip-text {
+  line-height: 1.45;
 }
 .status-elapsed {
   font-family: var(--font-mono);
   font-size: 11px;
+  line-height: 1.45;
   color: var(--text-quiet);
   font-variant-numeric: tabular-nums;
 }

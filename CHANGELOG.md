@@ -2,6 +2,21 @@
 
 All notable changes to Colosseum (`colo`) are documented in this file.
 
+## [1.5.1] - 2026-12-15
+
+### Fixed
+
+- **Web UI — Calm Error Highlighting (`web/app.js`, `web/styles.css`):**
+  - A single tool error inside a multi-step sequence no longer turns the entire `N steps` group caret/summary or the whole step title bright red — only the `N error(s)` counter fragment itself is tinted subtly red, while expanded command rows keep localized error indicators.
+- **Web UI — Centered Thought Spinner & Seamless Active-Step Shimmer (`web/app.js`, `web/styles.css`):**
+  - Replaced the off-center rotating snowflake (`✻`) on live Thoughts with the centered ring spinner (`.spinner.accent`).
+  - Fixed the active-step shimmer gradient twitching in two places: aligned the CSS `background-size: 200% 100%` / `background-position: 200% → 0%` loop to an exact seamless tile period, and refactored `renderLiveRegion()` to patch persistent DOM slots in place so live streaming updates never reset `.shimmer` or `.spinner` animations.
+  - Aligned the busy status strip above the composer (`[spinner] Thinking 3s`) on a shared typographic baseline with a vertically centered spinner.
+- **Web UI — Clarified `&report` Subagents-Only Command (`src/server.c`, `src/profile.c`, `web/app.js`, `web/styles.css`):**
+  - Marked `&report` as `subagent_only` in `/api/packs` and rendered it as `&report·subagents` (reflecting that it is always enabled for subagents at depth ≥ 1 while depth-0 main agents reply with `&say`), preventing it from appearing crossed out as disabled.
+- **CI & Portability (`tests/terminal.py`, `tests/core.c`):**
+  - Eliminated bare-ESC frame races in `tests/terminal.py` and resolved GCC 13 `-Wunused-result` warnings in `tests/core.c` mock sockets.
+
 ## [1.5.0] - 2026-12-15
 
 ### Added
