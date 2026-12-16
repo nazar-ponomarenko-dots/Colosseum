@@ -925,9 +925,33 @@ colo daemon --mode crypto-trader --wake-every 15m</pre>
             continue;
           }
 
-          // GFM Table
+          // GFM Table (respects escaped \| and backtick code spans)
           if (ln.includes("|") && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
-            const splitRow = (r) => r.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
+            const splitRow = (r) => {
+              let s = r.trim();
+              if (s.startsWith("|")) s = s.slice(1);
+              if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
+              const cells = [];
+              let cur = "";
+              let inCode = false;
+              for (let k = 0; k < s.length; k++) {
+                const ch = s[k];
+                if (ch === "\\" && k + 1 < s.length && s[k + 1] === "|") {
+                  cur += "|";
+                  k++;
+                } else if (ch === "`") {
+                  inCode = !inCode;
+                  cur += ch;
+                } else if (ch === "|" && !inCode) {
+                  cells.push(cur.trim());
+                  cur = "";
+                } else {
+                  cur += ch;
+                }
+              }
+              cells.push(cur.trim());
+              return cells;
+            };
             const hdr = splitRow(ln);
             const alignCells = splitRow(lines[i + 1]);
             const aligns = alignCells.map((a) =>
@@ -936,7 +960,9 @@ colo daemon --mode crypto-trader --wake-every 15m</pre>
             i += 2;
             const rows = [];
             while (i < lines.length && lines[i].includes("|") && lines[i].trim()) {
-              rows.push(splitRow(lines[i++]));
+              const row = splitRow(lines[i++]);
+              while (row.length < hdr.length) row.push("");
+              rows.push(row.slice(0, hdr.length));
             }
             out.push(
               `<div class="table-wrap"><table><thead><tr>${hdr.map((c, ci) => `<th style="text-align:${aligns[ci] || "left"}">${renderInline(c)}</th>`).join("")}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((c, ci) => `<td style="text-align:${aligns[ci] || "left"}">${renderInline(c)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`
