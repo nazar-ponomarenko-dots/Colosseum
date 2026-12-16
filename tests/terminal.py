@@ -169,7 +169,7 @@ def exercise(exe, root, env):
         until('Workspace files')
         until('example.txt')
         os.write(master, b'\t')
-        until('ple.txt ')
+        until('ple.txt')
         os.write(master, b'\x15')  # Ctrl+U clear
         os.write(master, b'\x1b[200~line1\nline2\nline3\nline4\nline5\x1b[201~')
         until('[Pasted ~5 lines]')
