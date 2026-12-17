@@ -301,7 +301,7 @@ def spinner(exe, root, env, reduced):
             frames = collect(2, b'Inspecting fixture...') + collect(.65)
             # Queue a follow-up message while the active turn is still running!
             os.write(master, b'Queued follow-up\r')
-            collect(2, b'Queued (1): Queued follow-up')
+            collect(2, b'Queued: Queued follow-up')
         glyphs = {ch for ch in '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏' if ch.encode() in frames}
         assert (glyphs == {'⠋'} if reduced else len(glyphs) >= 4), glyphs
         # Once the turn finishes, the queued message auto-dispatches in the same tick!
