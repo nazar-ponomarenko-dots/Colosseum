@@ -3358,6 +3358,17 @@ static gpointer mock_llm_thread(gpointer data) {
             used += (size_t)n;
         }
         buf[used] = '\0';
+        // Ignore background context-window /models probes: they are not model calls.
+        const char *line_end = strstr(buf, "\r\n");
+        const char *models_at = strstr(buf, "/models");
+        if (models_at && (!line_end || models_at < line_end)) {
+            const char *nf = "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\n"
+                             "Content-Length: 2\r\nConnection: close\r\n\r\n{}";
+            ssize_t nfwr = test_sock_write(cfd, nf, strlen(nf));
+            (void)nfwr;
+            test_sock_close(cfd);
+            continue;
+        }
         const char *body = strstr(buf, "\r\n\r\n");
         snprintf(m->last_body, sizeof m->last_body, "%s", body ? body + 4 : buf);
         int req_n = g_atomic_int_add(&m->reqs, 1) + 1;
@@ -4081,6 +4092,256 @@ static void v163_global_skills_and_frontmatter_test(void) {
     }
 }
 
+static void self_modification_test(void) {
+    g_autofree char *tmp = g_dir_make_tmp("colo-selfmod-XXXXXX", NULL);
+    g_assert_nonnull(tmp);
+    const char *old_xdg = g_getenv("XDG_CONFIG_HOME");
+    g_autofree char *saved_xdg = old_xdg ? g_strdup(old_xdg) : NULL;
+    g_setenv("XDG_CONFIG_HOME", tmp, TRUE);
+
+    // 1. Built-in colosseum-authoring skill is always listed/loadable even with FS pack off.
+    ProtocolProfile *prof = profile_new_default();
+    profile_set_pack_enabled(prof, "fs", false);
+    g_autofree char *listed = tools_list_skills_for_profile(tmp, prof);
+    g_assert_nonnull(strstr(listed, "colosseum-authoring:"));
+    int rfd = workspace_open_root(tmp);
+    g_assert_cmpint(rfd, >=, 0);
+    ToolContext *tc = tool_context_new(rfd, tmp);
+    const char *kind = NULL;
+    Block author = {.name = "skill", .argument = "colosseum-authoring", .body = g_string_new("")};
+    g_autofree char *guide = tool_execute_with_profile(tc, prof, &author, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(guide, "# Colosseum Authoring Skill"));
+    g_assert_nonnull(strstr(guide, "skill_save"));
+    g_assert_nonnull(strstr(guide, "persona_save"));
+    g_assert_nonnull(strstr(guide, "NEVER activate"));
+    g_string_free(author.body, true);
+    profile_free(prof);
+
+    // 2. Agent self-modification commands through the live runtime.
+    Session s;
+    g_assert_true(session_open(&s, tmp, ":memory:"));
+    ColoConfig *cfg = config_load();
+    g_free(cfg->base_url);
+    cfg->base_url = g_strdup(""); // offline: only direct self-modification calls
+    Agent *a = agent_new(&s, cfg, NULL);
+    const char *cmds[] = {"skill", "skill_save", "skill_delete", "pack_save", "pack_enable",
+                          "persona_save"};
+    for (size_t i = 0; i < G_N_ELEMENTS(cmds); i++) {
+        g_assert_true(profile_has_command(a->profile, cmds[i]));
+    }
+    g_autofree char *init_prompt = prompt_build(a->profile);
+    g_assert_nonnull(strstr(init_prompt, "&skill_save <name>"));
+    g_assert_nonnull(strstr(init_prompt, "&pack_save <name>"));
+    g_assert_nonnull(strstr(init_prompt, "&persona_save <name>"));
+
+    // 2a. skill_save: global scope, immediately loadable, frontmatter mismatch rejected.
+    const char *skill_md =
+        "---\n"
+        "name: check-queue\n"
+        "description: Verify queue behavior\n"
+        "---\n"
+        "\n"
+        "# Check Queue\n"
+        "\n"
+        "1. Test one queued item.\n";
+    Block sk_save = {.name = "skill_save",
+                     .argument = "check-queue scope=global",
+                     .body = g_string_new(skill_md)};
+    g_autofree char *sk_save_out = agent_exec_runtime_command(a, &sk_save, NULL, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(sk_save_out, "saved"));
+    g_string_free(sk_save.body, true);
+    Block sk_load = {.name = "skill", .argument = "check-queue", .body = g_string_new("")};
+    g_autofree char *sk_body = agent_exec_runtime_command(a, &sk_load, NULL, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(sk_body, "Test one queued item."));
+    g_assert_null(strstr(sk_body, "description: Verify queue behavior"));
+    g_string_free(sk_load.body, true);
+    Block sk_bad = {.name = "skill_save",
+                    .argument = "mismatch-name scope=global",
+                    .body = g_string_new(skill_md)};
+    g_autofree char *sk_bad_out = agent_exec_runtime_command(a, &sk_bad, NULL, &kind);
+    g_assert_cmpstr(kind, ==, "err");
+    g_assert_nonnull(strstr(sk_bad_out, "does not match"));
+    g_string_free(sk_bad.body, true);
+
+    // Workspace-scoped skill save + delete.
+    Block wsk_save = {.name = "skill_save",
+                      .argument = "ws-note scope=workspace",
+                      .body = g_string_new("---\nname: ws-note\ndescription: Workspace note\n"
+                                           "---\n\n# Workspace Note\n\nLocal only.\n")};
+    g_autofree char *wsk_out = agent_exec_runtime_command(a, &wsk_save, NULL, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(wsk_out, "saved (workspace scope)"));
+    g_string_free(wsk_save.body, true);
+    g_autofree char *wsk_dir = profile_workspace_skills_dir(tmp);
+    g_autofree char *wsk_file = g_build_filename(wsk_dir, "ws-note.md", NULL);
+    g_assert_true(g_file_test(wsk_file, G_FILE_TEST_IS_REGULAR));
+    Block wsk_del = {.name = "skill_delete",
+                     .argument = "ws-note scope=workspace",
+                     .body = g_string_new("")};
+    g_autofree char *wsk_del_out = agent_exec_runtime_command(a, &wsk_del, NULL, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(wsk_del_out, "deleted"));
+    g_assert_false(g_file_test(wsk_file, G_FILE_TEST_EXISTS));
+    g_string_free(wsk_del.body, true);
+
+    // 2b. pack_save INI: validated, installed, live-enabled, prompt refreshed.
+    const char *ini_pack =
+        "[pack]\n"
+        "name = demo-pack\n"
+        "description = Demo pack\n"
+        "enabled = true\n"
+        "instructions = Use &demo before answering.\n"
+        "\n"
+        "[command.demo]\n"
+        "signature = &demo <x>\n"
+        "description = Echo through event handler.\n"
+        "header = true\n"
+        "handler = event\n"
+        "reply = demo-ok\n";
+    Block pk_save = {.name = "pack_save",
+                     .argument = "demo-pack format=ini",
+                     .body = g_string_new(ini_pack)};
+    g_autofree char *pk_out = agent_exec_runtime_command(a, &pk_save, NULL, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(pk_out, "live: enabled"));
+    g_string_free(pk_save.body, true);
+    PackInfo *dp = profile_find_pack(a->profile, "demo-pack");
+    g_assert_nonnull(dp);
+    g_assert_false(dp->is_persona);
+    g_assert_true(dp->enabled);
+    g_assert_true(profile_has_command(a->profile, "demo"));
+    g_autofree char *prompt_pack = prompt_build(a->profile);
+    g_assert_nonnull(strstr(prompt_pack, "&demo <x>"));
+    g_assert_nonnull(strstr(prompt_pack, "Use &demo before answering."));
+    const LlmMessage *sys_msg = a->history->pdata[0];
+    g_assert_nonnull(strstr(sys_msg->content, "&demo <x>"));
+    Block demo_blk = {.name = "demo", .argument = "hi", .body = g_string_new("")};
+    g_autofree char *demo_out = tool_execute_with_profile(a->tools, a->profile, &demo_blk, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(demo_out, "demo-ok"));
+    g_string_free(demo_blk.body, true);
+
+    // pack_enable toggles live both ways; built-in and persona packs are rejected.
+    Block pk_off = {.name = "pack_enable",
+                    .argument = "demo-pack off",
+                    .body = g_string_new("")};
+    g_autofree char *pk_off_out = agent_exec_runtime_command(a, &pk_off, NULL, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(pk_off_out, "disabled (live)"));
+    g_assert_false(profile_has_command(a->profile, "demo"));
+    g_autofree char *prompt_off = prompt_build(a->profile);
+    g_assert_null(strstr(prompt_off, "&demo <x>"));
+    g_string_free(pk_off.body, true);
+    Block pk_on = {.name = "pack_enable", .argument = "demo-pack", .body = g_string_new("")};
+    g_autofree char *pk_on_out = agent_exec_runtime_command(a, &pk_on, NULL, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(pk_on_out, "enabled (live)"));
+    g_assert_true(profile_has_command(a->profile, "demo"));
+    g_string_free(pk_on.body, true);
+    Block builtin_toggle = {.name = "pack_enable",
+                            .argument = "web off",
+                            .body = g_string_new("")};
+    g_autofree char *bt_out = agent_exec_runtime_command(a, &builtin_toggle, NULL, &kind);
+    g_assert_cmpstr(kind, ==, "err");
+    g_assert_nonnull(strstr(bt_out, "built-in"));
+    g_string_free(builtin_toggle.body, true);
+    g_assert_true(profile_has_command(a->profile, "web"));
+
+    // 2c. pack_save rejects persona manifests without installing them.
+    const char *persona_lua =
+        "return {\n"
+        "  name = 'writer',\n"
+        "  persona = true,\n"
+        "  description = 'Technical writer',\n"
+        "  agent_name = 'Scribe',\n"
+        "  role = 'a writer',\n"
+        "  system_prompt = 'You are Scribe.',\n"
+        "}\n";
+    Block pk_persona = {.name = "pack_save",
+                        .argument = "writer format=lua",
+                        .body = g_string_new(persona_lua)};
+    g_autofree char *pk_persona_out = agent_exec_runtime_command(a, &pk_persona, NULL, &kind);
+    g_assert_cmpstr(kind, ==, "err");
+    g_assert_nonnull(strstr(pk_persona_out, "persona"));
+    g_assert_null(profile_find_pack(a->profile, "writer"));
+    g_string_free(pk_persona.body, true);
+
+    // 2d. persona_save saves ONLY: inactive, active_mode unchanged, pack_enable refused.
+    Block per_save = {.name = "persona_save",
+                      .argument = "writer format=lua",
+                      .body = g_string_new(persona_lua)};
+    g_autofree char *per_out = agent_exec_runtime_command(a, &per_save, NULL, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(per_out, "NOT activated"));
+    g_assert_nonnull(strstr(per_out, "/mode writer"));
+    g_string_free(per_save.body, true);
+    PackInfo *wp = profile_find_pack(a->profile, "writer");
+    g_assert_nonnull(wp);
+    g_assert_true(wp->is_persona);
+    g_assert_false(wp->enabled);
+    g_assert_cmpstr(a->profile->active_mode, ==, "agent-coding");
+    g_autofree char *prompt_persona = prompt_build(a->profile);
+    g_assert_null(strstr(prompt_persona, "You are Scribe."));
+    Block per_on = {.name = "pack_enable", .argument = "writer", .body = g_string_new("")};
+    g_autofree char *per_on_out = agent_exec_runtime_command(a, &per_on, NULL, &kind);
+    g_assert_cmpstr(kind, ==, "err");
+    g_assert_nonnull(strstr(per_on_out, "never activated live"));
+    g_assert_false(wp->enabled);
+    g_assert_cmpstr(a->profile->active_mode, ==, "agent-coding");
+    g_string_free(per_on.body, true);
+
+    // 2e. pack_save Lua with enable=false, then pack_enable activates it live.
+    const char *lua_pack =
+        "return {\n"
+        "  name = 'lua-kit',\n"
+        "  description = 'Lua kit',\n"
+        "  commands = {\n"
+        "    lua_echo = {\n"
+        "      signature = '&lua_echo <text>',\n"
+        "      description = 'Echo text via Lua.',\n"
+        "      header = true,\n"
+        "      run = function(ctx) return colo.ok('echo:' .. ctx.arg) end,\n"
+        "    },\n"
+        "  },\n"
+        "}\n";
+    Block lp_save = {.name = "pack_save",
+                     .argument = "lua-kit format=lua enable=false",
+                     .body = g_string_new(lua_pack)};
+    g_autofree char *lp_out = agent_exec_runtime_command(a, &lp_save, NULL, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(lp_out, "live: disabled"));
+    g_string_free(lp_save.body, true);
+    PackInfo *lp = profile_find_pack(a->profile, "lua-kit");
+    g_assert_nonnull(lp);
+    g_assert_false(lp->enabled);
+    g_assert_false(profile_has_command(a->profile, "lua_echo"));
+    Block lp_on = {.name = "pack_enable", .argument = "lua-kit", .body = g_string_new("")};
+    g_autofree char *lp_on_out = agent_exec_runtime_command(a, &lp_on, NULL, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(lp_on_out, "enabled (live)"));
+    g_assert_true(profile_has_command(a->profile, "lua_echo"));
+    Block echo_blk = {.name = "lua_echo", .argument = "hi", .body = g_string_new("")};
+    g_autofree char *echo_out = tool_execute_with_profile(a->tools, a->profile, &echo_blk, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(echo_out, "echo:hi"));
+    g_string_free(lp_on.body, true);
+    g_string_free(echo_blk.body, true);
+
+    agent_free(a);
+    config_free(cfg);
+    session_close(&s);
+    tool_context_free(tc);
+    workspace_close_root(rfd);
+    if (saved_xdg) {
+        g_setenv("XDG_CONFIG_HOME", saved_xdg, TRUE);
+    } else {
+        g_unsetenv("XDG_CONFIG_HOME");
+    }
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -4130,5 +4391,6 @@ int main(int argc, char **argv) {
                     v162_personas_activity_compact_builder_test);
     g_test_add_func("/v163/global-skills-and-frontmatter",
                     v163_global_skills_and_frontmatter_test);
+    g_test_add_func("/v167/agent-self-modification", self_modification_test);
     return g_test_run();
 }

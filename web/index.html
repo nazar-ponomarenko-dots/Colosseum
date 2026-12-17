@@ -208,7 +208,13 @@
               <span class="spinner" aria-hidden="true"></span>
               <span id="status-strip-text">Working...</span>
               <span class="status-elapsed" id="status-elapsed"></span>
-              <span class="queue-chip" id="queue-chip" hidden></span>
+            </div>
+            <div class="queue-bar" id="queue-bar" hidden>
+              <button type="button" class="queue-bar-main" id="queue-bar-edit" title="Click to cancel queue and edit in composer">
+                <span class="queue-pill">Queued</span>
+                <span class="queue-preview" id="queue-preview"></span>
+              </button>
+              <button type="button" class="queue-remove-btn" id="btn-queue-remove" title="Remove from queue and return to input" aria-label="Remove queued message">&times;</button>
             </div>
             <form class="composer-box" id="composer-form">
               <textarea id="composer-input" rows="1" placeholder="Ask Colosseum anything... (Enter to send, Shift+Enter for newline)"></textarea>
@@ -463,7 +469,14 @@
                         <option value="high">high</option>
                       </select>
                     </label>
+                    <label>Context Window (auto-compact @ 85%)
+                      <input class="field-input" id="cfg-context-window" placeholder="Auto (leave blank or 0)">
+                    </label>
                   </div>
+                  <div class="muted-text" id="cfg-context-hint" style="font-size:12px;margin-top:-6px"></div>
+                  <label>Custom HTTP User-Agent (global default)
+                    <input class="field-input" id="cfg-user-agent" placeholder="Optional — e.g. Claude-Code/2.1.0 (overridable per provider)">
+                  </label>
                   <div class="toggle-list">
                     <label class="check-row"><input type="checkbox" id="cfg-show-thoughts"><span>Display reasoning &amp; thoughts in UI</span></label>
                     <label class="check-row"><input type="checkbox" id="cfg-thoughts-proto"><span>Require protocol <code>&amp;thoughts</code> block</span></label>
@@ -584,6 +597,7 @@
         </div>
         <label>Base URL<input class="field-input" id="prov-url" placeholder="https://api.openai.com/v1"></label>
         <label>API Key<input class="field-input" id="prov-key" type="password" placeholder="sk-... (leave blank to keep existing)"></label>
+        <label>Custom User-Agent (optional override for this provider)<input class="field-input" id="prov-user-agent" placeholder="Inherit global User-Agent (e.g. Claude-Code/2.1.0)"></label>
         <div class="field-block">
           <div class="field-hdr">
             <span class="field-label">Default Model</span>

@@ -60,6 +60,10 @@
     liveTools: [],
     streamSay: "",
     streamReasoning: "",
+    queueLen: 0,
+    queuedText: "",
+    loadSessionSeq: 0,
+    sseStreamSeq: 0,
     view: "chat",
     sse: null,
     snippetTab: "curl",
@@ -1313,49 +1317,66 @@
     for (let first = 0; first < events.length; ) {
       const head = events[first];
       let end = first;
-      const turnThoughts = [];
       let hasWorkInTurn = false;
+      let hasSayInTurn = false;
 
       while (end < events.length && events[end].turn === head.turn) {
         const e = events[end];
         if (e.kind === "status" || e.kind === "out" || e.kind === "err") {
           hasWorkInTurn = true;
+        } else if (e.kind === "say") {
+          hasSayInTurn = true;
         }
         end++;
       }
+
+      // Preserve exact chronological order inside each turn so &say is never reordered or wrapped,
+      // and thoughts before &say stay before &say instead of teleporting beneath it.
+      const pendingThoughts = [];
+      let timedTurn = 0;
+      const attachPendingThoughtsToGroup = (g, turn) => {
+        if (!pendingThoughts.length) return;
+        g.thoughts.push(...pendingThoughts);
+        const list = g.turnThoughts.get(turn) || [];
+        list.push(...pendingThoughts);
+        g.turnThoughts.set(turn, list);
+        if (!g.allTurns.includes(turn)) g.allTurns.push(turn);
+        pendingThoughts.length = 0;
+      };
+      const flushPendingThoughtsAsMessages = () => {
+        if (!pendingThoughts.length) return;
+        for (const th of pendingThoughts) {
+          entries.push({ type: "message", event: th });
+        }
+        pendingThoughts.length = 0;
+      };
 
       for (let i = first; i < end; i++) {
         const e = events[i];
         if (e.kind === "thoughts" || e.kind === "reasoning") {
           if (e.body && e.body.trim()) {
-            if (hasWorkInTurn) {
-              turnThoughts.push(e);
+            if (hasWorkInTurn && !hasSayInTurn) {
+              pendingThoughts.push(e);
             } else {
               entries.push({ type: "message", event: e });
               group = null;
             }
           }
-        } else if (
+          continue;
+        }
+        if (
           e.kind === "say" ||
           e.kind === "user" ||
           e.kind === "partial" ||
-          e.kind === "compact"
+          e.kind === "compact" ||
+          e.kind === "ask"
         ) {
-          entries.push({ type: "message", event: e });
-          group = null;
-        }
-      }
-
-      let timedTurn = 0;
-      let attachedThoughts = false;
-      for (let i = first; i < end; i++) {
-        const e = events[i];
-        const isStatus = e.kind === "status";
-        if (e.kind === "ask") {
+          flushPendingThoughtsAsMessages();
           entries.push({ type: "message", event: e });
           group = null;
           continue;
         }
+        const isStatus = e.kind === "status";
         if (!isStatus && e.kind !== "out" && e.kind !== "err") continue;
 
         const protoErr = e.kind === "err" && isProtocolErrorBody(e.body);
@@ -1377,14 +1398,7 @@
           };
           entries.push(group);
         }
-        if (!attachedThoughts && turnThoughts.length) {
-          group.thoughts.push(...turnThoughts);
-          const list = group.turnThoughts.get(e.turn) || [];
-          list.push(...turnThoughts);
-          group.turnThoughts.set(e.turn, list);
-          if (!group.allTurns.includes(e.turn)) group.allTurns.push(e.turn);
-          attachedThoughts = true;
-        }
+        attachPendingThoughtsToGroup(group, e.turn);
         group.events.push(e);
         if (e.kind === "out" || e.kind === "err") {
           group.actionCount++;
@@ -1402,11 +1416,7 @@
         }
         if (protoErr) group = null;
       }
-      if (!attachedThoughts && turnThoughts.length) {
-        for (const th of turnThoughts) {
-          entries.push({ type: "message", event: th });
-        }
-      }
+      flushPendingThoughtsAsMessages();
       first = end;
     }
 
@@ -1833,17 +1843,16 @@
         .join("");
       return `<div class="work-rail live">${inner}</div>`;
     }
-    // Single orphan thought (no statuses/actions): keep as one clean collapsed row.
-    if (seg.items.length === 1 && seg.items[0].kind === "thought") {
-      return `<div class="work-rail">${seg.items[0].html}</div>`;
-    }
-    // Single completed action step: render directly so clicking it opens tool calls in one click.
-    if (seg.items.length === 1 && seg.items[0].kind === "status") {
-      return `<div class="work-rail">${renderStatusBlock(sid, seg.items[0].entry, false)}</div>`;
-    }
-    // Completed work sequence -> collapse the entire wall behind a single clean step-list toggle!
+    // Avoid double-nested duplicate <details> when there is 0 or 1 status block.
     const statusItems = seg.items.filter((it) => it.kind === "status");
     const stepCount = statusItems.length;
+    if (stepCount <= 1) {
+      const inner = seg.items
+        .map((it) => (it.kind === "status" ? renderStatusBlock(sid, it.entry, false) : it.html))
+        .join("");
+      return `<div class="work-rail">${inner}</div>`;
+    }
+    // Completed multi-step work sequence -> collapse behind a single clean step-list toggle.
     let totalActions = 0;
     let totalErrors = 0;
     let totalMs = 0;
@@ -2071,7 +2080,12 @@
 
   function ensureLiveRegionShell(el) {
     if (el.querySelector("[data-live-rail]")) return;
+    // Render streamed &say BEFORE live work-rail so live layout matches committed chat order (TUI parity).
     el.innerHTML = `
+      <article class="msg-agent streaming" data-live-say hidden>
+        <span class="agent-dot live" aria-hidden="true">●</span>
+        <div class="msg-agent-inner"><div class="msg-body" data-live-say-body></div></div>
+      </article>
       <div class="work-rail live" data-live-rail hidden>
         <div class="live-step" data-live-step-wrap>
           <button type="button" class="live-step-toggle" data-live-step>
@@ -2095,11 +2109,7 @@
           </div>
         </div>
         <div class="live-subagents" data-live-subagents hidden></div>
-      </div>
-      <article class="msg-agent streaming" data-live-say hidden>
-        <span class="agent-dot live" aria-hidden="true">●</span>
-        <div class="msg-agent-inner"><div class="msg-body" data-live-say-body></div></div>
-      </article>`;
+      </div>`;
   }
 
   function fmtSubElapsed(ms) {
@@ -2660,10 +2670,16 @@
     const totalTok = (st.total_prompt_tokens || 0) + (st.total_completion_tokens || 0);
     $("composer-tokens").textContent = `${totalTok.toLocaleString()} tokens`;
     $("topbar-cache-text").textContent = `${st.cache_hit_pct || 0}% cache`;
+    const effCtx = (state.status && state.status.effective_context_window) || 128000;
+    const ctxAuto = !state.status || state.status.context_window_auto !== false;
+    const lastPrompt = st.last_prompt_tokens || 0;
+    const ctxPct = effCtx > 0 && lastPrompt > 0 ? Math.min(100, Math.round((lastPrompt * 100) / effCtx)) : 0;
     $("insp-stats").innerHTML = `
       <div class="stat-grid">
         <div class="stat-tile"><div class="stat-label">KV Cache Hit</div><div class="stat-val">${st.cache_hit_pct || 0}%</div></div>
         <div class="stat-tile"><div class="stat-label">Epoch / Steps</div><div class="stat-val">${st.epoch || 1} / ${st.steps || 0}</div></div>
+        <div class="stat-tile"><div class="stat-label">Context (${ctxAuto ? "auto" : "manual"})</div><div class="stat-val">${ctxPct}% of ${Math.round(effCtx / 1000)}k</div></div>
+        <div class="stat-tile"><div class="stat-label">Auto-Compact</div><div class="stat-val">85% (${st.compactions || 0}×)</div></div>
         <div class="stat-tile"><div class="stat-label">Prompt Tokens</div><div class="stat-val">${(st.total_prompt_tokens || 0).toLocaleString()}</div></div>
         <div class="stat-tile"><div class="stat-label">Cached Tokens</div><div class="stat-val">${(st.total_cached_tokens || 0).toLocaleString()}</div></div>
         <div class="stat-tile"><div class="stat-label">Output Tokens</div><div class="stat-val">${(st.total_completion_tokens || 0).toLocaleString()}</div></div>
@@ -5302,6 +5318,7 @@ body = |
       kind: $("prov-kind").value,
       url: $("prov-url").value.trim(),
       key: $("prov-key").value.trim(),
+      user_agent: $("prov-user-agent") ? $("prov-user-agent").value.trim() : "",
       model: $("prov-model").value.trim(),
     });
   }
@@ -5314,6 +5331,8 @@ body = |
       review: $("slot-review").value.trim(),
       title: $("slot-title").value.trim(),
       effort: $("cfg-effort").value,
+      context_window: $("cfg-context-window") ? $("cfg-context-window").value.trim() : "",
+      user_agent: $("cfg-user-agent") ? $("cfg-user-agent").value.trim() : "",
       show_thoughts: $("cfg-show-thoughts").checked,
       thoughts_proto: $("cfg-thoughts-proto").checked,
       auto_title: $("cfg-auto-title").checked,
@@ -5418,6 +5437,7 @@ body = |
           kind,
           base_url: url,
           api_key: key || undefined,
+          user_agent: ($("prov-user-agent") && $("prov-user-agent").value.trim()) || undefined,
         },
       });
       if (!res.ok) {
@@ -5482,6 +5502,7 @@ body = |
     $("prov-kind").value = "openai";
     $("prov-url").value = "";
     $("prov-key").value = "";
+    if ($("prov-user-agent")) $("prov-user-agent").value = "";
     $("prov-model").value = "";
     $("prov-form-title").textContent = "Add Provider";
     $("btn-prov-submit").textContent = "Save & Select Provider";
@@ -5520,6 +5541,7 @@ body = |
     $("prov-kind").value = p.kind || "openai";
     $("prov-url").value = p.base_url || "";
     $("prov-key").value = "";
+    if ($("prov-user-agent")) $("prov-user-agent").value = p.user_agent || "";
     $("prov-model").value = p.model || "";
     $("prov-form-title").textContent = `Edit Provider: ${p.name || p.id}`;
     $("btn-prov-submit").textContent = "Update Provider";
@@ -5735,6 +5757,22 @@ body = |
       $("slot-review").value = state.status.model_review || "";
       $("slot-title").value = state.status.model_title || "";
       $("cfg-effort").value = state.status.effort || "low";
+      if ($("cfg-context-window")) {
+        $("cfg-context-window").value =
+          state.status.context_window && !state.status.context_window_auto
+            ? String(state.status.context_window)
+            : "";
+      }
+      if ($("cfg-context-hint")) {
+        const eff = state.status.effective_context_window || 128000;
+        const trig = Math.floor((eff * 85) / 100);
+        $("cfg-context-hint").textContent = state.status.context_window_auto
+          ? `Auto-detected: ${eff.toLocaleString()} tokens for ${state.status.model || "active model"} (auto-compacts at ~${trig.toLocaleString()} / 85%)`
+          : `Manual override: ${eff.toLocaleString()} tokens (auto-compacts at ~${trig.toLocaleString()} / 85%). Clear to restore Auto.`;
+      }
+      if ($("cfg-user-agent")) {
+        $("cfg-user-agent").value = state.status.user_agent || "";
+      }
       $("cfg-show-thoughts").checked = !!state.status.show_thoughts;
       $("cfg-thoughts-proto").checked = !!state.status.thoughts_protocol;
       $("cfg-auto-title").checked = !!state.status.auto_title;
@@ -5895,9 +5933,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     $("status-strip").hidden = !busy;
     $("btn-stop").hidden = !busy;
     if (statusText) $("status-strip-text").textContent = statusText;
-    $("composer-input").placeholder = busy
-      ? "Agent is running — send a message to steer mid-turn..."
-      : "Ask Colosseum anything... (Enter to send, Shift+Enter for newline)";
+    syncComposerSendState();
   }
 
   async function refreshStatus() {
@@ -5924,13 +5960,64 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       renderProfileStudio();
     }
     updateBusyUI(!!st.busy, st.live_status || "Working...");
-    if (st.queue_len > 0) {
-      $("queue-chip").hidden = false;
-      $("queue-chip").textContent = `${st.queue_len} queued`;
-    } else {
-      $("queue-chip").hidden = true;
-    }
+    updateQueueUI(st.queue_len || 0, st.queued_text || "");
     refreshAiBuilderModelBadge();
+  }
+
+  function syncComposerSendState() {
+    const ta = $("composer-input");
+    const btn = $("btn-send");
+    if (!ta || !btn) return;
+    const busy = !!(state.status && state.status.busy);
+    const blockedByQueue = busy && state.queueLen > 0;
+    btn.disabled = !ta.value.trim() || blockedByQueue;
+    btn.title = blockedByQueue
+      ? "1 message already queued — click the queued bar above to edit or remove it"
+      : "";
+    ta.placeholder = blockedByQueue
+      ? "1 message queued — click it above to edit or remove before queuing another"
+      : busy
+      ? "Agent is running — send a message to steer mid-turn..."
+      : "Ask Colosseum anything... (Enter to send, Shift+Enter for newline)";
+  }
+
+  function updateQueueUI(qlen, qtext = "") {
+    state.queueLen = Math.max(0, Number(qlen) || 0);
+    state.queuedText = state.queueLen > 0 ? String(qtext || "") : "";
+    const bar = $("queue-bar");
+    const prev = $("queue-preview");
+    if (bar) {
+      bar.hidden = state.queueLen <= 0;
+    }
+    if (prev) {
+      const flat = state.queuedText.replace(/\s+/g, " ").trim();
+      prev.textContent = flat || "Queued steering message";
+    }
+    syncComposerSendState();
+  }
+
+  async function popQueuedToInput() {
+    if (!state.activeSession) return;
+    try {
+      const res = await api(`/api/sessions/${state.activeSession.id}/queue`, { method: "DELETE" });
+      updateQueueUI(res.queue_len || 0, "");
+      const text = (res.text || "").trim();
+      if (text) {
+        const ta = $("composer-input");
+        if (ta) {
+          const cur = ta.value.trim();
+          ta.value = cur ? `${text}\n${cur}` : text;
+          ta.style.height = "auto";
+          ta.style.height = Math.min(ta.scrollHeight, 200) + "px";
+          ta.focus();
+          ta.setSelectionRange(ta.value.length, ta.value.length);
+        }
+        syncComposerSendState();
+        toast("Returned queued message to input");
+      }
+    } catch (e) {
+      toast(e.message, "err");
+    }
   }
 
   async function loadSessions() {
@@ -5942,31 +6029,43 @@ webhook = http://127.0.0.1:9000/ops/notify`,
   }
 
   async function loadSession(sid, opts = {}) {
+    const seq = ++state.loadSessionSeq;
+    const sseBefore = state.sseStreamSeq;
     const switched = !state.activeSession || state.activeSession.id !== sid;
     const s = await api(`/api/sessions/${sid}`);
+    if (seq !== state.loadSessionSeq) return;
     state.activeSession = s;
-    state.streamSay = s.busy ? s.stream_say || "" : "";
-    state.streamReasoning = s.busy ? s.stream_reasoning || "" : "";
+    // Atomic swap on step_done (or session switch / idle): never clobber newer SSE chunks that arrived in flight.
     if (switched || !s.busy) {
+      state.streamSay = "";
+      state.streamReasoning = "";
       state.liveTools = [];
       if (switched) {
         state.liveThinkOpen = false;
         state.stick = true;
+      }
+    } else if (state.sseStreamSeq === sseBefore) {
+      state.streamSay = s.stream_say || "";
+      state.streamReasoning = s.stream_reasoning || "";
+      if (opts.fromStepDone) {
+        state.liveTools = [];
       }
     }
     if (state.status) {
       state.status.live_status = s.live_status || "";
     }
     updateBusyUI(!!s.busy, s.live_status || "Working...");
+    if (typeof s.queue_len === "number") {
+      updateQueueUI(s.queue_len, s.queued_text || "");
+    }
     $("topbar-title").textContent = s.title || `Session #${s.id}`;
     $("topbar-title").title = s.title || `Session #${s.id}`;
-    const sl = await api("/api/sessions");
-    state.sessions = sl.sessions || [];
-    renderSessionsList();
     renderChat();
     renderInspector();
     if (switched || opts.forceScroll) scrollChatBottom(true);
     else scrollChatBottom();
+    // Refresh sidebar session list asynchronously so it never delays rendering committed chat turns.
+    loadSessions();
   }
 
   async function refreshAll() {
@@ -6158,15 +6257,24 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     });
     es.addEventListener("say", (e) => {
       state.lastSseAt = Date.now();
+      state.sseStreamSeq++;
       const d = JSON.parse(e.data);
       state.streamSay = d.text || "";
       renderLiveRegion();
     });
     es.addEventListener("reasoning", (e) => {
       state.lastSseAt = Date.now();
+      state.sseStreamSeq++;
       const d = JSON.parse(e.data);
       state.streamReasoning = d.text || "";
       renderLiveRegion();
+    });
+    es.addEventListener("queue", (e) => {
+      state.lastSseAt = Date.now();
+      try {
+        const d = JSON.parse(e.data);
+        updateQueueUI(d.queue_len || 0, d.queued_text || "");
+      } catch (_) {}
     });
     es.addEventListener("plan", (e) => {
       state.lastSseAt = Date.now();
@@ -6211,13 +6319,17 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       }
       renderLiveRegion();
     });
-    es.addEventListener("step_done", async () => {
+    es.addEventListener("step_done", async (e) => {
       state.lastSseAt = Date.now();
-      state.streamSay = "";
-      state.streamReasoning = "";
-      state.liveTools = [];
+      try {
+        const d = JSON.parse(e.data || "{}");
+        if (typeof d.queue_len === "number") {
+          updateQueueUI(d.queue_len, d.queued_text || "");
+        }
+      } catch (_) {}
+      // Keep live region intact until loadSession commits the step to #chat-messages (zero &say vanish flicker!).
       if (state.activeSession) {
-        await loadSession(state.activeSession.id);
+        await loadSession(state.activeSession.id, { fromStepDone: true });
       }
     });
     es.addEventListener("workspace", async () => {
@@ -6242,6 +6354,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       state.liveTools = [];
       state.liveStepOpen = false;
       updateBusyUI(false);
+      updateQueueUI(0, "");
       if (d.error) toast(d.error, "err");
       if (d.title && state.activeSession && state.activeSession.id === d.session_id) {
         state.activeSession.title = d.title;
@@ -6482,10 +6595,10 @@ webhook = http://127.0.0.1:9000/ops/notify`,
 
     // Composer auto-resize & Enter submit
     const ta = $("composer-input");
-    const syncSendState = () => {
-      $("btn-send").disabled = !ta.value.trim();
-    };
+    const syncSendState = () => syncComposerSendState();
     syncSendState();
+    if ($("queue-bar-edit")) $("queue-bar-edit").addEventListener("click", popQueuedToInput);
+    if ($("btn-queue-remove")) $("btn-queue-remove").addEventListener("click", popQueuedToInput);
     ta.addEventListener("input", () => {
       ta.style.height = "auto";
       ta.style.height = Math.min(ta.scrollHeight, 200) + "px";
@@ -6502,10 +6615,14 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       e.preventDefault();
       const text = ta.value.trim();
       if (!text || !state.activeSession) return;
+      const wasBusyBefore = !!(state.status && state.status.busy);
+      if (wasBusyBefore && state.queueLen > 0) {
+        toast("1 message is already queued — click it above to edit or remove first", "err");
+        return;
+      }
       ta.value = "";
       ta.style.height = "auto";
       syncSendState();
-      const wasBusyBefore = !!(state.status && state.status.busy);
       if (!wasBusyBefore) {
         state.liveTools = [];
         state.streamSay = "";
@@ -6521,8 +6638,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
           body: { text },
         });
         if (res.queued) {
-          $("queue-chip").hidden = false;
-          $("queue-chip").textContent = `${res.queue_len} queued`;
+          updateQueueUI(res.queue_len || 1, res.queued_text || text);
           toast("Queued message to steer active turn");
         } else {
           await loadSession(state.activeSession.id, { forceScroll: true });
@@ -6530,6 +6646,8 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       } catch (err) {
         if (!wasBusyBefore) updateBusyUI(false);
         ta.value = text;
+        ta.style.height = "auto";
+        ta.style.height = Math.min(ta.scrollHeight, 200) + "px";
         syncSendState();
         toast(err.message, "err");
       }
@@ -7385,6 +7503,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
           kind,
           base_url: url,
           api_key: $("prov-key").value.trim(),
+          user_agent: $("prov-user-agent") ? $("prov-user-agent").value.trim() : "",
           model: $("prov-model").value.trim(),
         },
       });
@@ -7395,6 +7514,8 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     }
 
     async function saveRoutingForm() {
+      const cwRaw = $("cfg-context-window") ? $("cfg-context-window").value.trim() : "";
+      const cwVal = cwRaw && cwRaw.toLowerCase() !== "auto" ? parseInt(cwRaw, 10) || 0 : 0;
       await api("/api/config", {
         method: "PATCH",
         body: {
@@ -7404,12 +7525,14 @@ webhook = http://127.0.0.1:9000/ops/notify`,
           model_review: $("slot-review").value.trim() || "inherit",
           model_title: $("slot-title").value.trim() || "inherit",
           effort: $("cfg-effort").value,
+          context_window: cwVal,
+          user_agent: $("cfg-user-agent") ? $("cfg-user-agent").value.trim() : "",
           show_thoughts: $("cfg-show-thoughts").checked,
           thoughts_protocol: $("cfg-thoughts-proto").checked,
           auto_title: $("cfg-auto-title").checked,
         },
       });
-      await refreshStatus();
+      await Promise.all([refreshStatus(), loadProviders()]);
       state.routingSnapshot = captureRoutingFormState();
       syncProvidersUnsavedUI();
       toast("Model routing & settings saved");
@@ -7427,9 +7550,12 @@ webhook = http://127.0.0.1:9000/ops/notify`,
 
     $("btn-fetch-models").addEventListener("click", () => fetchModelsForActive(false));
 
-    ["slot-main", "slot-explore", "slot-work", "slot-review", "slot-title"].forEach((id) => {
-      $(id).addEventListener("input", syncProvidersUnsavedUI);
+    ["slot-main", "slot-explore", "slot-work", "slot-review", "slot-title", "cfg-context-window", "cfg-user-agent"].forEach((id) => {
+      if ($(id)) $(id).addEventListener("input", syncProvidersUnsavedUI);
     });
+    if ($("prov-user-agent")) {
+      $("prov-user-agent").addEventListener("input", syncProvidersUnsavedUI);
+    }
     ["cfg-effort", "cfg-show-thoughts", "cfg-thoughts-proto", "cfg-auto-title"].forEach((id) => {
       $(id).addEventListener("change", syncProvidersUnsavedUI);
     });

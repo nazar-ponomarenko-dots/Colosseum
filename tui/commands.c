@@ -15,6 +15,9 @@ const Command commands[] = {
     {"/model", "Pick main, subagent (explore/work/review) & title models", false},
     {"/models", "Pick main, subagent (explore/work/review) & title models", false},
     {"/effort", "Set reasoning effort (off, low, medium, high)", false},
+    {"/ua", "Set custom HTTP User-Agent (/ua [provider] <value|clear>)", true},
+    {"/user-agent", "Set custom HTTP User-Agent (alias for /ua)", true},
+    {"/context", "Show or set context window (/context [auto|<tokens>])", true},
     {"/packs", "List, enable, disable, install, or reload command packs", false},
     {"/mode", "Switch mode: agent-coding, chat (no protocol), custom, or <persona>", false},
     {"/prompt", "Set or clear custom system prompt (/prompt <text|clear>)", false},
@@ -2141,10 +2144,20 @@ static void show_status_notice(UI *u) {
                               ? "Anthropic Messages API"
                               : (config_is_google(u->config) ? "Google Gemini API"
                                                              : "OpenAI-compatible");
+    bool cw_auto = true;
+    int eff_cw = llm_effective_context_window(u->config, &cw_auto);
+    int ctx_pct = (eff_cw > 0 && st->last_prompt_tokens > 0)
+                      ? (int)MIN(100, ((gint64)st->last_prompt_tokens * 100) / eff_cw)
+                      : 0;
+    const char *eff_ua = config_effective_user_agent(u->config);
+    g_autofree char *ua_line =
+        (eff_ua && *eff_ua) ? g_strdup_printf("User-Agent: %s\n", eff_ua) : g_strdup("");
     g_autofree char *msg = g_strdup_printf(
         "Session status (%s)\n"
         "Provider:  %s (%s)\n"
         "Model:     %s   Effort: %s\n"
+        "Context:   %d tokens (%s, auto-compact @ 85%% · last prompt: %d / %d%%)\n"
+        "%s"
         "%s"
         "Thoughts:  display=%s   &thoughts=%s   Auto-title: %s\n"
         "Epoch:     %d (compactions: %d, steps: %d)\n"
@@ -2153,8 +2166,9 @@ static void show_status_notice(UI *u) {
         "Workspace: %s",
         api_lbl, prov ? prov->name : "(none — run /connect)",
         *u->config->base_url ? u->config->base_url : "not connected",
-        *u->config->model ? u->config->model : "(not set — run /model)", u->config->effort,
-        roles_line, u->config->show_thoughts ? "on" : "hidden",
+        *u->config->model ? u->config->model : "(not set — run /model)", u->config->effort, eff_cw,
+        cw_auto ? "auto" : "manual", st->last_prompt_tokens, ctx_pct, ua_line, roles_line,
+        u->config->show_thoughts ? "on" : "hidden",
         u->config->thoughts_protocol ? "on" : "off", u->config->auto_title ? "on" : "off",
         st->epoch, st->compactions, st->steps, st->total_prompt_tokens, st->total_completion_tokens,
         st->total_cached_tokens, hit_pct, u->session->path);
@@ -2251,9 +2265,14 @@ void submit(UI *u) {
     g_clear_pointer(&u->history_draft, g_free);
     notice(u, NULL);
 
-    // Queue non-slash messages cleanly while a turn is running!
+    // Queue a single non-slash message cleanly while a turn is running!
     if (u->work && *s != '/') {
-        agent_queue_push(u->agent, s);
+        if (!agent_queue_try_push_single(u->agent, s)) {
+            u->copy_message = "1 message already queued — click it or press Esc/Up to edit";
+            u->copied_until = g_get_monotonic_time() + 2200000;
+            u->dirty = true;
+            return;
+        }
         reset_input(u);
         u->dirty = true;
         return;
@@ -2857,6 +2876,81 @@ void submit(UI *u) {
             }
         } else if (!strcmp(copy, "/status")) {
             show_status_notice(u);
+        } else if (!strcmp(copy, "/ua") || !strcmp(copy, "/user-agent")) {
+            ProviderConfig *ap = config_active_provider(u->config);
+            if (!arg || !*arg) {
+                const char *eff = config_effective_user_agent(u->config);
+                g_autofree char *m = g_strdup_printf(
+                    "HTTP User-Agent\n"
+                    "Effective: %s\n"
+                    "Global:    %s\n"
+                    "Provider:  %s\n"
+                    "Usage: /ua <string> | /ua clear | /ua provider <string|clear>",
+                    (eff && *eff) ? eff : "(default)",
+                    (u->config->user_agent && *u->config->user_agent) ? u->config->user_agent
+                                                                      : "(default)",
+                    (ap && ap->user_agent && *ap->user_agent) ? ap->user_agent : "(inherit)");
+                notice(u, m);
+            } else if (g_str_has_prefix(arg, "provider ") || g_str_equal(arg, "provider")) {
+                const char *val = g_str_has_prefix(arg, "provider ") ? arg + 9 : "";
+                while (*val == ' ' || *val == '\t') {
+                    val++;
+                }
+                if (!ap) {
+                    notice(u, "No active provider configured yet.");
+                } else if (!*val || g_ascii_strcasecmp(val, "clear") == 0 ||
+                           g_ascii_strcasecmp(val, "default") == 0 ||
+                           g_ascii_strcasecmp(val, "off") == 0) {
+                    config_set_provider_user_agent(u->config, ap->id, "");
+                    save_config_with_notice(u, "Cleared active provider User-Agent override");
+                } else {
+                    config_set_provider_user_agent(u->config, ap->id, val);
+                    g_autofree char *m =
+                        g_strdup_printf("Provider (%s) User-Agent set to: %s",
+                                        ap->name ? ap->name : ap->id, ap->user_agent);
+                    save_config_with_notice(u, m);
+                }
+            } else if (g_ascii_strcasecmp(arg, "clear") == 0 ||
+                       g_ascii_strcasecmp(arg, "default") == 0 ||
+                       g_ascii_strcasecmp(arg, "off") == 0) {
+                config_set_user_agent(u->config, "");
+                save_config_with_notice(u, "Reset global User-Agent to default");
+            } else {
+                config_set_user_agent(u->config, arg);
+                g_autofree char *m =
+                    g_strdup_printf("Global User-Agent set to: %s", u->config->user_agent);
+                save_config_with_notice(u, m);
+            }
+        } else if (!strcmp(copy, "/context")) {
+            if (!arg || !*arg) {
+                bool cw_auto = true;
+                int eff_cw = llm_effective_context_window(u->config, &cw_auto);
+                int trigger = (int)((gint64)eff_cw * 85 / 100);
+                g_autofree char *m = g_strdup_printf(
+                    "Context window: %d tokens (%s)\n"
+                    "Auto-compact threshold: ~%d tokens (85%%)\n"
+                    "Usage: /context auto | /context <tokens>",
+                    eff_cw, cw_auto ? "auto-detected" : "manual override", trigger);
+                notice(u, m);
+            } else if (g_ascii_strcasecmp(arg, "auto") == 0 || g_str_equal(arg, "0")) {
+                config_set_context_window(u->config, 0);
+                int eff_cw = llm_effective_context_window(u->config, NULL);
+                g_autofree char *m = g_strdup_printf(
+                    "Context window set to Auto (detected %d tokens for %s)", eff_cw,
+                    *u->config->model ? u->config->model : "current model");
+                save_config_with_notice(u, m);
+            } else {
+                int cw = atoi(arg);
+                if (cw < 4096 || cw > 4000000) {
+                    notice(u, "Invalid context window. Expected 'auto' or 4096..4000000.");
+                } else {
+                    config_set_context_window(u->config, cw);
+                    g_autofree char *m =
+                        g_strdup_printf("Context window manually set to %d tokens (auto-compact @ 85%%)",
+                                        u->config->context_window);
+                    save_config_with_notice(u, m);
+                }
+            }
         } else if (!strcmp(copy, "/thoughts") || !strcmp(copy, "/thinking")) {
             if (arg && g_str_equal(arg, "protocol")) {
                 if (config_is_gladius(u->config)) {
@@ -4632,18 +4726,28 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
                         g_clear_pointer(&u->chat_rows, g_ptr_array_unref);
                         break;
                     }
-                    case HIT_QUEUE_POP: {
+                    case HIT_QUEUE_POP:
+                    case HIT_QUEUE_CLEAR: {
                         g_autofree char *q = agent_queue_pop_first(u->agent);
                         if (q) {
-                            reset_input(u);
-                            g_string_assign(u->input, q);
-                            u->cursor = u->input->len;
+                            if (u->input->len == 0) {
+                                reset_input(u);
+                                g_string_assign(u->input, q);
+                                u->cursor = u->input->len;
+                            } else if (hit.action == HIT_QUEUE_POP) {
+                                reset_input(u);
+                                g_string_assign(u->input, q);
+                                u->cursor = u->input->len;
+                            } else {
+                                g_string_prepend_c(u->input, '\n');
+                                g_string_prepend(u->input, q);
+                                u->cursor = u->input->len;
+                            }
+                            u->copy_message = "Returned queued message to input";
+                            u->copied_until = g_get_monotonic_time() + 1800000;
                         }
                         break;
                     }
-                    case HIT_QUEUE_CLEAR:
-                        agent_queue_clear(u->agent);
-                        break;
                     case HIT_SCROLL_BOTTOM:
                         u->chat_scroll = 0;
                         u->anchor_turn = 0;
@@ -4835,8 +4939,14 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
                 g_ptr_array_set_size(u->mention_matches, 0);
             }
         } else if (agent_queue_len(u->agent) > 0) {
-            agent_queue_clear(u->agent);
-            u->copy_message = "Cleared queued messages";
+            g_autofree char *q = agent_queue_pop_first(u->agent);
+            if (q && u->input->len == 0) {
+                g_string_assign(u->input, q);
+                u->cursor = u->input->len;
+                u->copy_message = "Returned queued message to input";
+            } else {
+                u->copy_message = "Removed queued message";
+            }
             u->copied_until = g_get_monotonic_time() + 1800000;
         } else if (u->work && u->work->kind != WORK_LOCAL) {
             agent_cancel(u->agent);
@@ -4878,8 +4988,14 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
             u->mention_dismissed = true;
             g_ptr_array_set_size(u->mention_matches, 0);
         } else if (agent_queue_len(u->agent) > 0) {
-            agent_queue_clear(u->agent);
-            u->copy_message = "Cleared queued messages";
+            g_autofree char *q = agent_queue_pop_first(u->agent);
+            if (q && u->input->len == 0) {
+                g_string_assign(u->input, q);
+                u->cursor = u->input->len;
+                u->copy_message = "Returned queued message to input";
+            } else {
+                u->copy_message = "Removed queued message";
+            }
             u->copied_until = g_get_monotonic_time() + 1800000;
         } else if (u->work && u->work->kind != WORK_LOCAL) {
             gint64 now = g_get_monotonic_time();

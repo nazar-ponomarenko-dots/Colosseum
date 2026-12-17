@@ -142,6 +142,7 @@ void agent_cancel(Agent *a);
 
 // Thread-safe mid-turn user steering queue (delivered at next harness reply, waking &wait).
 void agent_queue_push(Agent *a, const char *text);
+bool agent_queue_try_push_single(Agent *a, const char *text);
 guint agent_queue_len(Agent *a);
 char *agent_queue_peek_first(Agent *a);
 char *agent_queue_pop_first(Agent *a);

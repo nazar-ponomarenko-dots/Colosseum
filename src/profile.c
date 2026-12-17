@@ -23,7 +23,9 @@ static const BuiltinPackDef builtin_packs[] = {
     {"vision", "Direct visual image inspection (&look)", PACK_VISION},
     {"subagents", "Multi-agent delegation & critique (&sub, &submsg, &subfree, &report)",
      PACK_SUBAGENTS},
-    {"skills", "Reusable skills, log digestion & compaction handover (&skill, &digest, &handover)",
+    {"skills",
+     "Reusable skills, self-authoring commands, log digestion & compaction handover (&skill, "
+     "&skill_save, &pack_save, &persona_save, &digest, &handover)",
      PACK_SKILLS},
     {"mcp", "Model Context Protocol servers (&mcp list, tools, call, resources, prompts)",
      PACK_MCP},
@@ -130,6 +132,26 @@ static const BuiltinCmd builtins[] = {
      CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, true},
     {"skill", "&skill <name>", "Load a matching skill listed in §env (once per epoch).",
      CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, false},
+    {"skill_save", "&skill_save <name> [scope=global|workspace]",
+     "Body: full SKILL.md (YAML frontmatter name:/description: + Markdown). Save or update a "
+     "skill for yourself; load it immediately with &skill <name>. Load colosseum-authoring first.",
+     CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, true},
+    {"skill_delete", "&skill_delete <name> [scope=global|workspace]",
+     "Delete an installed global or workspace skill.",
+     CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, false},
+    {"pack_save",
+     "&pack_save <name> [scope=global|workspace] [format=ini|lua] [enable=true|false]",
+     "Body: complete non-persona pack manifest (.ini or .lua). Validates and installs the pack; "
+     "when enabled it becomes live immediately. Load colosseum-authoring first.",
+     CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, true},
+    {"pack_enable", "&pack_enable <name> [off]",
+     "Enable (or disable with off) an installed custom pack in the live profile. Personas and "
+     "built-in packs are user-controlled and rejected.",
+     CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, false},
+    {"persona_save", "&persona_save <name> [scope=global|workspace] [format=ini|lua]",
+     "Body: complete persona manifest (.ini or .lua with persona=true). Validates and saves ONLY; "
+     "personas are never activated live by the agent. Load colosseum-authoring first.",
+     CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, true},
     {"handover", "&handover", "Compact handover summary when requested by §compact.",
      CMD_GROUP_ACTION, PACK_SKILLS, "skills", false, true},
     {"mcp",
@@ -2285,7 +2307,8 @@ static char *sanitize_pack_filename(const char *raw_name, bool *is_lua_out) {
 
 static bool install_content_internal(ProtocolProfile *p, const char *filename, const char *content,
                                      const char *workspace_root_or_null, bool force_persona,
-                                     char **installed_name_out, char *err, size_t err_size) {
+                                     bool reject_persona, char **installed_name_out, char *err,
+                                     size_t err_size) {
     if (!content || !*content) {
         if (err && err_size) {
             snprintf(err, err_size, "%s content is empty", force_persona ? "persona" : "pack");
@@ -2344,6 +2367,14 @@ static bool install_content_internal(ProtocolProfile *p, const char *filename, c
     if (!valid || !pack_name) {
         if (err && err_size && !*err) {
             snprintf(err, err_size, "addon validation failed");
+        }
+        return false;
+    }
+    if (reject_persona && actually_persona) {
+        if (err && err_size) {
+            snprintf(err, err_size,
+                     "manifest defines a persona (persona = true); save personas with "
+                     "persona_save instead (personas are never activated live)");
         }
         return false;
     }
@@ -2417,14 +2448,21 @@ static bool install_content_internal(ProtocolProfile *p, const char *filename, c
 bool profile_install_pack_content(ProtocolProfile *p, const char *filename, const char *content,
                                   const char *workspace_root_or_null, char **installed_name_out,
                                   char *err, size_t err_size) {
-    return install_content_internal(p, filename, content, workspace_root_or_null, false,
+    return install_content_internal(p, filename, content, workspace_root_or_null, false, false,
+                                    installed_name_out, err, err_size);
+}
+
+bool profile_install_pack_only_content(ProtocolProfile *p, const char *filename, const char *content,
+                                       const char *workspace_root_or_null,
+                                       char **installed_name_out, char *err, size_t err_size) {
+    return install_content_internal(p, filename, content, workspace_root_or_null, false, true,
                                     installed_name_out, err, err_size);
 }
 
 bool profile_install_persona_content(ProtocolProfile *p, const char *filename, const char *content,
                                      const char *workspace_root_or_null, char **installed_name_out,
                                      char *err, size_t err_size) {
-    return install_content_internal(p, filename, content, workspace_root_or_null, true,
+    return install_content_internal(p, filename, content, workspace_root_or_null, true, false,
                                     installed_name_out, err, err_size);
 }
 
@@ -2476,7 +2514,7 @@ static bool install_addon_internal(ProtocolProfile *p, const char *source_path_o
         const char *slash = strrchr(src, '/');
         const char *fname = (slash && slash[1]) ? slash + 1 : "addon.lua";
         return install_content_internal(p, fname, buf->str, workspace_root_or_null, force_persona,
-                                        installed_name_out, err, err_size);
+                                        false, installed_name_out, err, err_size);
     }
 
     // Local folder addon (must contain pack.lua/pack.ini/persona.lua/persona.ini)
@@ -2531,7 +2569,7 @@ static bool install_addon_internal(ProtocolProfile *p, const char *source_path_o
         }
         return false;
     }
-    return install_content_internal(p, src, content, workspace_root_or_null, force_persona,
+    return install_content_internal(p, src, content, workspace_root_or_null, force_persona, false,
                                     installed_name_out, err, err_size);
 }
 

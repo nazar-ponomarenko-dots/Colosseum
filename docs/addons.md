@@ -24,7 +24,7 @@ An **addon** is one file (or folder) that adds commands (`&name ...`) the model 
 | Packs (`.ini` / `.lua` / folder) | `<config>/packs/` | `<workspace>/.colosseum/packs/` |
 | Personas (`.ini` / `.lua` / folder) | `<config>/personas/` | `<workspace>/.colosseum/personas/` |
 | Themes (`.json` / `.ini`) | `<config>/themes/` | `<workspace>/.colosseum/themes/` |
-| Skills (`.md`) | — (ship them inside an addon, see §6) | `<workspace>/.colosseum/skills/` |
+| Skills (`.md`) | `<config>/skills/` | `<workspace>/.colosseum/skills/` |
 | Settings (providers, mode, prompt) | `<config>/config.ini` | — |
 | Addon state (`colo.state_get/set`) | `<state>/pack-state/<addon>.json` | — |
 | Session history (SQLite) | `<state>/<hash>.sqlite3` | — |
@@ -50,6 +50,15 @@ colo pack remove weather
 You can also **drop `.lua`/`.ini` files directly into the Packs or Personas drop zones in Web UI → Packs & Personas Studio** (or drop them into the folders above and click *Reload Disk*). The built-in fullscreen **Lua / INI Editor** also includes a sandboxed **AI Pack Builder** that writes and validates packs and personas with your active provider/model.
 
 To try an addon without installing it: `colo --pack-file ./weather.lua --print-prompt` (prints the prompt the model would get) or `colo --pack-dir ./my-packs`.
+
+### Agent self-authoring (live)
+
+The agent itself can write and activate addons through built-in commands in the `skills` pack (documented in the built-in **`colosseum-authoring`** skill, loadable anytime with `&skill colosseum-authoring`):
+
+- `&skill_save <name> [scope=global|workspace]` — save/update a `SKILL.md` skill for immediate `&skill <name>` loading.
+- `&pack_save <name> [scope=global|workspace] [format=ini|lua] [enable=true|false]` — validate via a scratch profile, install a **non-persona** pack manifest, and refresh the system prompt.
+- `&pack_enable <name> [off]` — toggle an installed custom pack **live** (built-in packs are user-controlled and rejected).
+- `&persona_save <name> [scope=global|workspace] [format=ini|lua]` — validate and save a persona manifest **only**. Personas are never activated live by the agent; the user must explicitly select them via `/mode <name>` or WebUI → Packs & Personas Studio → Personas. `&pack_enable` refuses persona packs.
 
 ---
 

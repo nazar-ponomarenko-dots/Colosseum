@@ -177,6 +177,314 @@ static const char *const BUILTIN_DESIGN_REVIEW_SKILL =
     "  followed by metrics, criterion comparisons, and up to 10 prioritized defects (with place + "
     "fix), then `&end`.\n";
 
+static const char *const BUILTIN_COLOSSEUM_AUTHORING_PART1 =
+    "---\n"
+    "name: colosseum-authoring\n"
+    "description: Author Colosseum skills, packs, and personas (SKILL.md, INI/Lua manifests, "
+    "validation, scope, live activation rules)\n"
+    "---\n"
+    "\n"
+    "# Colosseum Authoring Skill\n"
+    "\n"
+    "Use this guide whenever you need to create, update, or teach yourself a new capability: a "
+    "**skill**, a **pack** (custom `&commands`, instructions, bundled skills), or a **persona** "
+    "(identity, system prompt, pack overrides).\n"
+    "\n"
+    "## Quick rules\n"
+    "\n"
+    "- **Skills** (`&skill_save`, `&skill_delete`) are saved to the global or workspace skills "
+    "directory and become loadable immediately with `&skill <name>`.\n"
+    "- **Packs** (`&pack_save`, `&pack_enable`) are validated in a scratch profile, installed to "
+    "`packs/`, and can be activated or deactivated **live** in the current agent profile. Custom "
+    "commands appear in the system prompt and protocol immediately after activation.\n"
+    "- **Personas** (`&persona_save`) are validated and saved to `personas/` **only**. NEVER "
+    "activate a persona on the fly from an agent command. Personas remain inactive until the "
+    "user explicitly selects them (`/mode <name>`, `--mode <name>`, or WebUI -> Packs & "
+    "Personas Studio -> Personas). `&pack_enable` rejects persona packs.\n"
+    "- **Scope:** `scope=global` (default) writes to `<config>/colosseum/{skills,packs,personas}/` "
+    "and works in every workspace. `scope=workspace` writes to "
+    "`<workspace>/.colosseum/{skills,packs,personas}/` (project-local only).\n"
+    "- **Names:** use lowercase slugs starting with an alphanumeric character, only "
+    "`[a-zA-Z0-9_-]` (skill names also allow `.`), max 48 chars for packs/personas (64 for "
+    "skills). Put the same name in the manifest `name` field and in the command header. Do not "
+    "reuse built-in mode names (`agent-coding`, `chat`, `custom`, `coding`, `default`).\n"
+    "- **Language:** write manifests, instructions, prompts, comments, and SKILL.md guides in "
+    "English. Reply to the user in the user's language.\n"
+    "\n"
+    "## Self-authoring commands\n"
+    "\n"
+    "Header tokens are `key=value`; the body is everything after the header line until the next "
+    "`&command` or `&end`.\n"
+    "\n"
+    "| Command | Header | Body | Result |\n"
+    "| --- | --- | --- | --- |\n"
+    "| `skill_save` | `&skill_save <name> [scope=global|workspace]` | Full `SKILL.md` with YAML "
+    "frontmatter | Creates/updates the skill; load it immediately with `&skill <name>` |\n"
+    "| `skill_delete` | `&skill_delete <name> [scope=global|workspace]` | none | Deletes an "
+    "installed global/workspace skill |\n"
+    "| `pack_save` | `&pack_save <name> [scope=global|workspace] [format=ini|lua] "
+    "[enable=true|false]` | Complete non-persona pack manifest (`.ini` or `.lua`) | Validates "
+    "and installs the pack; refreshes the live prompt |\n"
+    "| `pack_enable` | `&pack_enable <name> [off]` | none | Enables (or disables with `off`) an "
+    "installed custom pack live in the current profile |\n"
+    "| `persona_save` | `&persona_save <name> [scope=global|workspace] [format=ini|lua]` | "
+    "Complete persona manifest (`persona = true`) | Validates and saves ONLY; never activates |\n"
+    "\n"
+    "Examples (two-space indentation is intentional; do not send this guide back as a message):\n"
+    "\n"
+    "  &skill_save release-checklist scope=global\n"
+    "  ---\n"
+    "  name: release-checklist\n"
+    "  description: Steps to verify before tagging and publishing a release\n"
+    "  ---\n"
+    "\n"
+    "  # Release Checklist\n"
+    "\n"
+    "  1. Run the full test suite.\n"
+    "  2. Update CHANGELOG.md and CMakeLists.txt version.\n"
+    "  3. Commit, tag, and push.\n"
+    "  &end\n"
+    "\n"
+    "  &pack_save release-tools format=ini enable=true\n"
+    "  [pack]\n"
+    "  name = release-tools\n"
+    "  description = Release helper commands\n"
+    "  enabled = true\n"
+    "  instructions = Use &changelog_note to record a release summary.\n"
+    "\n"
+    "  [command.changelog_note]\n"
+    "  signature = &changelog_note <version>\n"
+    "  description = Record a release note in the session log.\n"
+    "  header = true\n"
+    "  body = true\n"
+    "  handler = event\n"
+    "  reply = Release note recorded.\n"
+    "  &end\n"
+    "\n"
+    "  &persona_save docs-writer format=lua\n"
+    "  return {\n"
+    "    name = 'docs-writer',\n"
+    "    persona = true,\n"
+    "    description = 'Technical documentation writer',\n"
+    "    agent_name = 'Scribe',\n"
+    "    role = 'a careful technical writer',\n"
+    "    system_prompt = 'You are Scribe. Write concise, accurate documentation.',\n"
+    "    enable_packs = { 'fs', 'skills' },\n"
+    "  }\n"
+    "  &end\n"
+    "\n";
+
+static const char *const BUILTIN_COLOSSEUM_AUTHORING_PART2 =
+    "## 1. Skills (Markdown `SKILL.md`)\n"
+    "\n"
+    "Format (unified Claude / Agent Skills Markdown):\n"
+    "\n"
+    "  ---\n"
+    "  name: my-skill\n"
+    "  description: One-line summary of when the agent should load this skill\n"
+    "  ---\n"
+    "\n"
+    "  # My Skill\n"
+    "\n"
+    "  Detailed instructions, checklists, commands, and examples.\n"
+    "\n"
+    "- `name:` is the slug used with `&skill <name>`; it must match the header name you pass to "
+    "`&skill_save`.\n"
+    "- `description:` is shown in the env skill list so the model knows when to load it. Keep it "
+    "single-line unless using YAML `>` / `|`.\n"
+    "- Skills cost zero prompt tokens until loaded. Put long rubrics, runbooks, style guides, and "
+    "domain policies here instead of bloating the base prompt.\n"
+    "- Precedence when names collide: workspace > global > addon-bundled > built-in. A workspace "
+    "override only applies when workspace file access (`fs`) is enabled.\n"
+    "- `skill_save` writes a flat `<slug>.md` (or updates an existing `<slug>/SKILL.md` folder). "
+    "For companion files in a skill folder, use the filesystem tools to create "
+    "`.colosseum/skills/<slug>/SKILL.md` and sibling files.\n"
+    "- Built-in `colosseum-authoring` (this guide) is always listed and loadable anywhere with "
+    "`&skill colosseum-authoring`; `design-review` is the other built-in skill.\n"
+    "\n"
+    "## 2. Packs (INI or Lua)\n"
+    "\n"
+    "A pack is one file that adds `&commands`, optional `instructions` injected into the system "
+    "prompt while enabled, and optional bundled skills. Packs must NOT set `persona = true`; "
+    "`&pack_save` rejects persona manifests.\n"
+    "\n"
+    "### INI pack reference\n"
+    "\n"
+    "  [pack]\n"
+    "  name = weather\n"
+    "  description = Weather lookup\n"
+    "  enabled = true\n"
+    "  instructions = Use &weather before answering weather questions.\n"
+    "\n"
+    "  [command.weather]\n"
+    "  signature = &weather <city>\n"
+    "  description = Current weather for a city.\n"
+    "  header = true\n"
+    "  body = false\n"
+    "  timeout = 20\n"
+    "  exec = curl -s \"wttr.in/$COLO_ARG?format=3\"\n"
+    "\n"
+    "  [command.note]\n"
+    "  signature = &note <topic>\n"
+    "  description = Record a note in the session log.\n"
+    "  header = true\n"
+    "  body = true\n"
+    "  handler = event\n"
+    "  reply = Note recorded.\n"
+    "\n"
+    "  [skill.quick-triage]\n"
+    "  body = |\n"
+    "    ---\n"
+    "    name: quick-triage\n"
+    "    description: Triage checklist bundled with this pack\n"
+    "    ---\n"
+    "\n"
+    "    # Quick Triage\n"
+    "    1. Reproduce the issue.\n"
+    "    2. Collect the error and the exact file/line.\n"
+    "\n"
+    "`[pack]` keys: `name`, `description`, `instructions`, `enabled`.\n"
+    "`[command.<name>]` keys:\n"
+    "- `signature`, `description` (required; shown in the prompt).\n"
+    "- `header` (default true), `body` (default false).\n"
+    "- `timeout` seconds (1..600, default 30).\n"
+    "- One handler: `exec = <shell>`, `webhook = <https URL>`, `lua = <inline code>`, "
+    "`lua_file = <absolute path>`, `handler = event` with optional `reply = <text>`, or "
+    "`handler = external`.\n"
+    "- `enabled = false` hides just that command.\n"
+    "\n"
+    "`exec` handlers run via the active shell with cwd = workspace; body is sent on stdin; "
+    "`$COLO_ARG`, `$COLO_CMD`, `$COLO_PACK`, `$COLO_ROOT` are available. Always quote "
+    "\"$COLO_ARG\". Provider API keys are scrubbed from the environment.\n"
+    "\n";
+
+static const char *const BUILTIN_COLOSSEUM_AUTHORING_PART3 =
+    "### Lua pack reference\n"
+    "\n"
+    "  return {\n"
+    "    name = 'weather',\n"
+    "    description = 'Weather lookup',\n"
+    "    enabled = true,\n"
+    "    instructions = 'Use &weather before answering weather questions.',\n"
+    "    commands = {\n"
+    "      weather = {\n"
+    "        signature = '&weather <city>',\n"
+    "        description = 'Current weather for a city.',\n"
+    "        header = true, body = false, timeout = 20,\n"
+    "        run = function(ctx)\n"
+    "          if ctx.arg == '' then return colo.err('missing <city>') end\n"
+    "          local r = colo.http('GET', 'https://wttr.in/' .. ctx.arg .. '?format=3')\n"
+    "          if not r.ok then return colo.err(r.error or ('HTTP ' .. r.status)) end\n"
+    "          return colo.ok(r.body)\n"
+    "        end,\n"
+    "      },\n"
+    "    },\n"
+    "    skills = {\n"
+    "      [[\n"
+    "  ---\n"
+    "  name: weather-tips\n"
+    "  description: Tips for summarizing weather output\n"
+    "  ---\n"
+    "  # Weather Tips\n"
+    "  Always include units and the source URL.\n"
+    "  ]],\n"
+    "    },\n"
+    "  }\n"
+    "\n"
+    "- `ctx` fields: `ctx.command`, `ctx.pack`, `ctx.arg`, `ctx.body`, `ctx.root`.\n"
+    "- Return `colo.ok(text)`, `colo.err(text)`, a plain string (success), "
+    "`{ ok = true, output = '...', images = { ... } }`, or `nil` (empty success).\n"
+    "- `colo` helpers: `http(method, url, body, headers)`, `json_encode/decode`, `read`, `write`, "
+    "`exists`, `list_dir`, `exec(cmd)`, `env(name)`, `state_get/set(key, value)`, "
+    "`attach_image(path_or_url, detail)`, `attach_image_bytes(bytes, mime, detail)`.\n"
+    "- Never hardcode secrets or API keys in addon files; read them with `colo.env(name)`.\n"
+    "- Do not reuse a built-in pack name (`core`, `fs`, `exec`, `web`, `vision`, `subagents`, "
+    "`skills`, `mcp`) or a built-in command name (`read`, `bash`, `say`, etc.).\n"
+    "\n";
+
+static const char *const BUILTIN_COLOSSEUM_AUTHORING_PART4 =
+    "## 3. Personas (saved only, never live-activated)\n"
+    "\n"
+    "A persona sets identity, system prompt, pack overrides, optional bundled skills, and optional "
+    "autonomous wake/watch behavior. Personas live in `personas/` and must set `persona = true` "
+    "(Lua) or use `[persona]` / `persona = true` (INI).\n"
+    "\n"
+    "  return {\n"
+    "    name = 'security-auditor',\n"
+    "    persona = true,\n"
+    "    description = 'Read-only security reviewer',\n"
+    "    agent_name = 'Sentinel',\n"
+    "    role = 'an application security auditor',\n"
+    "    system_prompt = 'You are Sentinel. Report findings with file:line citations.',\n"
+    "    replace_prompt = false,\n"
+    "    enable_packs = { 'fs', 'skills' },\n"
+    "    disable_packs = { 'exec', 'web' },\n"
+    "    enable = { 'say', 'final' },\n"
+    "    disable = { 'rm', 'mv' },\n"
+    "    scratch = false,\n"
+    "    wake_interval = 900,\n"
+    "    wake_prompt = 'Periodic check: review pending changes.',\n"
+    "    skills = {\n"
+    "      [[\n"
+    "  ---\n"
+    "  name: owasp-audit\n"
+    "  description: OWASP Top 10 review checklist\n"
+    "  ---\n"
+    "  # OWASP Audit\n"
+    "  1. Injection and input validation.\n"
+    "  2. Authentication and access control.\n"
+    "  3. Secret handling and error leakage.\n"
+    "  ]],\n"
+    "    },\n"
+    "  }\n"
+    "\n"
+    "- Persona keys: `agent_name`, `role`, `system_prompt`, `replace_prompt`, `enable_packs`, "
+    "`disable_packs` (force built-in or custom packs ON/OFF; unlisted packs remain toggleable), "
+    "`enable`/`disable` (command-level force), `scratch`, `wake_interval`, `wake_prompt`, "
+    "`watch_interval` + Lua `watch(ctx)` (zero-token watcher; return a string to wake the agent "
+    "or `nil` to stay silent), and `skills`.\n"
+    "- `&persona_save` validates and stores the manifest, leaves the persona disabled, keeps your "
+    "current `active_mode` unchanged, and reports the exact user-only activation instructions. "
+    "Never claim a persona is active after saving it.\n"
+    "- When the user asks you to create a persona, save it and tell them how to activate it "
+    "explicitly (`/mode <name>` or WebUI -> Packs & Personas Studio -> Personas).\n"
+    "\n";
+
+static const char *const BUILTIN_COLOSSEUM_AUTHORING_PART5 =
+    "## 4. Validation, updates, and troubleshooting\n"
+    "\n"
+    "- `pack_save` and `persona_save` validate in a temporary scratch profile before writing "
+    "anything permanently. If validation fails, read the error, fix the manifest, and retry.\n"
+    "- Saving an existing name overwrites/updates that addon or skill in the chosen scope. If you "
+    "change an addon from pack to persona or vice versa, save it with the matching command so it "
+    "lands in the correct directory.\n"
+    "- Format is auto-detected from the body when `format=` is omitted: a leading `[` means INI; "
+    "`return { ... }` means Lua. Passing `format=ini` or `format=lua` explicitly is recommended.\n"
+    "- `&pack_enable <name>` toggles only custom non-persona packs in the live profile. Built-in "
+    "packs and personas are user-controlled; do not try to toggle them from agent commands.\n"
+    "- After saving a pack, its commands appear in the system prompt if the pack is enabled. If "
+    "you need the command immediately, use `&pack_enable <name>` or pass `enable=true`.\n"
+    "- After saving a skill, load it immediately with `&skill <name>` to verify the content and "
+    "that it is discoverable.\n"
+    "\n"
+    "## 5. Checklist before saving\n"
+    "\n"
+    "1. Correct artifact type: skill for instructions, pack for commands/instructions, persona "
+    "for identity/prompt/pack overrides.\n"
+    "2. Name is a valid lowercase slug and matches the manifest `name` and header name.\n"
+    "3. Skill has YAML frontmatter with `name:` and a clear, specific `description:`.\n"
+    "4. Pack manifests do not set `persona = true`; persona manifests do.\n"
+    "5. Commands have valid slugs, clear signatures/descriptions, correct `header`/`body` flags, "
+    "and safe handlers (quote \"$COLO_ARG\"; use `colo.env` for secrets).\n"
+    "6. Manifest is in English and free of hardcoded secrets.\n"
+    "7. For personas, do not activate; report the user-only activation step.\n";
+
+static char *builtin_authoring_skill_text(void) {
+    return g_strconcat(BUILTIN_COLOSSEUM_AUTHORING_PART1, BUILTIN_COLOSSEUM_AUTHORING_PART2,
+                       BUILTIN_COLOSSEUM_AUTHORING_PART3, BUILTIN_COLOSSEUM_AUTHORING_PART4,
+                       BUILTIN_COLOSSEUM_AUTHORING_PART5, NULL);
+}
+
 static void read_cache_free(gpointer data) {
     ReadCacheEntry *e = data;
     g_free(e->sha256);
@@ -2827,9 +3135,44 @@ static char *do_fetch(ToolContext *tc, const char *arg, const char *body, const 
             return g_strdup_printf("fetch %s (HTTP %ld, untrusted)\n%s", url, status, extracted);
         }
     }
-    g_autofree char *short_text = g_strndup(text, 8000);
+    size_t text_len = strlen(text);
+    const size_t max_raw = 8000;
+    if (text_len > max_raw) {
+        // Cut cleanly at a UTF-8 character boundary and spill full content to temp for &read/&digest.
+        size_t cut = max_raw;
+        while (cut > 0 && (((unsigned char)text[cut]) & 0xC0) == 0x80) {
+            cut--;
+        }
+        g_autofree char *short_text = g_strndup(text, cut);
+        g_autofree char *spill_path = NULL;
+        g_autofree char *out_dir = g_build_filename(g_get_tmp_dir(), "colosseum-out", NULL);
+        if (g_mkdir_with_parents(out_dir, 0700) == 0) {
+            g_autofree char *spill_abs = g_strdup_printf(
+                "%s%cfetch-%d-%d.txt", out_dir, G_DIR_SEPARATOR, (int)getpid(), tc ? tc->step : 0);
+            if (g_file_set_contents(spill_abs, text, (gssize)text_len, NULL)) {
+                for (char *sp = spill_abs; *sp; sp++) {
+                    if (*sp == '\\') {
+                        *sp = '/';
+                    }
+                }
+                spill_path = g_steal_pointer(&spill_abs);
+            }
+        }
+        *kind = "out";
+        if (spill_path) {
+            return g_strdup_printf(
+                "fetch %s (HTTP %ld, untrusted)\n%s\n… [truncated: showing %zu of %zu bytes; full "
+                "text saved to %s — inspect with &read or &digest, or pass an extraction question "
+                "in &fetch body]",
+                url, status, short_text, cut, text_len, spill_path);
+        }
+        return g_strdup_printf(
+            "fetch %s (HTTP %ld, untrusted)\n%s\n… [truncated: showing %zu of %zu bytes; pass an "
+            "extraction question in &fetch body]",
+            url, status, short_text, cut, text_len);
+    }
     *kind = "out";
-    return g_strdup_printf("fetch %s (HTTP %ld, untrusted)\n%s", url, status, short_text);
+    return g_strdup_printf("fetch %s (HTTP %ld, untrusted)\n%s", url, status, text);
 }
 
 static char *url_decode_str(const char *s) {
@@ -3315,6 +3658,25 @@ GPtrArray *tools_collect_skills(const char *root_path, const ProtocolProfile *pr
         g_ptr_array_add(out, sk);
     }
 
+    // 5. Built-in colosseum-authoring skill — always available in any workspace/mode with &skill,
+    //    even when workspace FS access is disabled, unless overridden by a disk/addon skill.
+    if (!g_hash_table_contains(seen, "colosseum-authoring")) {
+        g_autofree char *authoring = builtin_authoring_skill_text();
+        g_autofree char *bi_name = NULL;
+        g_autofree char *bi_desc = NULL;
+        profile_parse_skill_markdown(authoring, &bi_name, &bi_desc);
+        SkillInfo *sk = g_new0(SkillInfo, 1);
+        sk->name = g_strdup((bi_name && *bi_name) ? bi_name : "colosseum-authoring");
+        sk->description = g_strdup(
+            (bi_desc && *bi_desc)
+                ? bi_desc
+                : "Author Colosseum skills, packs, and personas (SKILL.md, INI/Lua manifests)");
+        sk->source = g_strdup("builtin");
+        sk->path = g_strdup("");
+        sk->size_bytes = strlen(authoring);
+        g_ptr_array_add(out, sk);
+    }
+
     return out;
 }
 
@@ -3397,6 +3759,14 @@ static char *do_skill(ToolContext *tc, const ProtocolProfile *prof, const char *
             *kind = "out";
             return g_strdup_printf("skill design-review\n%s",
                                    body ? body : BUILTIN_DESIGN_REVIEW_SKILL);
+        } else if (g_str_equal(sk->source, "builtin") &&
+                   g_ascii_strcasecmp(sk->name, "colosseum-authoring") == 0) {
+            g_autofree char *authoring = builtin_authoring_skill_text();
+            const char *body = profile_parse_skill_markdown(authoring, NULL, NULL);
+            record_loaded_skill(tc, "colosseum-authoring");
+            *kind = "out";
+            return g_strdup_printf("skill colosseum-authoring\n%s",
+                                   body ? body : authoring);
         }
     }
 

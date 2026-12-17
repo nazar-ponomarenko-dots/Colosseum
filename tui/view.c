@@ -3406,10 +3406,10 @@ void view(UI *u, gint64 now) {
         }
         rect(c, dx, qy, width, 1, RAISED);
         rect(c, dx, qy, 1, 1, ACCENT);
-        const char *clr_lbl = " × clear ";
+        const char *clr_lbl = " × edit ";
         int cw = (int)strlen(clr_lbl);
         int cx = dx + width - cw;
-        g_autofree char *qmsg = g_strdup_printf("Queued (%u): %s", qlen, flat);
+        g_autofree char *qmsg = g_strdup_printf("Queued: %s", flat);
         int msg_w = MAX(8, cx - dx - 3);
         add_hit(u, dx + 2, qy, msg_w, HIT_QUEUE_POP, 0, NULL, true, false);
         label(c, dx + 2, qy, msg_w, ACCENT, false, qmsg);

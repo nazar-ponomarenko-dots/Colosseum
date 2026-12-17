@@ -23,7 +23,7 @@
 #endif
 
 #ifndef COLOSSEUM_VERSION
-#define COLOSSEUM_VERSION "1.6.6"
+#define COLOSSEUM_VERSION "1.6.7"
 #endif
 
 static int replay(Session *s, const char *path, Finish finish, bool verbose) {
@@ -1049,7 +1049,7 @@ int main(int argc, char **argv) {
     const char *packs_csv = NULL, *enable_packs_csv = NULL, *disable_packs_csv = NULL;
     const char *enable_csv = NULL, *disable_csv = NULL;
     const char *cli_url = NULL, *cli_key = NULL, *cli_model = NULL, *cli_effort = NULL;
-    const char *cli_api = NULL;
+    const char *cli_api = NULL, *cli_user_agent = NULL, *cli_context_window = NULL;
     const char *cli_model_explore = NULL, *cli_model_work = NULL;
     const char *cli_model_review = NULL, *cli_model_title = NULL;
     const char *cli_gladius_bin = NULL, *cli_gladius_account = NULL;
@@ -1259,6 +1259,8 @@ int main(int argc, char **argv) {
         OPT_BASE_URL,
         OPT_API_KEY,
         OPT_API,
+        OPT_USER_AGENT,
+        OPT_CONTEXT_WINDOW,
         OPT_EFFORT,
         OPT_PROMPT,
         OPT_COMPACT_BETWEEN,
@@ -1310,6 +1312,8 @@ int main(int argc, char **argv) {
         {"base-url", 1, NULL, OPT_BASE_URL},
         {"api-key", 1, NULL, OPT_API_KEY},
         {"api", 1, NULL, OPT_API},
+        {"user-agent", 1, NULL, OPT_USER_AGENT},
+        {"context-window", 1, NULL, OPT_CONTEXT_WINDOW},
         {"effort", 1, NULL, OPT_EFFORT},
         {"prompt", 1, NULL, OPT_PROMPT},
         {"compact-between", 0, NULL, OPT_COMPACT_BETWEEN},
@@ -1375,6 +1379,12 @@ int main(int argc, char **argv) {
             break;
         case OPT_API:
             cli_api = optarg;
+            break;
+        case OPT_USER_AGENT:
+            cli_user_agent = optarg;
+            break;
+        case OPT_CONTEXT_WINDOW:
+            cli_context_window = optarg;
             break;
         case OPT_EFFORT:
             cli_effort = optarg;
@@ -1587,7 +1597,8 @@ int main(int argc, char **argv) {
                  "              [--mode|--persona agent-coding|chat|custom|<persona>]\n"
                  "              [--root DIR] [--memory] [--system-prompt TEXT|@FILE] [--replace-prompt]\n"
                  "              [--api openai|anthropic|google] [--base-url URL] [--api-key KEY]\n"
-                 "              [--model ID] [--effort off|low|medium|high]\n"
+                 "              [--model ID] [--effort off|low|medium|high] [--user-agent UA]\n"
+                 "              [--context-window auto|TOKENS]\n"
                  "              [--model-explore ID] [--model-work ID] [--model-review ID] [--model-title ID]\n"
                  "              [--wake-every 5m] [--wake-prompt TEXT]\n\n"
                  "Autonomous Daemon, Stdio & Headless CLI:\n"
@@ -1608,14 +1619,16 @@ int main(int argc, char **argv) {
                  "              [--name NAME] [--role ROLE] [--no-thoughts|--with-thoughts]\n"
                  "              [--no-status] [--no-say] [--no-ask] [--no-plan] [--no-todo] [--no-scratch]\n\n"
                  "Environment:\n"
-                 "  COLOSSEUM_SERVER_TOKEN / COLOSSEUM_ACCESS_KEY  Comma-separated access key(s)");
+                 "  COLOSSEUM_SERVER_TOKEN / COLOSSEUM_ACCESS_KEY  Comma-separated access key(s)\n"
+                 "  COLOSSEUM_USER_AGENT                           Default HTTP User-Agent for LLM requests");
 #else
             puts("Colosseum Harness (colo) " COLOSSEUM_VERSION "\n\n"
                  "TUI & Chat:\n"
                  "  colo [--mode agent-coding|chat|custom|<persona>] [--system-prompt TEXT|@FILE]\n"
                  "       [--root DIR] [--memory] [--no-motion] [--no-auto-title] [--version]\n"
                  "       [--api openai|anthropic|google] [--base-url URL] [--api-key KEY]\n"
-                 "       [--model ID] [--effort off|low|medium|high]\n"
+                 "       [--model ID] [--effort off|low|medium|high] [--user-agent UA]\n"
+                 "       [--context-window auto|TOKENS]\n"
                  "       [--model-explore ID] [--model-work ID] [--model-review ID] [--model-title ID]\n"
                  "  colo chat  [--system-prompt TEXT|@FILE]   (plain LLM chat, zero &-protocol)\n\n"
                  "Server, API & Autonomous Daemon:\n"
@@ -1749,6 +1762,26 @@ int main(int argc, char **argv) {
         fputs("Unknown effort. Expected: off, low, medium, or high.\n", stderr);
         config_free(cfg);
         return 2;
+    }
+    if (cli_user_agent) {
+        config_set_user_agent(cfg, cli_user_agent);
+        if (config_active_provider(cfg)) {
+            config_set_provider_user_agent(cfg, NULL, cli_user_agent);
+        }
+    }
+    if (cli_context_window) {
+        if (g_ascii_strcasecmp(cli_context_window, "auto") == 0 ||
+            g_str_equal(cli_context_window, "0")) {
+            config_set_context_window(cfg, 0);
+        } else {
+            int cw = atoi(cli_context_window);
+            if (cw < 4096 || cw > 4000000) {
+                fputs("Invalid --context-window. Expected 'auto' or 4096..4000000.\n", stderr);
+                config_free(cfg);
+                return 2;
+            }
+            config_set_context_window(cfg, cw);
+        }
     }
     if (thoughts_opt == THOUGHTS_REQUIRED) {
         cfg->thoughts_protocol = true;

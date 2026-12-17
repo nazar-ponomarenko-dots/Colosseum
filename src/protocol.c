@@ -362,7 +362,17 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
             g_ptr_array_remove_index(b->blocks, b->blocks->len - 1);
         }
     } else if (!current) {
-        diagnostic(b, "parse", 1, "empty message");
+        bool has_nonws = false;
+        for (size_t k = 0; k < size; k++) {
+            if (!g_ascii_isspace((guchar)raw[k])) {
+                has_nonws = true;
+                break;
+            }
+        }
+        diagnostic(b, "parse", 1,
+                   has_nonws ? "no &command block found (start with &command at column 0, or "
+                               "&final for a reply, ending with &end)"
+                             : "empty message");
         return b;
     }
     // In lenient mode, hoist &say before first action if placed after actions.

@@ -216,6 +216,11 @@ bool profile_install_pack_addon(ProtocolProfile *p, const char *source_path_or_u
 bool profile_install_pack_content(ProtocolProfile *p, const char *filename, const char *content,
                                   const char *workspace_root_or_null, char **installed_name_out,
                                   char *err, size_t err_size);
+// Install a pack manifest and reject persona manifests (agent self-authoring path). Forces
+// packs/ destination and never activates a persona.
+bool profile_install_pack_only_content(ProtocolProfile *p, const char *filename, const char *content,
+                                       const char *workspace_root_or_null,
+                                       char **installed_name_out, char *err, size_t err_size);
 // Install a persona directly from uploaded filename + file text content into personas/ dir.
 bool profile_install_persona_content(ProtocolProfile *p, const char *filename, const char *content,
                                      const char *workspace_root_or_null, char **installed_name_out,

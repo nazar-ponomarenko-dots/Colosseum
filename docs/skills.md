@@ -9,11 +9,11 @@ A **skill** is a markdown note the model can load on demand with `&skill <name>`
 | **Workspace skill** | `<workspace>/.colosseum/skills/<name>.md` or `<name>/SKILL.md` | Project-local skill. Available when workspace file access (`fs`) is enabled. |
 | **Global skill** | `<config>/colosseum/skills/<name>.md` or `<name>/SKILL.md` | Available across **every** workspace and in any mode where `&skill` is enabled (`%LOCALAPPDATA%\colosseum\skills` on Windows, `~/.config/colosseum/skills` on Linux/macOS). |
 | **Addon-bundled skill** | Inside a pack or persona: `skills = { ["name"] = "text" }` (Lua) or `[skill.name]` (INI) | Shipped with a persona/pack (persona skills only load while that persona is active). |
-| **Built-in** | `design-review` | Ships with Colosseum. |
+| **Built-in** | `design-review`, `colosseum-authoring` | Ship with Colosseum. `colosseum-authoring` is always listed/loadable with `&skill colosseum-authoring`. |
 
 **Precedence:** Workspace > Global > Addon > Built-in. A workspace skill overrides a global skill with the same name, and a global skill can override an addon or built-in skill.
 
-The `skills` pack must be enabled (it is by default) — it provides `&skill`, `&digest`, `&handover`.
+The `skills` pack must be enabled (it is by default) — it provides `&skill`, `&skill_save`, `&skill_delete`, `&pack_save`, `&pack_enable`, `&persona_save`, `&digest`, `&handover`.
 
 ## One unified format everywhere (Claude `SKILL.md` protocol)
 
@@ -60,6 +60,24 @@ description: Create distinctive, production-grade frontend interfaces with high 
    It receives the complete Markdown guide as the tool result.
 
 Ask it directly: *"Use the frontend-design skill to redesign the landing page."*
+
+## Agent self-authoring (skills, packs & personas)
+
+The agent can author and update its own capabilities through `&` commands (in the `skills` pack) without restarting:
+
+| Command | What it does |
+| --- | --- |
+| `&skill_save <name> [scope=global\|workspace]` | Body: full `SKILL.md` with YAML frontmatter. Saves/updates the skill; it is loadable immediately with `&skill <name>`. |
+| `&skill_delete <name> [scope=global\|workspace]` | Deletes an installed global/workspace skill. |
+| `&pack_save <name> [scope=global\|workspace] [format=ini\|lua] [enable=true\|false]` | Body: complete non-persona pack manifest. Validates in a scratch profile, installs it, and refreshes the live prompt. |
+| `&pack_enable <name> [off]` | Enables or disables an installed custom pack **live** in the current agent profile. Built-in packs and personas are rejected. |
+| `&persona_save <name> [scope=global\|workspace] [format=ini\|lua]` | Body: complete persona manifest (`persona = true`). Validates and saves **only** — never activates it. |
+
+**Rules:**
+- Skills saved by the agent default to `scope=global` (available in every workspace and any mode where `&skill` is enabled). `scope=workspace` writes to `<workspace>/.colosseum/skills/`.
+- Packs saved by the agent can be activated live with `enable=true` or `&pack_enable <name>`; their custom commands appear in the prompt and protocol immediately.
+- Personas are **never** activated live by the agent. Activation is always a separate, explicit user action via `/mode <name>`, `colo --mode <name>`, or WebUI → Packs & Personas Studio → Personas. `&pack_enable` refuses persona packs.
+- The built-in **`colosseum-authoring`** skill is the detailed authoring guide (SKILL.md format, INI/Lua pack schemas, persona manifests, validation, scope, and safety rules). It is always listed and loadable with `&skill colosseum-authoring`, and the system prompt directs the agent to load it before writing skills, packs, or personas.
 
 ## Addon-bundled skills (same Claude format)
 

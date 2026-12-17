@@ -319,11 +319,19 @@ char *prompt_build(const ProtocolProfile *p) {
         if (has_fs) {
             g_string_append(
                 out,
+                "- **Prefer built-in FS tools over `&bash`:** Use `&read`, `&grep`, `&find`, "
+                "`&edit`, and `&write` for reading, searching, listing, and editing files instead "
+                "of spawning `&bash` with `cat`, `sed`, `grep`, `find`, or `ls` (faster, portable "
+                "across Windows/Unix, and keeps output compact). Remember `&grep` puts options on "
+                "the header line (`&grep <path> mode=files`) and the pattern on the next line.\n"
                 "- **Read once; do not loop:** Read pre-existing files with `&read` before editing "
                 "or overwriting. Files you already read, wrote, or edited in this session stay "
                 "tracked automatically — do NOT re-read them just to avoid `§err stale` unless "
                 "they were modified by shell, you are unsure of exact lines, or you hit `§err "
                 "stale`. Narrow large files (>300 lines) with `&grep mode=files` and line ranges.\n"
+                "- **Move from investigation to execution:** Once you have read the relevant code "
+                "and identified the root cause, transition promptly to making edits instead of "
+                "running redundant searches or re-inspecting already-understood files.\n"
                 "- **Paths:** Relative to `cwd` (preferred for project files) or absolute paths (`~/` expanded).\n"
                 "- **Code style & comments:** Match surrounding conventions and comment density; "
                 "add comments sparingly, only for non-obvious behavior.\n");
@@ -346,6 +354,14 @@ char *prompt_build(const ProtocolProfile *p) {
         g_string_append(out, "# Skills, subagents & vision\n");
         if (has_skills) {
             g_string_append(out, "- Load a matching skill from `§env` with `&skill <name>` first.\n");
+            if (profile_has_command(p, "skill_save")) {
+                g_string_append(
+                    out,
+                    "- **Self-authoring:** To create or update your own skills, packs, or personas, "
+                    "load `&skill colosseum-authoring` first (documents `&skill_save`, "
+                    "`&pack_save`, `&pack_enable`, `&persona_save`). Packs can be activated live; "
+                    "personas are saved only and must be activated by the user (`/mode`).\n");
+            }
         }
         if (has_sub) {
             g_string_append(

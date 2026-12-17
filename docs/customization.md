@@ -90,7 +90,7 @@ In **`custom`** mode (or via CLI flags / `.ini` profile files), you control ever
 - `web` — `&web`, `&fetch`
 - `vision` — `&look`
 - `subagents` — `&sub`, `&submsg`, `&subfree`, `&report`
-- `skills` — `&skill`, `&digest`, `&handover`
+- `skills` — `&skill`, `&skill_save`, `&skill_delete`, `&pack_save`, `&pack_enable`, `&persona_save`, `&digest`, `&handover`
 - `mcp` — `&mcp`
 
 ### Mixing Individual Commands (Example: Timers Without Shell Access)

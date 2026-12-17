@@ -25,6 +25,7 @@ typedef struct {
     char *gladius_bin;
     char *gladius_account;
     bool gladius_auto_start;
+    char *user_agent;         // optional per-provider HTTP User-Agent override
     GPtrArray *recent_models; // char*
 } ProviderConfig;
 
@@ -40,9 +41,11 @@ typedef struct ColoConfig {
     char *gladius_bin;
     char *gladius_account;
     bool gladius_auto_start;
+    char *user_agent;         // optional global HTTP User-Agent (overridden by provider user_agent)
     char *effort; // "off", "low", "medium", "high"
     int max_tokens;
-    int context_window;
+    int context_window;       // 0 = auto-detect per model; >0 = manual override when context_window_manual
+    bool context_window_manual;
     bool show_thoughts;
     bool thoughts_protocol;
     bool use_primer;
@@ -89,6 +92,10 @@ bool config_set_slot_model(ColoConfig *cfg, ModelSlot slot, const char *model, c
 bool config_consume_oneshot_prepared(ColoConfig *cfg, const char *claimed_session_id);
 void config_set_gladius_bin(ColoConfig *cfg, const char *bin);
 void config_set_gladius_account(ColoConfig *cfg, const char *account);
+void config_set_user_agent(ColoConfig *cfg, const char *ua);
+void config_set_provider_user_agent(ColoConfig *cfg, const char *provider_id, const char *ua);
+const char *config_effective_user_agent(const ColoConfig *cfg);
+void config_set_context_window(ColoConfig *cfg, int context_window);
 bool config_set_effort(ColoConfig *cfg, const char *effort);
 void config_set_disabled_packs(ColoConfig *cfg, const char *csv);
 bool config_is_pack_disabled(const ColoConfig *cfg, const char *pack_name);

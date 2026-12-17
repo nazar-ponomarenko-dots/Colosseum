@@ -73,6 +73,7 @@ static void provider_free(gpointer data) {
     g_free(p->model_title);
     g_free(p->gladius_bin);
     g_free(p->gladius_account);
+    g_free(p->user_agent);
     if (p->recent_models) {
         g_ptr_array_unref(p->recent_models);
     }
@@ -262,6 +263,7 @@ ProviderConfig *config_upsert_provider(ColoConfig *cfg, const char *id, const ch
         p->model_title = g_strdup("");
         p->gladius_bin = g_strdup("");
         p->gladius_account = g_strdup("");
+        p->user_agent = g_strdup("");
         p->recent_models = g_ptr_array_new_with_free_func(g_free);
         g_ptr_array_add(cfg->providers, p);
     } else if (!p->kind || !*p->kind) {
@@ -378,9 +380,11 @@ ColoConfig *config_load(void) {
     cfg->gladius_bin = g_strdup("");
     cfg->gladius_account = g_strdup("");
     cfg->gladius_auto_start = false;
+    cfg->user_agent = g_strdup("");
     cfg->effort = g_strdup("low");
     cfg->max_tokens = 32768;
-    cfg->context_window = 128000;
+    cfg->context_window = 0;
+    cfg->context_window_manual = false;
     cfg->show_thoughts = false;
     cfg->thoughts_protocol = false;
     cfg->use_primer = true;
@@ -472,6 +476,11 @@ ColoConfig *config_load(void) {
                     g_free(p->model_title);
                     p->model_title = g_strstrip(g_strdup(mt));
                 }
+                g_autofree char *pua = g_key_file_get_string(kf, *g, "user_agent", NULL);
+                if (pua && *pua) {
+                    g_free(p->user_agent);
+                    p->user_agent = g_strstrip(g_strdup(pua));
+                }
                 load_recent_csv(p->recent_models, recent);
             }
         }
@@ -519,13 +528,39 @@ ColoConfig *config_load(void) {
             cfg->max_tokens = mt;
         }
         g_clear_error(&err);
+        g_autofree char *gua = g_key_file_get_string(kf, sec, "user_agent", NULL);
+        if (!gua) {
+            gua = g_key_file_get_string(kf, "provider", "user_agent", NULL);
+        }
+        if (gua && *gua) {
+            g_free(cfg->user_agent);
+            cfg->user_agent = g_strstrip(g_strdup(gua));
+        }
+        bool has_cwm = g_key_file_has_key(kf, sec, "context_window_manual", NULL);
+        bool cwm = false;
+        if (has_cwm) {
+            cwm = g_key_file_get_boolean(kf, sec, "context_window_manual", &err);
+            g_clear_error(&err);
+        }
         int cw = g_key_file_get_integer(kf, sec, "context_window", &err);
         if (err) {
             g_clear_error(&err);
             cw = g_key_file_get_integer(kf, "provider", "context_window", &err);
         }
-        if (!err && cw >= 8192 && cw <= 2000000) {
-            cfg->context_window = cw;
+        if (!err) {
+            if (cw == 0) {
+                cfg->context_window = 0;
+                cfg->context_window_manual = false;
+            } else if (cw >= 4096 && cw <= 4000000) {
+                // Migrate legacy auto-written 128000 default to Auto when context_window_manual is absent.
+                if (!has_cwm && cw == 128000) {
+                    cfg->context_window = 0;
+                    cfg->context_window_manual = false;
+                } else {
+                    cfg->context_window = cw;
+                    cfg->context_window_manual = has_cwm ? cwm : true;
+                }
+            }
         }
         g_clear_error(&err);
         bool st = g_key_file_get_boolean(kf, "ui", "show_thoughts", &err);
@@ -697,7 +732,12 @@ bool config_save(const ColoConfig *cfg, GError **err) {
                           cfg->active_provider ? cfg->active_provider : "");
     g_key_file_set_string(kf, "general", "effort", cfg->effort ? cfg->effort : "low");
     g_key_file_set_integer(kf, "general", "max_tokens", cfg->max_tokens);
-    g_key_file_set_integer(kf, "general", "context_window", cfg->context_window);
+    g_key_file_set_integer(kf, "general", "context_window",
+                           cfg->context_window_manual ? cfg->context_window : 0);
+    g_key_file_set_boolean(kf, "general", "context_window_manual", cfg->context_window_manual);
+    if (cfg->user_agent && *cfg->user_agent) {
+        g_key_file_set_string(kf, "general", "user_agent", cfg->user_agent);
+    }
     g_key_file_set_boolean(kf, "ui", "show_thoughts", cfg->show_thoughts);
     g_key_file_set_boolean(kf, "ui", "auto_title", cfg->auto_title);
     g_key_file_set_boolean(kf, "protocol", "thoughts", cfg->thoughts_protocol);
@@ -748,6 +788,9 @@ bool config_save(const ColoConfig *cfg, GError **err) {
         }
         if (p->model_title && *p->model_title) {
             g_key_file_set_string(kf, grp, "model_title", p->model_title);
+        }
+        if (p->user_agent && *p->user_agent) {
+            g_key_file_set_string(kf, grp, "user_agent", p->user_agent);
         }
         if (p->kind && g_str_equal(p->kind, "gladius")) {
             g_key_file_set_boolean(kf, grp, "gladius_auto_start", p->gladius_auto_start);
@@ -816,6 +859,7 @@ void config_free(ColoConfig *cfg) {
     g_free(cfg->model_title);
     g_free(cfg->gladius_bin);
     g_free(cfg->gladius_account);
+    g_free(cfg->user_agent);
     g_free(cfg->effort);
     g_free(cfg->disabled_packs);
     g_free(cfg->agent_mode);
@@ -1097,6 +1141,75 @@ bool config_consume_oneshot_prepared(ColoConfig *cfg, const char *claimed_sessio
     }
     config_set_slot_model(cfg, MODEL_SLOT_MAIN, "frontier", NULL);
     return true;
+}
+
+static char *sanitize_user_agent(const char *ua) {
+    if (!ua) {
+        return g_strdup("");
+    }
+    char *s = g_strdup(ua);
+    for (char *p = s; *p; p++) {
+        if (*p == '\r' || *p == '\n') {
+            *p = ' ';
+        }
+    }
+    g_strstrip(s);
+    if (strlen(s) > 256) {
+        s[256] = '\0';
+        g_strstrip(s);
+    }
+    return s;
+}
+
+void config_set_user_agent(ColoConfig *cfg, const char *ua) {
+    if (!cfg) {
+        return;
+    }
+    g_free(cfg->user_agent);
+    cfg->user_agent = sanitize_user_agent(ua);
+}
+
+void config_set_provider_user_agent(ColoConfig *cfg, const char *provider_id, const char *ua) {
+    if (!cfg) {
+        return;
+    }
+    ProviderConfig *p = (provider_id && *provider_id) ? config_find_provider(cfg, provider_id)
+                                                      : config_active_provider(cfg);
+    if (!p) {
+        return;
+    }
+    g_free(p->user_agent);
+    p->user_agent = sanitize_user_agent(ua);
+}
+
+const char *config_effective_user_agent(const ColoConfig *cfg) {
+    if (cfg) {
+        ProviderConfig *p = config_active_provider((ColoConfig *)cfg);
+        if (p && p->user_agent && *p->user_agent) {
+            return p->user_agent;
+        }
+        if (cfg->user_agent && *cfg->user_agent) {
+            return cfg->user_agent;
+        }
+    }
+    const char *env = g_getenv("COLOSSEUM_USER_AGENT");
+    if (env && *env) {
+        return env;
+    }
+    return NULL;
+}
+
+void config_set_context_window(ColoConfig *cfg, int context_window) {
+    if (!cfg) {
+        return;
+    }
+    if (context_window <= 0) {
+        cfg->context_window = 0;
+        cfg->context_window_manual = false;
+    } else {
+        cfg->context_window = CLAMP(context_window, 4096, 4000000);
+        cfg->context_window_manual = true;
+    }
 }
 
 bool config_set_effort(ColoConfig *cfg, const char *effort) {

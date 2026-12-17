@@ -124,7 +124,10 @@ static ColoConfig *clone_config_for_sub(const ColoConfig *src, const char *role,
     c->model_title = g_strdup("");
     c->effort = g_strdup(src && src->effort ? src->effort : "low");
     c->max_tokens = src && src->max_tokens > 0 ? src->max_tokens : 32768;
-    c->context_window = src && src->context_window > 0 ? src->context_window : 128000;
+    c->context_window = src ? src->context_window : 0;
+    c->context_window_manual = src ? src->context_window_manual : false;
+    const char *src_ua = config_effective_user_agent(src);
+    c->user_agent = g_strdup(src_ua ? src_ua : "");
     c->show_thoughts = false;
     c->thoughts_protocol = (src && src->thoughts_protocol) || config_is_gladius(c);
     c->use_primer = src ? src->use_primer : true;
@@ -379,6 +382,12 @@ static ProtocolProfile *make_subagent_profile(const Agent *parent, const char *r
     profile_set_command_enabled(p, "subfree", false);
     profile_set_command_enabled(p, "timer", false);
     profile_set_command_enabled(p, "wait", false);
+    // Self-authoring mutates the live main profile; subagents keep only the loaded-skill path.
+    profile_set_command_enabled(p, "skill_save", false);
+    profile_set_command_enabled(p, "skill_delete", false);
+    profile_set_command_enabled(p, "pack_save", false);
+    profile_set_command_enabled(p, "pack_enable", false);
+    profile_set_command_enabled(p, "persona_save", false);
     if (profile_has_pack_enabled(p, PACK_FS)) {
         profile_set_command_enabled(p, "patch", true);
     }
@@ -1030,6 +1039,24 @@ void agent_queue_push(Agent *a, const char *text) {
     g_mutex_unlock(&a->swarm_lock);
 }
 
+bool agent_queue_try_push_single(Agent *a, const char *text) {
+    if (!a || !text || !*text) {
+        return false;
+    }
+    g_mutex_lock(&a->queue_lock);
+    if (a->queued_users->len > 0) {
+        g_mutex_unlock(&a->queue_lock);
+        return false;
+    }
+    g_ptr_array_add(a->queued_users, g_strdup(text));
+    g_mutex_unlock(&a->queue_lock);
+
+    g_mutex_lock(&a->swarm_lock);
+    g_cond_broadcast(&a->async_cond);
+    g_mutex_unlock(&a->swarm_lock);
+    return true;
+}
+
 guint agent_queue_len(Agent *a) {
     if (!a) {
         return 0;
@@ -1671,7 +1698,9 @@ static CmdEffectClass classify_command_effect(const char *cmd, const char *arg) 
         return CMD_EFF_EXEC_OTHER;
     }
     if (g_str_equal(cmd, "write") || g_str_equal(cmd, "edit") || g_str_equal(cmd, "patch") ||
-        g_str_equal(cmd, "mv") || g_str_equal(cmd, "rm")) {
+        g_str_equal(cmd, "mv") || g_str_equal(cmd, "rm") || g_str_equal(cmd, "skill_save") ||
+        g_str_equal(cmd, "skill_delete") || g_str_equal(cmd, "pack_save") ||
+        g_str_equal(cmd, "pack_enable") || g_str_equal(cmd, "persona_save")) {
         return CMD_EFF_MUTATE;
     }
     if (g_str_equal(cmd, "bash")) {
@@ -3079,6 +3108,404 @@ static char *do_wait(Agent *a, const char *arg, const AgentCallbacks *cb, const 
     }
 }
 
+static char *selfmod_err(const char **kind, const char *msg) {
+    *kind = "err";
+    return g_strdup(msg);
+}
+
+static const char *selfmod_workspace_root(Agent *a) {
+    if (a && a->session && a->session->path && *a->session->path) {
+        return a->session->path;
+    }
+    if (a && a->tools && a->tools->root_path && *a->tools->root_path) {
+        return a->tools->root_path;
+    }
+    return NULL;
+}
+
+static bool selfmod_parse_bool(const char *v, bool *out) {
+    if (!v || !out) {
+        return false;
+    }
+    if (g_ascii_strcasecmp(v, "true") == 0 || g_ascii_strcasecmp(v, "on") == 0 ||
+        g_ascii_strcasecmp(v, "yes") == 0 || g_str_equal(v, "1")) {
+        *out = true;
+        return true;
+    }
+    if (g_ascii_strcasecmp(v, "false") == 0 || g_ascii_strcasecmp(v, "off") == 0 ||
+        g_ascii_strcasecmp(v, "no") == 0 || g_str_equal(v, "0")) {
+        *out = false;
+        return true;
+    }
+    return false;
+}
+
+static bool selfmod_reserved_mode_name(const char *name) {
+    static const char *const reserved[] = {"agent-coding", "coding", "default", "chat",
+                                           "plain-chat",  "plain",  "custom"};
+    for (size_t i = 0; i < G_N_ELEMENTS(reserved); i++) {
+        if (g_ascii_strcasecmp(name, reserved[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool selfmod_body_is_lua(const char *body) {
+    const char *p = body ? body : "";
+    size_t blen = strlen(p);
+    if (blen >= 3 && (guchar)p[0] == 0xEF && (guchar)p[1] == 0xBB && (guchar)p[2] == 0xBF) {
+        p += 3;
+    }
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+        p++;
+    }
+    if (*p == '[') {
+        return false;
+    }
+    if (g_ascii_strncasecmp(p, "return", 6) == 0 && !g_ascii_isalnum((guchar)p[6])) {
+        return true;
+    }
+    if (g_str_has_prefix(p, "--") || g_str_has_prefix(p, "local ") ||
+        g_str_has_prefix(p, "function ")) {
+        return true;
+    }
+    const char *pack_sec = strstr(p, "[pack]");
+    const char *persona_sec = strstr(p, "[persona]");
+    if ((pack_sec && pack_sec - p < 200) || (persona_sec && persona_sec - p < 200)) {
+        return false;
+    }
+    return true;
+}
+
+static char *do_selfmod_skill_save(Agent *a, const char *arg, const char *body,
+                                   const char **kind) {
+    g_autoptr(GPtrArray) toks = tools_tokenize(arg);
+    if (!toks->len || !profile_valid_skill_name(toks->pdata[0])) {
+        return selfmod_err(kind,
+                           "skill_save: missing or invalid skill name (start alphanumeric; "
+                           "use [a-zA-Z0-9._-], max 64 chars)");
+    }
+    const char *name = toks->pdata[0];
+    bool ws = false;
+    for (guint i = 1; i < toks->len; i++) {
+        const char *t = toks->pdata[i];
+        if (g_str_has_prefix(t, "scope=")) {
+            const char *v = t + strlen("scope=");
+            if (g_ascii_strcasecmp(v, "global") == 0) {
+                ws = false;
+            } else if (g_ascii_strcasecmp(v, "workspace") == 0) {
+                ws = true;
+            } else {
+                return selfmod_err(kind, "skill_save: scope must be global or workspace");
+            }
+        } else {
+            return selfmod_err(kind, "skill_save: unknown option (use scope=global|workspace)");
+        }
+    }
+    g_autofree char *trimmed = g_strstrip(g_strdup(body ? body : ""));
+    if (!*trimmed) {
+        return selfmod_err(kind, "skill_save: body is empty; provide the full SKILL.md content");
+    }
+    g_autofree char *fm_name = NULL;
+    profile_parse_skill_markdown(body, &fm_name, NULL);
+    if (fm_name && *fm_name && g_ascii_strcasecmp(fm_name, name) != 0) {
+        g_autofree char *msg =
+            g_strdup_printf("skill_save: frontmatter name '%s' does not match header name '%s'",
+                            fm_name, name);
+        return selfmod_err(kind, msg);
+    }
+    const char *ws_root = ws ? selfmod_workspace_root(a) : NULL;
+    if (ws && !ws_root) {
+        return selfmod_err(kind, "skill_save: workspace root is unavailable");
+    }
+    g_autofree char *fname = g_strdup_printf("%s.md", name);
+    g_autofree char *installed_name = NULL;
+    g_autofree char *installed_path = NULL;
+    char errbuf[512] = {0};
+    if (!tools_install_skill_content(fname, body, ws_root, &installed_name, &installed_path, errbuf,
+                                     sizeof errbuf)) {
+        *kind = "err";
+        return g_strdup_printf("skill_save: %s", errbuf[0] ? errbuf : "failed to save skill");
+    }
+    *kind = "out";
+    return g_strdup_printf(
+        "skill %s saved (%s scope): %s\nLoad it immediately with &skill %s.",
+        installed_name ? installed_name : name, ws ? "workspace" : "global",
+        installed_path ? installed_path : "", installed_name ? installed_name : name);
+}
+
+static char *do_selfmod_skill_delete(Agent *a, const char *arg, const char **kind) {
+    g_autoptr(GPtrArray) toks = tools_tokenize(arg);
+    if (!toks->len || !profile_valid_skill_name(toks->pdata[0])) {
+        return selfmod_err(kind, "skill_delete: missing or invalid skill name");
+    }
+    const char *name = toks->pdata[0];
+    const char *scope = NULL;
+    bool ws = false;
+    bool scope_set = false;
+    for (guint i = 1; i < toks->len; i++) {
+        const char *t = toks->pdata[i];
+        if (g_str_has_prefix(t, "scope=")) {
+            const char *v = t + strlen("scope=");
+            if (g_ascii_strcasecmp(v, "global") == 0) {
+                ws = false;
+                scope = "global";
+            } else if (g_ascii_strcasecmp(v, "workspace") == 0) {
+                ws = true;
+                scope = "workspace";
+            } else {
+                return selfmod_err(kind, "skill_delete: scope must be global or workspace");
+            }
+            scope_set = true;
+        } else {
+            return selfmod_err(kind, "skill_delete: unknown option (use scope=global|workspace)");
+        }
+    }
+    const char *ws_root = selfmod_workspace_root(a);
+    if (ws && !ws_root) {
+        return selfmod_err(kind, "skill_delete: workspace root is unavailable");
+    }
+    char errbuf[512] = {0};
+    if (!tools_delete_skill(ws_root, name, scope_set ? scope : NULL, errbuf, sizeof errbuf)) {
+        *kind = "err";
+        return g_strdup_printf("skill_delete: %s",
+                               errbuf[0] ? errbuf : "failed to delete skill");
+    }
+    *kind = "out";
+    return g_strdup_printf("skill %s deleted (%s scope).", name,
+                           scope_set ? (ws ? "workspace" : "global") : "first match");
+}
+
+static char *do_selfmod_pack_save(Agent *a, const char *arg, const char *body,
+                                  const char **kind) {
+    if (!a || !a->profile) {
+        return selfmod_err(kind, "pack_save: no active profile");
+    }
+    g_autoptr(GPtrArray) toks = tools_tokenize(arg);
+    if (!toks->len || !profile_valid_slug(toks->pdata[0])) {
+        return selfmod_err(kind,
+                           "pack_save: missing or invalid pack name (start alphanumeric; use "
+                           "[a-zA-Z0-9_-], max 48 chars)");
+    }
+    const char *name = toks->pdata[0];
+    if (selfmod_reserved_mode_name(name)) {
+        return selfmod_err(kind,
+                           "pack_save: name is reserved for a built-in mode; choose a different "
+                           "pack slug");
+    }
+    bool ws = false;
+    const char *format = NULL;
+    bool has_enable = false;
+    bool enable_val = true;
+    for (guint i = 1; i < toks->len; i++) {
+        const char *t = toks->pdata[i];
+        if (g_str_has_prefix(t, "scope=")) {
+            const char *v = t + strlen("scope=");
+            if (g_ascii_strcasecmp(v, "global") == 0) {
+                ws = false;
+            } else if (g_ascii_strcasecmp(v, "workspace") == 0) {
+                ws = true;
+            } else {
+                return selfmod_err(kind, "pack_save: scope must be global or workspace");
+            }
+        } else if (g_str_has_prefix(t, "format=")) {
+            const char *v = t + strlen("format=");
+            if (g_ascii_strcasecmp(v, "ini") == 0) {
+                format = "ini";
+            } else if (g_ascii_strcasecmp(v, "lua") == 0) {
+                format = "lua";
+            } else {
+                return selfmod_err(kind, "pack_save: format must be ini or lua");
+            }
+        } else if (g_str_has_prefix(t, "enable=")) {
+            if (!selfmod_parse_bool(t + strlen("enable="), &enable_val)) {
+                return selfmod_err(kind, "pack_save: enable must be true/false or on/off");
+            }
+            has_enable = true;
+        } else {
+            return selfmod_err(
+                kind, "pack_save: unknown option (use scope=..., format=..., enable=...)");
+        }
+    }
+    g_autofree char *trimmed = g_strstrip(g_strdup(body ? body : ""));
+    if (!*trimmed) {
+        return selfmod_err(kind, "pack_save: body is empty; provide the full pack manifest");
+    }
+    bool is_lua = format ? g_str_equal(format, "lua") : selfmod_body_is_lua(body);
+    const char *ws_root = ws ? selfmod_workspace_root(a) : NULL;
+    if (ws && !ws_root) {
+        return selfmod_err(kind, "pack_save: workspace root is unavailable");
+    }
+    g_autofree char *fname = g_strdup_printf("%s.%s", name, is_lua ? "lua" : "ini");
+    g_autofree char *installed_name = NULL;
+    char errbuf[512] = {0};
+    if (!profile_install_pack_only_content(a->profile, fname, body, ws_root, &installed_name,
+                                           errbuf, sizeof errbuf)) {
+        *kind = "err";
+        return g_strdup_printf("pack_save: %s", errbuf[0] ? errbuf : "failed to install pack");
+    }
+    if (has_enable) {
+        profile_set_pack_enabled(a->profile, installed_name, enable_val);
+    }
+    PackInfo *pk = profile_find_pack(a->profile, installed_name);
+    bool live = pk && pk->enabled;
+    g_autofree char *path = (pk && pk->source_path) ? g_strdup(pk->source_path) : g_strdup("");
+    agent_refresh_system_prompt(a);
+    *kind = "out";
+    if (live) {
+        return g_strdup_printf(
+            "pack %s saved (%s scope): %s\nlive: enabled; prompt refreshed and its commands are "
+            "available immediately.",
+            installed_name, ws ? "workspace" : "global", path);
+    }
+    return g_strdup_printf(
+        "pack %s saved (%s scope): %s\nlive: disabled; activate it with &pack_enable %s.",
+        installed_name, ws ? "workspace" : "global", path, installed_name);
+}
+
+static char *do_selfmod_pack_enable(Agent *a, const char *arg, const char **kind) {
+    if (!a || !a->profile) {
+        return selfmod_err(kind, "pack_enable: no active profile");
+    }
+    g_autoptr(GPtrArray) toks = tools_tokenize(arg);
+    if (!toks->len || !profile_valid_slug(toks->pdata[0])) {
+        return selfmod_err(kind, "pack_enable: missing or invalid pack name");
+    }
+    const char *name = toks->pdata[0];
+    bool enable = true;
+    for (guint i = 1; i < toks->len; i++) {
+        const char *t = toks->pdata[i];
+        if (g_str_has_prefix(t, "enable=")) {
+            if (!selfmod_parse_bool(t + strlen("enable="), &enable)) {
+                return selfmod_err(kind, "pack_enable: enable must be true/false or on/off");
+            }
+        } else if (g_ascii_strcasecmp(t, "off") == 0 || g_ascii_strcasecmp(t, "disable") == 0 ||
+                   g_ascii_strcasecmp(t, "false") == 0) {
+            enable = false;
+        } else if (g_ascii_strcasecmp(t, "on") == 0 || g_ascii_strcasecmp(t, "enable") == 0 ||
+                   g_ascii_strcasecmp(t, "true") == 0) {
+            enable = true;
+        } else {
+            return selfmod_err(kind, "pack_enable: unknown option (use on|off or enable=...)");
+        }
+    }
+    PackInfo *pk = profile_find_pack(a->profile, name);
+    if (!pk) {
+        *kind = "err";
+        return g_strdup_printf("pack_enable: pack not found: %s", name);
+    }
+    if (pk->is_persona) {
+        *kind = "err";
+        return g_strdup_printf(
+            "pack_enable: '%s' is a persona; personas are never activated live by the agent. "
+            "Ask the user to select it explicitly with /mode %s (or WebUI -> Packs & Personas "
+            "Studio -> Personas).",
+            pk->name, pk->name);
+    }
+    if (pk->builtin) {
+        *kind = "err";
+        return g_strdup_printf(
+            "pack_enable: '%s' is a built-in pack and is user-controlled; only installed custom "
+            "packs can be toggled live by the agent.",
+            pk->name);
+    }
+    if (!profile_set_pack_enabled(a->profile, pk->name, enable)) {
+        *kind = "err";
+        return g_strdup_printf("pack_enable: failed to change pack %s", pk->name);
+    }
+    agent_refresh_system_prompt(a);
+    *kind = "out";
+    return g_strdup_printf("pack %s %s (live); prompt refreshed.", pk->name,
+                           enable ? "enabled" : "disabled");
+}
+
+static char *do_selfmod_persona_save(Agent *a, const char *arg, const char *body,
+                                     const char **kind) {
+    if (!a || !a->profile) {
+        return selfmod_err(kind, "persona_save: no active profile");
+    }
+    g_autoptr(GPtrArray) toks = tools_tokenize(arg);
+    if (!toks->len || !profile_valid_slug(toks->pdata[0])) {
+        return selfmod_err(kind,
+                           "persona_save: missing or invalid persona name (start alphanumeric; use "
+                           "[a-zA-Z0-9_-], max 48 chars)");
+    }
+    const char *name = toks->pdata[0];
+    if (selfmod_reserved_mode_name(name)) {
+        return selfmod_err(kind,
+                           "persona_save: name is reserved for a built-in mode; choose a different "
+                           "persona slug");
+    }
+    bool ws = false;
+    const char *format = NULL;
+    for (guint i = 1; i < toks->len; i++) {
+        const char *t = toks->pdata[i];
+        if (g_str_has_prefix(t, "scope=")) {
+            const char *v = t + strlen("scope=");
+            if (g_ascii_strcasecmp(v, "global") == 0) {
+                ws = false;
+            } else if (g_ascii_strcasecmp(v, "workspace") == 0) {
+                ws = true;
+            } else {
+                return selfmod_err(kind, "persona_save: scope must be global or workspace");
+            }
+        } else if (g_str_has_prefix(t, "format=")) {
+            const char *v = t + strlen("format=");
+            if (g_ascii_strcasecmp(v, "ini") == 0) {
+                format = "ini";
+            } else if (g_ascii_strcasecmp(v, "lua") == 0) {
+                format = "lua";
+            } else {
+                return selfmod_err(kind, "persona_save: format must be ini or lua");
+            }
+        } else {
+            return selfmod_err(kind,
+                               "persona_save: unknown option (use scope=..., format=...)");
+        }
+    }
+    g_autofree char *trimmed = g_strstrip(g_strdup(body ? body : ""));
+    if (!*trimmed) {
+        return selfmod_err(kind, "persona_save: body is empty; provide the full persona manifest");
+    }
+    bool is_lua = format ? g_str_equal(format, "lua") : selfmod_body_is_lua(body);
+    const char *ws_root = ws ? selfmod_workspace_root(a) : NULL;
+    if (ws && !ws_root) {
+        return selfmod_err(kind, "persona_save: workspace root is unavailable");
+    }
+    g_autofree char *before_mode =
+        a->profile->active_mode ? g_strdup(a->profile->active_mode) : NULL;
+    g_autofree char *fname = g_strdup_printf("%s.%s", name, is_lua ? "lua" : "ini");
+    g_autofree char *installed_name = NULL;
+    char errbuf[512] = {0};
+    if (!profile_install_persona_content(a->profile, fname, body, ws_root, &installed_name, errbuf,
+                                         sizeof errbuf)) {
+        *kind = "err";
+        return g_strdup_printf("persona_save: %s",
+                               errbuf[0] ? errbuf : "failed to install persona");
+    }
+    bool is_active = a->profile->active_mode && installed_name &&
+                     !selfmod_reserved_mode_name(a->profile->active_mode) &&
+                     g_ascii_strcasecmp(a->profile->active_mode, installed_name) == 0;
+    if (!is_active) {
+        // A saved persona must never leak into the live profile or get activated implicitly.
+        profile_set_pack_enabled(a->profile, installed_name, false);
+    }
+    if (before_mode && g_strcmp0(before_mode, a->profile->active_mode) != 0) {
+        profile_set_mode(a->profile, before_mode);
+    }
+    PackInfo *pk = profile_find_pack(a->profile, installed_name);
+    g_autofree char *path = (pk && pk->source_path) ? g_strdup(pk->source_path) : g_strdup("");
+    agent_refresh_system_prompt(a);
+    *kind = "out";
+    return g_strdup_printf(
+        "persona %s saved (%s scope): %s\nNOT activated: personas are never activated live by "
+        "the agent; active_mode remains %s. The user must explicitly activate it with "
+        "/mode %s (or WebUI -> Packs & Personas Studio -> Personas).",
+        installed_name, ws ? "workspace" : "global", path,
+        a->profile->active_mode ? a->profile->active_mode : "", installed_name);
+}
+
 char *agent_exec_runtime_command(Agent *a, const Block *blk, const AgentCallbacks *cb,
                                  const char **kind) {
     const char *n = blk->name;
@@ -3098,6 +3525,21 @@ char *agent_exec_runtime_command(Agent *a, const Block *blk, const AgentCallback
     }
     if (g_str_equal(n, "wait")) {
         return do_wait(a, arg, cb, kind);
+    }
+    if (g_str_equal(n, "skill_save")) {
+        return do_selfmod_skill_save(a, arg, body, kind);
+    }
+    if (g_str_equal(n, "skill_delete")) {
+        return do_selfmod_skill_delete(a, arg, kind);
+    }
+    if (g_str_equal(n, "pack_save")) {
+        return do_selfmod_pack_save(a, arg, body, kind);
+    }
+    if (g_str_equal(n, "pack_enable")) {
+        return do_selfmod_pack_enable(a, arg, kind);
+    }
+    if (g_str_equal(n, "persona_save")) {
+        return do_selfmod_persona_save(a, arg, body, kind);
     }
     return tool_execute_with_profile(a->tools, a->profile, blk, kind);
 }
@@ -3385,13 +3827,17 @@ static int estimate_history_tokens(const Agent *a) {
 }
 
 static bool should_auto_compact(const Agent *a) {
-    if (!a->config || !a->epoch_started || a->history->len <= 8) {
+    if (!a->config || !a->epoch_started || a->history->len <= 4) {
         return false;
     }
-    int win = a->config->context_window > 0 ? a->config->context_window : 128000;
-    int reserve = MAX(16000, win * 15 / 100);
-    int cur = a->stats.last_prompt_tokens;
-    return cur > 0 && cur >= win - reserve;
+    int win = llm_effective_context_window(a->config, NULL);
+    int threshold = (int)((gint64)win * 85 / 100);
+    if (win > 8192 && threshold > win - 4096) {
+        threshold = win - 4096;
+    }
+    int cur = a->stats.last_prompt_tokens > 0 ? a->stats.last_prompt_tokens
+                                              : estimate_history_tokens(a);
+    return cur > 0 && cur >= threshold;
 }
 
 static char *shorten_tail_content(const char *text) {
@@ -3818,7 +4264,7 @@ static char *run_separate_compact(Agent *a, guint prefix_end, const char *prev_h
     if (!items->len) {
         return NULL;
     }
-    int win = a->config && a->config->context_window > 0 ? a->config->context_window : 128000;
+    int win = llm_effective_context_window(a->config, NULL);
     int reserve = MAX(16000, win * 15 / 100);
     size_t budget_chars = (size_t)CLAMP((win - reserve) * 3, 24000, 180000);
 
@@ -4087,7 +4533,7 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
     g_autofree char *registry_sec = tool_context_describe_registry(a->tools);
 
     // Collect verbatim tail (Spec §8.6: min 4 steps / ~12k tokens / <=20% context window).
-    int win = a->config && a->config->context_window > 0 ? a->config->context_window : 128000;
+    int win = llm_effective_context_window(a->config, NULL);
     size_t tail_budget = (size_t)MIN(12000, MAX(2000, win / 5)) * 4;
     guint max_tail_msgs = 8;
     if (g_str_equal(why, "overflow")) {
@@ -4276,6 +4722,51 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
     return true;
 }
 
+static bool looks_like_leaked_tool_markup(const char *raw) {
+    if (!raw || !*raw) {
+        return false;
+    }
+    static const char *const markers[] = {
+        ("<\xef\xbd\x9c" "DSML\xef\xbd\x9c"), // fullwidth-bar DSML (DeepSeek)
+        "<|DSML|",
+        "<tool_call>",
+        "<|tool_call",
+        "<|tool_calls_section_begin|>",
+        "<function_calls>",
+        "<invoke ",
+        "<minimax:tool_call>",
+        "<|call:",
+        "<tool_use>",
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(markers); i++) {
+        if (strstr(raw, markers[i]) != NULL) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool has_line_start_command_sigil(const char *raw) {
+    if (!raw || !*raw) {
+        return false;
+    }
+    const char *p = raw;
+    if ((unsigned char)p[0] == 0xef && (unsigned char)p[1] == 0xbb && (unsigned char)p[2] == 0xbf) {
+        p += 3;
+    }
+    while (*p) {
+        if (*p == '&' && g_ascii_isalpha((guchar)p[1])) {
+            return true;
+        }
+        const char *nl = strchr(p, '\n');
+        if (!nl) {
+            break;
+        }
+        p = nl + 1;
+    }
+    return false;
+}
+
 static bool is_meta_command(const char *name) {
     return g_str_equal(name, "thoughts") || g_str_equal(name, "status") ||
            g_str_equal(name, "plan") || g_str_equal(name, "todo") ||
@@ -4398,6 +4889,8 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
             if (resp->error_kind == LLM_ERR_CONTEXT_OVERFLOW && !overflow_retried &&
                 a->history->len > 2) {
                 overflow_retried = true;
+                llm_learn_context_from_error(a->config->base_url, a->config->model,
+                                             resp->raw_error ? resp->raw_error : resp->error);
                 llm_response_free(resp);
                 if (agent_compact(a, "overflow", cb, NULL)) {
                     continue;
@@ -4456,10 +4949,15 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
         Batch *batch = protocol_parse_with_profile(raw, strlen(raw), resp->finish, a->profile);
         Finish fin = resp->finish;
 
+        bool leaked_markup = batch->issue && g_str_equal(batch->issue, "parse") &&
+                             !batch->only_end && looks_like_leaked_tool_markup(raw);
+
         if (batch->issue && g_str_equal(batch->issue, "parse") && !batch->only_end &&
-            !strstr(raw, "§") && !strchr(raw, '&')) {
+            !leaked_markup && a->profile->enable_say && !strstr(raw, "§") &&
+            !has_line_start_command_sigil(raw)) {
             batch_free(batch);
-            g_autofree char *wrapped = g_strdup_printf("&say\n%s\n&end\n", trimmed);
+            const char *tag = a->profile->require_final_say ? "final" : "say";
+            g_autofree char *wrapped = g_strdup_printf("&%s\n%s\n&end\n", tag, trimmed);
             append_message(a, "assistant", wrapped, NULL);
             batch = protocol_parse_with_profile(wrapped, strlen(wrapped), COMPLETE, a->profile);
             bool accepted = false;
@@ -4512,7 +5010,15 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
 
         if (batch->issue && g_str_equal(batch->issue, "parse")) {
             parse_errors++;
-            g_string_append_printf(reply, "§err parse: %s\n", batch->detail);
+            if (leaked_markup) {
+                g_string_append(
+                    reply,
+                    "§err parse: native XML/DSML tool-call markup is not supported here. Use "
+                    "Colosseum plain-text &command blocks at column 0 (e.g. &read, &grep, &edit, "
+                    "&bash, &final) ending with &end.\n");
+            } else {
+                g_string_append_printf(reply, "§err parse: %s\n", batch->detail);
+            }
         } else {
             parse_errors = 0;
             if (batch->issue && g_str_equal(batch->issue, "cut")) {
@@ -4943,6 +5449,7 @@ AgentOutcome agent_run_user(Agent *a, const char *user_text, const AgentCallback
             "Not connected. Run /connect to configure a provider and model.");
         return AGENT_ERROR;
     }
+    llm_probe_model_context_async(a->config);
 
     g_ptr_array_add(a->user_requests, g_strdup(user_text));
     if (a->profile && a->profile->plain_chat) {

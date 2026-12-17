@@ -55,7 +55,7 @@ typedef int srv_sock_t;
 #endif
 
 #ifndef COLOSSEUM_VERSION
-#define COLOSSEUM_VERSION "1.6.3"
+#define COLOSSEUM_VERSION "1.6.7"
 #endif
 
 #define MAX_HTTP_HEADER (64 * 1024)
@@ -945,6 +945,25 @@ static void cb_on_tool_result(const char *name, const char *arg, const char *kin
     }
 }
 
+static void broadcast_queue_locked(ColoServer *srv) {
+    if (!srv || !srv->agent || !srv->session) {
+        return;
+    }
+    guint qlen = agent_queue_len(srv->agent);
+    g_autofree char *qtxt = agent_queue_peek_first(srv->agent);
+    g_autoptr(JsonBuilder) b = json_builder_new();
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "session_id");
+    json_builder_add_int_value(b, srv->session->id);
+    json_builder_set_member_name(b, "queue_len");
+    json_builder_add_int_value(b, (gint64)qlen);
+    json_builder_set_member_name(b, "queued_text");
+    json_builder_add_string_value(b, qtxt ? qtxt : "");
+    json_builder_end_object(b);
+    g_autofree char *js = json_build_to_string(b);
+    broadcast_sse_locked(srv, srv->session->id, "queue", js);
+}
+
 static void cb_on_step_done(void *ud) {
     ColoServer *srv = ud;
     g_mutex_lock(&srv->lock);
@@ -954,10 +973,16 @@ static void cb_on_step_done(void *ud) {
     srv->last_reasoning_emit_us = 0;
     int sid = srv->session->id;
     AgentStats st = srv->agent->stats;
+    guint qlen = agent_queue_len(srv->agent);
+    g_autofree char *qtxt = agent_queue_peek_first(srv->agent);
     g_autoptr(JsonBuilder) b = json_builder_new();
     json_builder_begin_object(b);
     json_builder_set_member_name(b, "session_id");
     json_builder_add_int_value(b, sid);
+    json_builder_set_member_name(b, "queue_len");
+    json_builder_add_int_value(b, (gint64)qlen);
+    json_builder_set_member_name(b, "queued_text");
+    json_builder_add_string_value(b, qtxt ? qtxt : "");
     json_builder_set_member_name(b, "stats");
     json_add_stats_obj(b, &st);
     json_builder_end_object(b);
@@ -1759,6 +1784,19 @@ static void handle_api_status(ColoServer *srv, srv_sock_t fd) {
     json_builder_add_string_value(b, srv->cfg->model_title ? srv->cfg->model_title : "");
     json_builder_set_member_name(b, "effort");
     json_builder_add_string_value(b, srv->cfg->effort ? srv->cfg->effort : "low");
+    json_builder_set_member_name(b, "user_agent");
+    json_builder_add_string_value(b, srv->cfg->user_agent ? srv->cfg->user_agent : "");
+    const char *eff_ua = config_effective_user_agent(srv->cfg);
+    json_builder_set_member_name(b, "effective_user_agent");
+    json_builder_add_string_value(b, eff_ua ? eff_ua : "");
+    bool cw_auto = true;
+    int eff_cw = llm_effective_context_window(srv->cfg, &cw_auto);
+    json_builder_set_member_name(b, "context_window");
+    json_builder_add_int_value(b, srv->cfg->context_window_manual ? srv->cfg->context_window : 0);
+    json_builder_set_member_name(b, "context_window_auto");
+    json_builder_add_boolean_value(b, cw_auto);
+    json_builder_set_member_name(b, "effective_context_window");
+    json_builder_add_int_value(b, eff_cw);
     json_builder_set_member_name(b, "show_thoughts");
     json_builder_add_boolean_value(b, srv->cfg->show_thoughts);
     json_builder_set_member_name(b, "thoughts_protocol");
@@ -1773,6 +1811,9 @@ static void handle_api_status(ColoServer *srv, srv_sock_t fd) {
     json_add_stats_obj(b, &srv->agent->stats);
     json_builder_set_member_name(b, "queue_len");
     json_builder_add_int_value(b, (gint64)agent_queue_len(srv->agent));
+    g_autofree char *qtxt = agent_queue_peek_first(srv->agent);
+    json_builder_set_member_name(b, "queued_text");
+    json_builder_add_string_value(b, qtxt ? qtxt : "");
     if (srv->pending_ask_id > 0) {
         json_builder_set_member_name(b, "pending_ask");
         json_builder_begin_object(b);
@@ -1831,6 +1872,11 @@ static void handle_api_session_detail(ColoServer *srv, srv_sock_t fd, int sid) {
     json_builder_add_string_value(b, srv->stream_say ? srv->stream_say : "");
     json_builder_set_member_name(b, "stream_reasoning");
     json_builder_add_string_value(b, srv->stream_reasoning ? srv->stream_reasoning : "");
+    json_builder_set_member_name(b, "queue_len");
+    json_builder_add_int_value(b, (gint64)agent_queue_len(srv->agent));
+    g_autofree char *sess_qtxt = agent_queue_peek_first(srv->agent);
+    json_builder_set_member_name(b, "queued_text");
+    json_builder_add_string_value(b, sess_qtxt ? sess_qtxt : "");
     json_builder_set_member_name(b, "plan");
     json_builder_add_string_value(b, plan ? plan : "");
     json_builder_set_member_name(b, "todo");
@@ -1918,6 +1964,8 @@ static void handle_api_run(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
     run_cfg.model_title = g_strdup(srv->cfg->model_title);
     run_cfg.gladius_bin = g_strdup(srv->cfg->gladius_bin);
     run_cfg.gladius_account = g_strdup(srv->cfg->gladius_account);
+    const char *base_ua = config_effective_user_agent(srv->cfg);
+    run_cfg.user_agent = g_strdup(base_ua ? base_ua : "");
     run_cfg.effort = g_strdup(srv->cfg->effort);
     run_cfg.disabled_packs = g_strdup(srv->cfg->disabled_packs);
     run_cfg.active_provider = g_strdup("");
@@ -1929,6 +1977,14 @@ static void handle_api_run(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
     if (m_ov && *m_ov) {
         g_free(run_cfg.model);
         run_cfg.model = g_strdup(m_ov);
+    }
+    const char *ua_ov = jstr(obj, "user_agent");
+    if (ua_ov) {
+        config_set_user_agent(&run_cfg, ua_ov);
+    }
+    if (json_object_has_member(obj, "context_window") &&
+        !json_object_get_null_member(obj, "context_window")) {
+        config_set_context_window(&run_cfg, (int)json_object_get_int_member(obj, "context_window"));
     }
     const char *e_ov = jstr(obj, "effort");
     if (e_ov && *e_ov) {
@@ -1952,6 +2008,7 @@ static void handle_api_run(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             g_free(run_cfg.model_title);
             g_free(run_cfg.gladius_bin);
             g_free(run_cfg.gladius_account);
+            g_free(run_cfg.user_agent);
             g_free(run_cfg.effort);
             g_free(run_cfg.disabled_packs);
             g_free(run_cfg.active_provider);
@@ -2003,6 +2060,7 @@ static void handle_api_run(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         g_free(run_cfg.model_title);
         g_free(run_cfg.gladius_bin);
         g_free(run_cfg.gladius_account);
+        g_free(run_cfg.user_agent);
         g_free(run_cfg.effort);
         g_free(run_cfg.disabled_packs);
         g_free(run_cfg.active_provider);
@@ -2054,6 +2112,7 @@ static void handle_api_run(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
     g_free(run_cfg.model_title);
     g_free(run_cfg.gladius_bin);
     g_free(run_cfg.gladius_account);
+    g_free(run_cfg.user_agent);
     g_free(run_cfg.effort);
     g_free(run_cfg.disabled_packs);
     g_free(run_cfg.active_provider);
@@ -2621,8 +2680,11 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
     run_cfg.model_title = g_strdup(srv->cfg->model_title);
     run_cfg.gladius_bin = g_strdup(srv->cfg->gladius_bin);
     run_cfg.gladius_account = g_strdup(srv->cfg->gladius_account);
+    const char *ab_ua = config_effective_user_agent(srv->cfg);
+    run_cfg.user_agent = g_strdup(ab_ua ? ab_ua : "");
     run_cfg.effort = g_strdup(srv->cfg->effort ? srv->cfg->effort : "low");
     run_cfg.context_window = srv->cfg->context_window;
+    run_cfg.context_window_manual = srv->cfg->context_window_manual;
     run_cfg.max_tokens = srv->cfg->max_tokens;
     run_cfg.use_primer = srv->cfg->use_primer;
     run_cfg.thoughts_protocol = srv->cfg->thoughts_protocol;
@@ -2894,6 +2956,7 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
         g_free(run_cfg.model_title);
         g_free(run_cfg.gladius_bin);
         g_free(run_cfg.gladius_account);
+        g_free(run_cfg.user_agent);
         g_free(run_cfg.effort);
         g_free(run_cfg.active_provider);
         g_object_unref(parser);
@@ -3063,6 +3126,7 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
     g_free(run_cfg.model_title);
     g_free(run_cfg.gladius_bin);
     g_free(run_cfg.gladius_account);
+    g_free(run_cfg.user_agent);
     g_free(run_cfg.effort);
     g_free(run_cfg.active_provider);
     g_object_unref(parser);
@@ -4895,6 +4959,27 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         if ((s = jstr(obj, "effort"))) {
             config_set_effort(srv->cfg, s);
         }
+        if (json_object_has_member(obj, "user_agent") &&
+            !json_object_get_null_member(obj, "user_agent")) {
+            config_set_user_agent(srv->cfg, json_object_get_string_member(obj, "user_agent"));
+        }
+        if (json_object_has_member(obj, "context_window") &&
+            !json_object_get_null_member(obj, "context_window")) {
+            JsonNode *cwn = json_object_get_member(obj, "context_window");
+            int cw_val = 0;
+            if (cwn && JSON_NODE_HOLDS_VALUE(cwn)) {
+                GType ct = json_node_get_value_type(cwn);
+                if (ct == G_TYPE_INT64) {
+                    cw_val = (int)json_node_get_int(cwn);
+                } else if (ct == G_TYPE_DOUBLE) {
+                    cw_val = (int)json_node_get_double(cwn);
+                } else if (ct == G_TYPE_STRING) {
+                    const char *cs = json_node_get_string(cwn);
+                    cw_val = (cs && g_ascii_strcasecmp(cs, "auto") != 0) ? atoi(cs) : 0;
+                }
+            }
+            config_set_context_window(srv->cfg, cw_val);
+        }
         if (json_object_has_member(obj, "show_thoughts")) {
             srv->cfg->show_thoughts = jbool(obj, "show_thoughts", srv->cfg->show_thoughts);
         }
@@ -4937,6 +5022,8 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             json_builder_add_boolean_value(b, pc->api_key && *pc->api_key);
             json_builder_set_member_name(b, "model");
             json_builder_add_string_value(b, pc->model ? pc->model : "");
+            json_builder_set_member_name(b, "user_agent");
+            json_builder_add_string_value(b, pc->user_agent ? pc->user_agent : "");
             json_builder_set_member_name(b, "active");
             json_builder_add_boolean_value(
                 b, srv->cfg->active_provider && g_str_equal(srv->cfg->active_provider, pc->id));
@@ -4962,6 +5049,9 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         const char *url = jstr(obj, "base_url");
         const char *key = jstr(obj, "api_key");
         const char *model = jstr(obj, "model");
+        bool has_ua = json_object_has_member(obj, "user_agent") &&
+                      !json_object_get_null_member(obj, "user_agent");
+        const char *p_ua = has_ua ? json_object_get_string_member(obj, "user_agent") : NULL;
         bool is_gladius = kind && g_ascii_strcasecmp(kind, "gladius") == 0;
         if (!is_gladius && (!url || !*url)) {
             g_object_unref(parser);
@@ -4984,6 +5074,9 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             config_select_provider(srv->cfg, pc->id);
             if (!is_gladius && kind && *kind) {
                 config_set_provider_kind(srv->cfg, kind);
+            }
+            if (has_ua) {
+                config_set_provider_user_agent(srv->cfg, pc->id, p_ua);
             }
             agent_clear_gladius_session(srv->agent);
             agent_sync_profile(srv->agent);
@@ -5039,6 +5132,7 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         const char *ov_kind = req_obj ? jstr(req_obj, "kind") : NULL;
         const char *ov_url = req_obj ? jstr(req_obj, "base_url") : NULL;
         const char *ov_key = req_obj ? jstr(req_obj, "api_key") : NULL;
+        const char *ov_ua = req_obj ? jstr(req_obj, "user_agent") : NULL;
 
         g_mutex_lock(&srv->lock);
         ProviderConfig *ref_pc = (ov_id && *ov_id) ? config_find_provider(srv->cfg, ov_id) : NULL;
@@ -5061,6 +5155,12 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         snap.gladius_account = g_strdup(ref_pc && ref_pc->gladius_account
                                             ? ref_pc->gladius_account
                                             : srv->cfg->gladius_account);
+        const char *use_ua = (ov_ua && *ov_ua)
+                                 ? ov_ua
+                                 : (ref_pc && ref_pc->user_agent && *ref_pc->user_agent
+                                        ? ref_pc->user_agent
+                                        : config_effective_user_agent(srv->cfg));
+        snap.user_agent = g_strdup(use_ua ? use_ua : "");
         snap.recent_models = NULL;
         snap.providers = NULL;
         g_autoptr(GPtrArray) recents = g_ptr_array_new_with_free_func(g_free);
@@ -5081,6 +5181,7 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         g_free(snap.model);
         g_free(snap.gladius_bin);
         g_free(snap.gladius_account);
+        g_free(snap.user_agent);
 
         g_autoptr(JsonBuilder) b = json_builder_new();
         json_builder_begin_object(b);
@@ -5099,6 +5200,10 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             json_builder_add_string_value(b, mi->id ? mi->id : "");
             json_builder_set_member_name(b, "label");
             json_builder_add_string_value(b, mi->label ? mi->label : (mi->id ? mi->id : ""));
+            if (mi->context_window > 0) {
+                json_builder_set_member_name(b, "context_window");
+                json_builder_add_int_value(b, mi->context_window);
+            }
             json_builder_end_object(b);
         }
         json_builder_end_array(b);
@@ -5266,6 +5371,28 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             send_json(srv, fd, ok ? 200 : 404, js);
             return;
         }
+        if ((g_str_equal(m, "DELETE") && g_str_equal(sub, "/queue")) ||
+            (g_str_equal(m, "POST") && g_str_equal(sub, "/queue/pop"))) {
+            g_mutex_lock(&srv->lock);
+            g_autofree char *popped = agent_queue_pop_first(srv->agent);
+            guint qlen = agent_queue_len(srv->agent);
+            broadcast_queue_locked(srv);
+            g_mutex_unlock(&srv->lock);
+            g_autoptr(JsonBuilder) qb = json_builder_new();
+            json_builder_begin_object(qb);
+            json_builder_set_member_name(qb, "ok");
+            json_builder_add_boolean_value(qb, TRUE);
+            json_builder_set_member_name(qb, "removed");
+            json_builder_add_boolean_value(qb, popped != NULL);
+            json_builder_set_member_name(qb, "text");
+            json_builder_add_string_value(qb, popped ? popped : "");
+            json_builder_set_member_name(qb, "queue_len");
+            json_builder_add_int_value(qb, (gint64)qlen);
+            json_builder_end_object(qb);
+            g_autofree char *js = json_build_to_string(qb);
+            send_json(srv, fd, 200, js);
+            return;
+        }
         if (g_str_equal(m, "POST") && g_str_equal(sub, "/message")) {
             JsonParser *parser = NULL;
             JsonObject *obj = parse_json_obj(req->body, req->body_len, &parser);
@@ -5304,13 +5431,32 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
                 agent_rebuild_from_session(srv->agent);
             }
             if (srv->busy) {
-                // Mid-turn steering!
-                agent_queue_push(srv->agent, text);
+                // Single-slot mid-turn steering queue (max 1 queued message at a time).
+                if (!agent_queue_try_push_single(srv->agent, text)) {
+                    g_mutex_unlock(&srv->lock);
+                    g_object_unref(parser);
+                    send_json_error(
+                        srv, fd, 409,
+                        "A message is already queued. Remove or edit it before queuing another.");
+                    return;
+                }
                 guint qlen = agent_queue_len(srv->agent);
+                g_autofree char *qtxt = agent_queue_peek_first(srv->agent);
+                broadcast_queue_locked(srv);
                 g_mutex_unlock(&srv->lock);
                 g_object_unref(parser);
-                g_autofree char *js =
-                    g_strdup_printf("{\"ok\":true,\"queued\":true,\"queue_len\":%u}", qlen);
+                g_autoptr(JsonBuilder) qb = json_builder_new();
+                json_builder_begin_object(qb);
+                json_builder_set_member_name(qb, "ok");
+                json_builder_add_boolean_value(qb, TRUE);
+                json_builder_set_member_name(qb, "queued");
+                json_builder_add_boolean_value(qb, TRUE);
+                json_builder_set_member_name(qb, "queue_len");
+                json_builder_add_int_value(qb, (gint64)qlen);
+                json_builder_set_member_name(qb, "queued_text");
+                json_builder_add_string_value(qb, qtxt ? qtxt : "");
+                json_builder_end_object(qb);
+                g_autofree char *js = json_build_to_string(qb);
                 send_json(srv, fd, 202, js);
                 return;
             }

@@ -1796,6 +1796,10 @@ static LlmResponse *run_stream_attempt(LlmProto proto, const ColoConfig *cfg, co
 
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    const char *custom_ua = config_effective_user_agent(cfg);
+    if (custom_ua && *custom_ua) {
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, custom_ua);
+    }
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, payload);
     curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)strlen(payload));
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, stream_write_cb);
@@ -2264,6 +2268,336 @@ static size_t mem_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata)
     return n;
 }
 
+static int json_int_member_pos(JsonObject *o, const char *name) {
+    if (!o || !name || !json_object_has_member(o, name) || json_object_get_null_member(o, name)) {
+        return 0;
+    }
+    JsonNode *n = json_object_get_member(o, name);
+    if (!n || !JSON_NODE_HOLDS_VALUE(n)) {
+        return 0;
+    }
+    GType t = json_node_get_value_type(n);
+    gint64 v = 0;
+    if (t == G_TYPE_INT64) {
+        v = json_node_get_int(n);
+    } else if (t == G_TYPE_DOUBLE) {
+        v = (gint64)json_node_get_double(n);
+    } else if (t == G_TYPE_STRING) {
+        const char *s = json_node_get_string(n);
+        v = s ? g_ascii_strtoll(s, NULL, 10) : 0;
+    }
+    return (v >= 4096 && v <= 4000000) ? (int)v : 0;
+}
+
+static int extract_model_context_window(JsonObject *o) {
+    static const char *const keys[] = {
+        "context_length",   "context_window", "max_context_length", "max_model_len",
+        "max_context_tokens", "inputTokenLimit", "input_token_limit", "max_input_tokens",
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(keys); i++) {
+        int v = json_int_member_pos(o, keys[i]);
+        if (v > 0) {
+            return v;
+        }
+    }
+    static const char *const nested[] = {"top_provider", "limits", "limit", "architecture"};
+    for (size_t i = 0; i < G_N_ELEMENTS(nested); i++) {
+        if (json_object_has_member(o, nested[i]) && !json_object_get_null_member(o, nested[i])) {
+            JsonNode *n = json_object_get_member(o, nested[i]);
+            if (n && JSON_NODE_HOLDS_OBJECT(n)) {
+                JsonObject *sub = json_node_get_object(n);
+                int v = json_int_member_pos(sub, "context_length");
+                if (!v) {
+                    v = json_int_member_pos(sub, "context");
+                }
+                if (!v) {
+                    v = json_int_member_pos(sub, "context_window");
+                }
+                if (v > 0) {
+                    return v;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static int extract_model_max_output(JsonObject *o) {
+    static const char *const keys[] = {
+        "max_completion_tokens", "max_output_tokens", "outputTokenLimit", "output_token_limit",
+        "max_tokens",
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(keys); i++) {
+        int v = json_int_member_pos(o, keys[i]);
+        if (v > 0) {
+            return v;
+        }
+    }
+    if (json_object_has_member(o, "top_provider") && !json_object_get_null_member(o, "top_provider")) {
+        JsonNode *n = json_object_get_member(o, "top_provider");
+        if (n && JSON_NODE_HOLDS_OBJECT(n)) {
+            return json_int_member_pos(json_node_get_object(n), "max_completion_tokens");
+        }
+    }
+    return 0;
+}
+
+static GMutex g_ctx_cache_lock;
+static GHashTable *g_ctx_cache = NULL;
+static GHashTable *g_ctx_probed_urls = NULL;
+
+static char *ctx_cache_key(const char *base_url, const char *model_id) {
+    g_autofree char *u = g_ascii_strdown(base_url ? base_url : "", -1);
+    g_autofree char *m = g_ascii_strdown(model_id ? model_id : "", -1);
+    g_strstrip(u);
+    g_strstrip(m);
+    return g_strdup_printf("%s|%s", u, m);
+}
+
+void llm_remember_model_context(const char *base_url, const char *model_id, int context_window) {
+    if (!model_id || !*model_id || context_window < 4096 || context_window > 4000000) {
+        return;
+    }
+    g_mutex_lock(&g_ctx_cache_lock);
+    if (!g_ctx_cache) {
+        g_ctx_cache = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    }
+    g_hash_table_replace(g_ctx_cache, ctx_cache_key(base_url, model_id),
+                         GINT_TO_POINTER(context_window));
+    g_mutex_unlock(&g_ctx_cache_lock);
+}
+
+int llm_lookup_model_context(const char *base_url, const char *model_id) {
+    if (!model_id || !*model_id) {
+        return 0;
+    }
+    int found = 0;
+    g_mutex_lock(&g_ctx_cache_lock);
+    if (g_ctx_cache) {
+        g_autofree char *k = ctx_cache_key(base_url, model_id);
+        gpointer v = g_hash_table_lookup(g_ctx_cache, k);
+        if (v) {
+            found = GPOINTER_TO_INT(v);
+        }
+    }
+    g_mutex_unlock(&g_ctx_cache_lock);
+    return found;
+}
+
+int llm_infer_context_window(const char *model_id) {
+    if (!model_id || !*model_id) {
+        return 128000;
+    }
+    g_autofree char *low = g_ascii_strdown(model_id, -1);
+    g_strstrip(low);
+    // Strip provider prefix like "openai/gpt-4o" or "openrouter/..."
+    const char *slash = strrchr(low, '/');
+    const char *name = (slash && slash[1]) ? slash + 1 : low;
+
+    // 1. Explicit size tags in model name (e.g. -1m, -256k, -200k, -128k, -64k, -32k, -16k, -8k)
+    g_autoptr(GRegex) re_sz =
+        g_regex_new("(?:^|[-_:@.])(2m|1m|512k|256k|200k|164k|128k|64k|32k|16k|8k)(?:$|[-_:@.])",
+                    G_REGEX_OPTIMIZE, 0, NULL);
+    if (re_sz) {
+        g_autoptr(GMatchInfo) mi = NULL;
+        if (g_regex_match(re_sz, name, 0, &mi)) {
+            g_autofree char *tok = g_match_info_fetch(mi, 1);
+            if (tok) {
+                if (g_str_equal(tok, "2m")) return 2000000;
+                if (g_str_equal(tok, "1m")) return 1000000;
+                if (g_str_equal(tok, "512k")) return 524288;
+                if (g_str_equal(tok, "256k")) return 262144;
+                if (g_str_equal(tok, "200k")) return 200000;
+                if (g_str_equal(tok, "164k")) return 163840;
+                if (g_str_equal(tok, "128k")) return 131072;
+                if (g_str_equal(tok, "64k")) return 65536;
+                if (g_str_equal(tok, "32k")) return 32768;
+                if (g_str_equal(tok, "16k")) return 16384;
+                if (g_str_equal(tok, "8k")) return 8192;
+            }
+        }
+    }
+
+    // 2. Known model families
+    if (strstr(name, "gemini-1.5-pro")) {
+        return 2000000;
+    }
+    if (strstr(name, "gemini-")) {
+        return 1000000;
+    }
+    if (strstr(name, "claude-")) {
+        return 200000;
+    }
+    if (strstr(name, "gpt-4.1")) {
+        return 1000000;
+    }
+    if (strstr(name, "gpt-5")) {
+        return 400000;
+    }
+    if (g_str_has_prefix(name, "o1") || g_str_has_prefix(name, "o3") ||
+        g_str_has_prefix(name, "o4")) {
+        return 200000;
+    }
+    if (strstr(name, "gpt-4o") || strstr(name, "gpt-4-turbo") || strstr(name, "chatgpt-4o")) {
+        return 128000;
+    }
+    if (strstr(name, "gpt-3.5")) {
+        return 16385;
+    }
+    if (strstr(name, "deepseek-v4") || strstr(name, "deepseek-v3.2") ||
+        strstr(name, "deepseek-v3.1")) {
+        return 163840;
+    }
+    if (strstr(name, "deepseek")) {
+        return 128000;
+    }
+    if (strstr(name, "kimi-k2") || strstr(name, "grok-4") || strstr(name, "grok-3")) {
+        return 256000;
+    }
+    if (strstr(name, "grok-")) {
+        return 131072;
+    }
+    if (strstr(name, "qwen3") || strstr(name, "qwen-2.5") || strstr(name, "qwen2.5") ||
+        strstr(name, "qwq")) {
+        return 131072;
+    }
+    if (strstr(name, "glm-5") || strstr(name, "glm-4.6") || strstr(name, "glm-4.5") ||
+        strstr(name, "minimax-m")) {
+        return 200000;
+    }
+    if (strstr(name, "glm-4")) {
+        return 128000;
+    }
+    if (strstr(name, "llama-4") || strstr(name, "llama4")) {
+        return 1000000;
+    }
+    if (strstr(name, "llama-3.1") || strstr(name, "llama-3.2") || strstr(name, "llama-3.3") ||
+        strstr(name, "llama3")) {
+        return 128000;
+    }
+    if (strstr(name, "codestral") || strstr(name, "devstral")) {
+        return 256000;
+    }
+    if (strstr(name, "mistral") || strstr(name, "mixtral") || strstr(name, "command-r") ||
+        strstr(name, "command-a") || strstr(name, "nova-")) {
+        return 128000;
+    }
+    return 128000;
+}
+
+int llm_learn_context_from_error(const char *base_url, const char *model_id, const char *err_text) {
+    if (!model_id || !*model_id || !err_text || !*err_text) {
+        return 0;
+    }
+    static const char *const pats[] = {
+        "(?:maximum|max)\\s+(?:context|input|prompt)?\\s*(?:length|window|tokens?)\\s*(?:is|of|:|=)?\\s*([0-9][0-9,]{3,8})",
+        "context[_\\s]+(?:length|window)\\s*(?:is|of|:|=|\\()?\\s*([0-9][0-9,]{3,8})",
+        "limit\\s*(?:is|of|:|\\()?\\s*([0-9][0-9,]{3,8})\\s*tokens?",
+        "exceeds\\s+the\\s+maximum\\s+(?:number\\s+of\\s+)?tokens?\\s*\\(?([0-9][0-9,]{3,8})",
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(pats); i++) {
+        g_autoptr(GRegex) re = g_regex_new(pats[i], G_REGEX_CASELESS, 0, NULL);
+        if (!re) {
+            continue;
+        }
+        g_autoptr(GMatchInfo) mi = NULL;
+        if (g_regex_match(re, err_text, 0, &mi)) {
+            g_autofree char *num = g_match_info_fetch(mi, 1);
+            if (num) {
+                GString *clean = g_string_new(NULL);
+                for (const char *p = num; *p; p++) {
+                    if (g_ascii_isdigit((guchar)*p)) {
+                        g_string_append_c(clean, *p);
+                    }
+                }
+                gint64 v = g_ascii_strtoll(clean->str, NULL, 10);
+                g_string_free(clean, true);
+                if (v >= 4096 && v <= 4000000) {
+                    llm_remember_model_context(base_url, model_id, (int)v);
+                    return (int)v;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+int llm_effective_context_window(const ColoConfig *cfg, bool *is_auto_out) {
+    if (cfg && cfg->context_window_manual && cfg->context_window >= 4096) {
+        if (is_auto_out) {
+            *is_auto_out = false;
+        }
+        return cfg->context_window;
+    }
+    if (is_auto_out) {
+        *is_auto_out = true;
+    }
+    if (!cfg) {
+        return 128000;
+    }
+    int cached = llm_lookup_model_context(cfg->base_url, cfg->model);
+    if (cached >= 4096) {
+        return cached;
+    }
+    return llm_infer_context_window(cfg->model);
+}
+
+typedef struct {
+    ColoConfig *cfg;
+} CtxProbeJob;
+
+static gpointer ctx_probe_thread(gpointer data) {
+    CtxProbeJob *job = data;
+    GPtrArray *models = NULL;
+    if (llm_fetch_models(job->cfg, &models, NULL) && models) {
+        g_ptr_array_unref(models);
+    }
+    config_free(job->cfg);
+    g_free(job);
+    return NULL;
+}
+
+void llm_probe_model_context_async(const ColoConfig *cfg) {
+    if (!cfg || cfg->context_window_manual || config_is_gladius(cfg) || !config_is_connected(cfg) ||
+        !cfg->base_url || !*cfg->base_url) {
+        return;
+    }
+    if (llm_lookup_model_context(cfg->base_url, cfg->model) >= 4096) {
+        return;
+    }
+    g_autofree char *ukey = g_ascii_strdown(cfg->base_url, -1);
+    g_mutex_lock(&g_ctx_cache_lock);
+    if (!g_ctx_probed_urls) {
+        g_ctx_probed_urls = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    }
+    if (g_hash_table_contains(g_ctx_probed_urls, ukey)) {
+        g_mutex_unlock(&g_ctx_cache_lock);
+        return;
+    }
+    g_hash_table_add(g_ctx_probed_urls, g_strdup(ukey));
+    g_mutex_unlock(&g_ctx_cache_lock);
+
+    ColoConfig *snap = g_new0(ColoConfig, 1);
+    snap->provider_kind = g_strdup(cfg->provider_kind ? cfg->provider_kind : "openai");
+    snap->base_url = g_strdup(cfg->base_url);
+    snap->api_key = g_strdup(cfg->api_key ? cfg->api_key : "");
+    snap->model = g_strdup(cfg->model ? cfg->model : "");
+    const char *ua = config_effective_user_agent(cfg);
+    snap->user_agent = g_strdup(ua ? ua : "");
+    snap->providers = g_ptr_array_new();
+    snap->recent_models = g_ptr_array_new_with_free_func(g_free);
+
+    CtxProbeJob *job = g_new0(CtxProbeJob, 1);
+    job->cfg = snap;
+    GThread *th = g_thread_new("colo-ctx-probe", ctx_probe_thread, job);
+    if (th) {
+        g_thread_unref(th);
+    } else {
+        config_free(snap);
+        g_free(job);
+    }
+}
+
 static int cmp_model_info(gconstpointer a, gconstpointer b) {
     const LlmModelInfo *ma = *(LlmModelInfo *const *)a;
     const LlmModelInfo *mb = *(LlmModelInfo *const *)b;
@@ -2317,6 +2651,10 @@ bool llm_fetch_models(const ColoConfig *cfg, GPtrArray **models_out, char **err_
         }
         curl_easy_setopt(curl, CURLOPT_URL, url);
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+        const char *custom_ua = config_effective_user_agent(cfg);
+        if (custom_ua && *custom_ua) {
+            curl_easy_setopt(curl, CURLOPT_USERAGENT, custom_ua);
+        }
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, mem_write_cb);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, buf);
         curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
@@ -2435,6 +2773,11 @@ bool llm_fetch_models(const ColoConfig *cfg, GPtrArray **models_out, char **err_
             info->owned_by = g_strdup("anthropic");
         } else if (proto == LLM_PROTO_GOOGLE) {
             info->owned_by = g_strdup("google");
+        }
+        info->context_window = extract_model_context_window(o);
+        info->max_output_tokens = extract_model_max_output(o);
+        if (info->context_window >= 4096) {
+            llm_remember_model_context(cfg->base_url, info->id, info->context_window);
         }
         g_ptr_array_add(list, info);
     }

@@ -66,7 +66,12 @@ The harness executes the batch in order and replies with `§` sections (`§out`,
 | `&fetch <url>` | SSRF-guarded URL fetch and targeted content extraction. |
 | `&look <path\|url> [...] [detail=low\|high]` | Native multimodal vision (single-line, up to 4 images attached directly to the model turn; no separate caption prompt required). |
 | `&digest <path> [n=<lines>]` | Ask a focused question over a long log or spill file. |
-| `&skill <name>` | Load a project skill from `.colosseum/skills/<name>.md` or built-in `design-review`. |
+| `&skill <name>` | Load a matching skill listed in the `env` section (workspace/global/addon/built-in, including `colosseum-authoring` and `design-review`). |
+| `&skill_save <name> [scope=global\|workspace]` | Body: full `SKILL.md`; save or update a skill for immediate `&skill <name>` loading. |
+| `&skill_delete <name> [scope=global\|workspace]` | Delete an installed global or workspace skill. |
+| `&pack_save <name> [scope=global\|workspace] [format=ini\|lua] [enable=true\|false]` | Body: full non-persona pack manifest; validate, install, and refresh the live prompt. |
+| `&pack_enable <name> [off]` | Enable/disable an installed custom pack live in the current profile (personas and built-ins rejected). |
+| `&persona_save <name> [scope=global\|workspace] [format=ini\|lua]` | Body: full persona manifest (`persona = true`); validate and save only — never activates live. |
 | `&handover` | Emit a structured handover during compaction (`§compact`). |
 
 ### Subagents & Critique (`subagents`)
