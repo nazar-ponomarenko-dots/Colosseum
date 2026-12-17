@@ -2,6 +2,19 @@
 
 All notable changes to Colosseum (`colo`) are documented in this file.
 
+## [1.6.6] - 2026-12-16
+
+### Added
+- **AI Skill Builder in Skills Editor (`POST /api/skills/ai-build`) & English-Only Generated Artifacts:** Added a sandboxed `✦ AI Builder` split-pane chat inside the WebUI `SKILL.md` editor modal (plus a `✦ AI Build Skill` shortcut in Packs Studio → Skills) fed with embedded `docs/skills.md` authoring guidelines, live SSE progress & flying thoughts, `&web`/`&fetch` web lookup, interactive `&ask` question cards, Claude `SKILL.md` YAML frontmatter validation, live draft injection, Undo AI, and Stop/Cancel. Both AI builders (Packs/Personas and Skills) now enforce strictly English generated files (manifests, instructions, prompts, commands, `SKILL.md` guides, and comments) while still chatting (`&ask`/`&final`) in the user's language.
+- **`&wait all` and `&wait from=<name1>,<name2>`:** Extended `&wait` to collect all active subagent reports in a single turn (`&wait all`) or wait specifically for named subagents (`&wait from=scout-a,scout-b`), keeping default first-event (`any`) behavior unchanged.
+- **Clearer Subagent Semantics in System Prompt:** Documented in the composed prompt that subagents (`depth = 1`) inherit active packs & skills (respecting disabled packs), share the workspace filesystem (so parallel `role=work` need non-overlapping `owns=`), cannot spawn nested subagents, support `&wait [all|from=a,b]`, may pair `&subfree` with `&final`, and can read truncated `report=` files via `&read`.
+
+### Fixed
+- **Subagents not inheriting custom packs, addon skills, or disabled-pack restrictions:** Fixed `make_subagent_profile()` using `profile_new_default()` instead of cloning `parent->profile`. Subagents now inherit installed Lua/INI packs (e.g. `github-issues`) and bundled addon skills, while strictly preserving persona/custom pack restrictions (e.g. disabled `exec`/`web`).
+- **`&subfree` paired with `&final` causing a redundant extra turn:** Allowed `&subfree` cleanup in the same message as `&final` without rejecting turn completion.
+- **WebUI stuck on "Thinking..." until page refresh:** Fixed four causes of missed completion updates: (1) throttled `cb_on_reasoning_stream`/`cb_on_say_stream` to ~20 fps and prevented `broadcast_sse_locked()` from ever dropping lifecycle events (`done`, `step_done`, `status`, `subagents`, tools) when fast reasoning streams fill the SSE queue; (2) fixed the `composer-form` submit race overwriting `busy=false` back to `"Thinking..."`; (3) synced `updateBusyUI(!!s.busy)` inside `loadSession()`; and (4) added a silent busy-reconciliation watchdog + `visibilitychange` sync so the UI automatically recovers even after background tab throttling or dropped connections.
+- **Linux `colo web` / `colo` self-update restart failing with `ENOENT`:** Fixed `updater_self_exe_path()` / `updater_execute_restart()` on Linux where `readlink("/proc/self/exe")` returns a `" (deleted)"` suffix after in-place atomic `rename()`, cached the original executable path at startup, set `FD_CLOEXEC` on server/client sockets, and printed `Applying Colosseum update and restarting...` in the same terminal before `execv()` matching Windows UX.
+
 ## [1.6.5] - 2026-12-16
 
 ### Added

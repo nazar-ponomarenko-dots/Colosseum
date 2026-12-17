@@ -107,10 +107,10 @@ static const BuiltinCmd builtins[] = {
      "2026-12-16T18:00:00Z). Duplicate label updates existing timer. Fires §wake <label> collected "
      "via &wait. Use off <label|all> to cancel or list to inspect active timers.",
      CMD_GROUP_ACTION, PACK_EXEC, "exec", true, false},
-    {"wait", "&wait [t=<sec>]",
-     "Block until the next async event (§from subagent, §bgexit job, §wake timer), incoming user "
-     "message, or timeout t (default 600s, max 600s). Returns immediately with 0 events if nothing "
-     "is active or on timeout.",
+    {"wait", "&wait [all | any | from=<name1>,<name2>] [t=<sec>]",
+     "Block until the next async event (default: any), all working subagents (all), or specific "
+     "subagent(s) (from=a,b), incoming user message, or timeout t (default 600s, max 600s). "
+     "Returns immediately with 0 events if nothing matching is active.",
      CMD_GROUP_ACTION, PACK_EXEC, "exec", true, false},
     {"web", "&web [n=5] [site=<domain>] [recent=<days>] <query>",
      "Web search results (titles, snippets, and URLs; untrusted data).", CMD_GROUP_ACTION,

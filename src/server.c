@@ -15,6 +15,8 @@ static const unsigned char web_mark_svg_data[] = {0};
 static const size_t web_mark_svg_size = 0;
 static const unsigned char docs_addons_md_data[] = {0};
 static const size_t docs_addons_md_size = 0;
+static const unsigned char docs_skills_md_data[] = {0};
+static const size_t docs_skills_md_size = 0;
 #else
 #include "web_assets.h"
 #endif
@@ -39,6 +41,7 @@ typedef SOCKET srv_sock_t;
 #define SRV_POLLIN POLLRDNORM
 #else
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
@@ -104,6 +107,8 @@ struct ColoServer {
     char *live_status;
     char *stream_say;
     char *stream_reasoning;
+    gint64 last_say_emit_us;
+    gint64 last_reasoning_emit_us;
     int pending_ask_id;
     char *pending_ask_question;
     char *pending_ask_body;
@@ -218,6 +223,8 @@ static void broadcast_sse_locked(ColoServer *srv, int sid, const char *event_nam
     if (!srv || !srv->sse_clients || !srv->sse_clients->len) {
         return;
     }
+    bool is_stream =
+        event_name && (g_str_equal(event_name, "reasoning") || g_str_equal(event_name, "say"));
     g_autofree char *frame =
         g_strdup_printf("event: %s\ndata: %s\n\n", event_name, json_data ? json_data : "{}");
     for (guint i = 0; i < srv->sse_clients->len; i++) {
@@ -226,9 +233,22 @@ static void broadcast_sse_locked(ColoServer *srv, int sid, const char *event_nam
             continue;
         }
         g_mutex_lock(&c->lock);
-        if (!c->closed && c->queue->len < 512) {
-            g_ptr_array_add(c->queue, g_strdup(frame));
-            g_cond_signal(&c->cond);
+        if (!c->closed) {
+            if (is_stream) {
+                // Drop/coalesce redundant streaming frames under backpressure, never lifecycle events.
+                if (c->queue->len < 128) {
+                    g_ptr_array_add(c->queue, g_strdup(frame));
+                    g_cond_signal(&c->cond);
+                }
+            } else {
+                // Critical lifecycle event (done, step_done, status, tools, subagents, etc.):
+                // evict oldest queued frames if full so delivery is guaranteed!
+                while (c->queue->len >= 512) {
+                    g_ptr_array_remove_index(c->queue, 0);
+                }
+                g_ptr_array_add(c->queue, g_strdup(frame));
+                g_cond_signal(&c->cond);
+            }
         }
         g_mutex_unlock(&c->lock);
     }
@@ -721,6 +741,12 @@ static void cb_on_say_stream(const char *say, void *ud) {
     g_mutex_lock(&srv->lock);
     g_free(srv->stream_say);
     srv->stream_say = g_strdup(say ? say : "");
+    gint64 now = g_get_monotonic_time();
+    if (srv->last_say_emit_us > 0 && (now - srv->last_say_emit_us) < 50000) {
+        g_mutex_unlock(&srv->lock);
+        return;
+    }
+    srv->last_say_emit_us = now;
     int sid = srv->session->id;
     g_autoptr(JsonBuilder) b = json_builder_new();
     json_builder_begin_object(b);
@@ -739,6 +765,12 @@ static void cb_on_reasoning_stream(const char *r, void *ud) {
     g_mutex_lock(&srv->lock);
     g_free(srv->stream_reasoning);
     srv->stream_reasoning = g_strdup(r ? r : "");
+    gint64 now = g_get_monotonic_time();
+    if (srv->last_reasoning_emit_us > 0 && (now - srv->last_reasoning_emit_us) < 50000) {
+        g_mutex_unlock(&srv->lock);
+        return;
+    }
+    srv->last_reasoning_emit_us = now;
     int sid = srv->session->id;
     g_autoptr(JsonBuilder) b = json_builder_new();
     json_builder_begin_object(b);
@@ -918,6 +950,8 @@ static void cb_on_step_done(void *ud) {
     g_mutex_lock(&srv->lock);
     g_clear_pointer(&srv->stream_say, g_free);
     g_clear_pointer(&srv->stream_reasoning, g_free);
+    srv->last_say_emit_us = 0;
+    srv->last_reasoning_emit_us = 0;
     int sid = srv->session->id;
     AgentStats st = srv->agent->stats;
     g_autoptr(JsonBuilder) b = json_builder_new();
@@ -1010,6 +1044,8 @@ static gpointer run_turn_thread(gpointer data) {
     g_clear_pointer(&srv->live_status, g_free);
     g_clear_pointer(&srv->stream_say, g_free);
     g_clear_pointer(&srv->stream_reasoning, g_free);
+    srv->last_say_emit_us = 0;
+    srv->last_reasoning_emit_us = 0;
     if (out == AGENT_WAITING_ASK) {
         detect_pending_ask_locked(srv);
     } else {
@@ -2028,6 +2064,7 @@ static void handle_api_run(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
 
 typedef struct {
     bool as_persona;
+    bool as_skill;
     bool prefer_ini;
     char *filename;
     char *code;
@@ -2215,14 +2252,21 @@ static void pack_builder_on_step_done(void *ud) {
 static void pack_builder_validate_draft(PackBuilderCtx *ctx, const char *filename,
                                         const char *code) {
     // Duplicate inputs BEFORE freeing existing fields in case caller passed ctx->filename/code.
-    const char *raw_fn = (filename && *filename) ? filename
-                                                 : (ctx->as_persona
-                                                        ? (ctx->prefer_ini ? "persona.ini"
-                                                                           : "persona.lua")
-                                                        : (ctx->prefer_ini ? "addon.ini"
-                                                                           : "addon.lua"));
+    const char *raw_fn = (filename && *filename)
+                             ? filename
+                             : (ctx->as_skill
+                                    ? "my-skill.md"
+                                    : (ctx->as_persona
+                                           ? (ctx->prefer_ini ? "persona.ini" : "persona.lua")
+                                           : (ctx->prefer_ini ? "addon.ini" : "addon.lua")));
     g_autofree char *base = g_path_get_basename(raw_fn);
-    if (!g_str_has_suffix(base, ".lua") && !g_str_has_suffix(base, ".ini")) {
+    if (ctx->as_skill) {
+        if (!g_str_has_suffix(base, ".md") && !g_str_has_suffix(base, ".markdown")) {
+            char *with_ext = g_strconcat(base, ".md", NULL);
+            g_free(base);
+            base = with_ext;
+        }
+    } else if (!g_str_has_suffix(base, ".lua") && !g_str_has_suffix(base, ".ini")) {
         char *with_ext = g_strconcat(base, ctx->prefer_ini ? ".ini" : ".lua", NULL);
         g_free(base);
         base = with_ext;
@@ -2246,6 +2290,100 @@ static void pack_builder_validate_draft(PackBuilderCtx *ctx, const char *filenam
 
     if (!ctx->has_draft) {
         ctx->validation_error = g_strdup("draft body is empty");
+        return;
+    }
+
+    if (ctx->as_skill) {
+        // Validate unified Claude SKILL.md format: YAML frontmatter (--- name: + description: ---) + Markdown body
+        const char *p = ctx->code;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+            p++;
+        }
+        if (!g_str_has_prefix(p, "---")) {
+            ctx->validation_error =
+                g_strdup("SKILL.md must start with YAML frontmatter (`---`, `name:`, `description:`, `---`)");
+            return;
+        }
+        const char *fm_start = strchr(p, '\n');
+        if (!fm_start) {
+            ctx->validation_error = g_strdup("Incomplete YAML frontmatter header");
+            return;
+        }
+        fm_start++;
+        const char *fm_end = NULL;
+        const char *scan = fm_start;
+        while (*scan) {
+            const char *nl = strchr(scan, '\n');
+            size_t llen = nl ? (size_t)(nl - scan) : strlen(scan);
+            g_autofree char *ln = g_strstrip(g_strndup(scan, llen));
+            if (g_str_equal(ln, "---") || g_str_equal(ln, "...")) {
+                fm_end = nl ? nl + 1 : scan + llen;
+                break;
+            }
+            if (!nl) {
+                break;
+            }
+            scan = nl + 1;
+        }
+        if (!fm_end) {
+            ctx->validation_error = g_strdup("Missing closing `---` for YAML frontmatter");
+            return;
+        }
+        g_autofree char *fm = g_strndup(fm_start, (size_t)(scan - fm_start));
+        g_autofree char *sk_name = NULL;
+        bool has_desc = false;
+        g_auto(GStrv) flines = g_strsplit(fm, "\n", -1);
+        for (char **lp = flines; *lp; lp++) {
+            char *ln = g_strstrip(*lp);
+            if (g_str_has_prefix(ln, "name:")) {
+                char *v = g_strstrip(ln + 5);
+                if (*v == '"' || *v == '\'') {
+                    size_t vl = strlen(v);
+                    if (vl >= 2 && v[vl - 1] == v[0]) {
+                        v[vl - 1] = '\0';
+                        v++;
+                    }
+                }
+                if (*v) {
+                    g_free(sk_name);
+                    sk_name = g_strdup(v);
+                }
+            } else if (g_str_has_prefix(ln, "description:")) {
+                char *v = g_strstrip(ln + 12);
+                if (*v) {
+                    has_desc = true;
+                }
+            }
+        }
+        if (!sk_name || !*sk_name) {
+            ctx->validation_error = g_strdup("YAML frontmatter is missing `name: <slug>`");
+            return;
+        }
+        if (!profile_valid_slug(sk_name)) {
+            ctx->validation_error = g_strdup_printf(
+                "Invalid skill slug '%s' (use lowercase letters, digits, hyphens, or underscores)",
+                sk_name);
+            return;
+        }
+        if (!has_desc) {
+            ctx->validation_error =
+                g_strdup("YAML frontmatter is missing `description: <when the agent should load this skill>`");
+            return;
+        }
+        const char *body_p = fm_end;
+        while (*body_p == ' ' || *body_p == '\t' || *body_p == '\r' || *body_p == '\n') {
+            body_p++;
+        }
+        if (!*body_p) {
+            ctx->validation_error =
+                g_strdup("SKILL.md body after YAML frontmatter is empty; include the Markdown guide");
+            return;
+        }
+        ctx->valid = true;
+        ctx->pack_name = g_strdup(sk_name);
+        g_free(ctx->filename);
+        ctx->filename = g_strdup_printf("%s.md", sk_name);
+        g_ptr_array_add(ctx->skills, g_strdup(sk_name));
         return;
     }
 
@@ -2374,7 +2512,9 @@ static char *pack_builder_tool_hook(const CommandSpec *spec, const char *argumen
             g_string_append_printf(out, "valid: file=%s name=%s kind=%s",
                                    ctx->filename ? ctx->filename : "",
                                    ctx->pack_name ? ctx->pack_name : "",
-                                   ctx->detected_persona ? "persona" : "pack");
+                                   ctx->as_skill           ? "skill"
+                                   : ctx->detected_persona ? "persona"
+                                                           : "pack");
             if (ctx->commands->len > 0) {
                 g_string_append(out, " commands=[");
                 for (guint i = 0; i < ctx->commands->len; i++) {
@@ -2401,7 +2541,7 @@ static char *pack_builder_tool_hook(const CommandSpec *spec, const char *argumen
     return g_strdup_printf("unsupported builder tool: %s", spec->name);
 }
 
-static char *extract_fenced_code_fallback(const char *text, bool prefer_ini) {
+static char *extract_fenced_code_fallback(const char *text, bool prefer_ini, bool as_skill) {
     if (!text || !*text) {
         return NULL;
     }
@@ -2418,9 +2558,13 @@ static char *extract_fenced_code_fallback(const char *text, bool prefer_ini) {
             end = strstr(nl + 1, "```");
         }
         if (end && end > nl + 1) {
-            bool match = !*lang || g_ascii_strcasecmp(lang, prefer_ini ? "ini" : "lua") == 0 ||
-                         g_ascii_strcasecmp(lang, "lua") == 0 ||
-                         g_ascii_strcasecmp(lang, "ini") == 0;
+            bool match = as_skill
+                             ? (!*lang || g_ascii_strcasecmp(lang, "md") == 0 ||
+                                g_ascii_strcasecmp(lang, "markdown") == 0 ||
+                                g_ascii_strcasecmp(lang, "yaml") == 0)
+                             : (!*lang || g_ascii_strcasecmp(lang, prefer_ini ? "ini" : "lua") == 0 ||
+                                g_ascii_strcasecmp(lang, "lua") == 0 ||
+                                g_ascii_strcasecmp(lang, "ini") == 0);
             if (match) {
                 return g_strndup(nl + 1, (size_t)(end - (nl + 1)));
             }
@@ -2447,8 +2591,10 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
     const char *fmt_s = jstr(obj, "format");
     const char *cur_fn = jstr(obj, "filename");
     const char *cur_code = jstr(obj, "current_code");
-    bool as_persona = kind_s && g_ascii_strcasecmp(kind_s, "persona") == 0;
-    bool prefer_ini = fmt_s && g_ascii_strcasecmp(fmt_s, "ini") == 0;
+    bool as_skill = (kind_s && g_ascii_strcasecmp(kind_s, "skill") == 0) ||
+                    (req->path && g_str_equal(req->path, "/api/skills/ai-build"));
+    bool as_persona = !as_skill && kind_s && g_ascii_strcasecmp(kind_s, "persona") == 0;
+    bool prefer_ini = !as_skill && fmt_s && g_ascii_strcasecmp(fmt_s, "ini") == 0;
     const char *accept_hdr = g_hash_table_lookup(req->headers, "accept");
     bool stream_sse = query_has_true(req->query, "stream") ||
                       (json_object_has_member(obj, "stream") &&
@@ -2485,39 +2631,57 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
     g_autofree char *prov_label = g_strdup(ap && ap->name ? ap->name : (srv->cfg->provider_kind ? srv->cfg->provider_kind : ""));
     g_autofree char *model_label = g_strdup(run_cfg.model ? run_cfg.model : "");
 
-    g_autoptr(GString) inst = g_string_new("Built-in packs: core, fs, exec, web, vision, subagents, skills, mcp\n");
-    g_string_append(inst, "Installed custom packs:\n");
-    bool any_cp = false;
-    for (guint i = 0; srv->prof->packs && i < srv->prof->packs->len; i++) {
-        const PackInfo *pk = srv->prof->packs->pdata[i];
-        if (!pk->builtin && !pk->is_persona) {
-            any_cp = true;
-            g_string_append_printf(inst, "- %s (%s): %s\n", pk->name, pk->enabled ? "on" : "off",
-                                   pk->description ? pk->description : "");
+    g_autoptr(GString) inst = g_string_new(NULL);
+    if (as_skill) {
+        g_string_append(inst, "Installed skills:\n");
+        g_autoptr(GPtrArray) skills = tools_collect_skills(srv->session->path, srv->prof);
+        if (!skills || skills->len == 0) {
+            g_string_append(inst, "- (none)\n");
+        } else {
+            for (guint i = 0; i < skills->len; i++) {
+                const SkillInfo *sk = skills->pdata[i];
+                g_string_append_printf(inst, "- %s (%s): %s\n", sk->name ? sk->name : "",
+                                       sk->source ? sk->source : "skill",
+                                       sk->description ? sk->description : "");
+            }
         }
-    }
-    if (!any_cp) {
-        g_string_append(inst, "- (none)\n");
-    }
-    g_string_append(inst, "Installed personas:\n");
-    bool any_pe = false;
-    for (guint i = 0; srv->prof->packs && i < srv->prof->packs->len; i++) {
-        const PackInfo *pk = srv->prof->packs->pdata[i];
-        if (!pk->builtin && pk->is_persona) {
-            any_pe = true;
-            g_string_append_printf(inst, "- %s: %s\n", pk->name,
-                                   pk->description ? pk->description : "");
+    } else {
+        g_string_append(inst, "Built-in packs: core, fs, exec, web, vision, subagents, skills, mcp\n");
+        g_string_append(inst, "Installed custom packs:\n");
+        bool any_cp = false;
+        for (guint i = 0; srv->prof->packs && i < srv->prof->packs->len; i++) {
+            const PackInfo *pk = srv->prof->packs->pdata[i];
+            if (!pk->builtin && !pk->is_persona) {
+                any_cp = true;
+                g_string_append_printf(inst, "- %s (%s): %s\n", pk->name, pk->enabled ? "on" : "off",
+                                       pk->description ? pk->description : "");
+            }
         }
-    }
-    if (!any_pe) {
-        g_string_append(inst, "- (none)\n");
+        if (!any_cp) {
+            g_string_append(inst, "- (none)\n");
+        }
+        g_string_append(inst, "Installed personas:\n");
+        bool any_pe = false;
+        for (guint i = 0; srv->prof->packs && i < srv->prof->packs->len; i++) {
+            const PackInfo *pk = srv->prof->packs->pdata[i];
+            if (!pk->builtin && pk->is_persona) {
+                any_pe = true;
+                g_string_append_printf(inst, "- %s: %s\n", pk->name,
+                                       pk->description ? pk->description : "");
+            }
+        }
+        if (!any_pe) {
+            g_string_append(inst, "- (none)\n");
+        }
     }
     g_mutex_unlock(&srv->lock);
 
     // Construct a sandboxed Colosseum agent with ZERO host FS/exec/subagent tools,
     // plus live &web / &fetch research and interactive &ask clarification.
     ProtocolProfile *prof = profile_new_minimal(
-        "Colosseum Pack Studio", "a sandboxed Lua/INI pack and persona builder assistant");
+        as_skill ? "Colosseum Skill Studio" : "Colosseum Pack Studio",
+        as_skill ? "a sandboxed Claude SKILL.md authoring assistant"
+                 : "a sandboxed Lua/INI pack and persona builder assistant");
     profile_set_say(prof, true, true);
     profile_set_status(prof, true);
     prof->thoughts = run_cfg.thoughts_protocol ? THOUGHTS_OPTIONAL : THOUGHTS_OFF;
@@ -2528,75 +2692,131 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
     profile_set_command_enabled(prof, "ask", true);
     profile_set_pack_enabled(prof, "web", true);
 
-    profile_add_pack_command(
-        prof, "builder", "set_draft", "&set_draft <filename.lua|filename.ini>",
-        "Body: complete LuaJIT or INI source code. Stores the draft for the editor and validates "
-        "LuaJIT syntax, manifest fields, command slugs, and bundled skills immediately.",
-        true, true, CMD_HANDLER_EXTERNAL, "", 15, true);
+    if (as_skill) {
+        profile_add_pack_command(
+            prof, "builder", "set_draft", "&set_draft <slug.md>",
+            "Body: complete Claude SKILL.md file (YAML frontmatter with name: and description:, "
+            "followed by the full multi-line Markdown guide). Stores and validates the draft.",
+            true, true, CMD_HANDLER_EXTERNAL, "", 15, true);
+    } else {
+        profile_add_pack_command(
+            prof, "builder", "set_draft", "&set_draft <filename.lua|filename.ini>",
+            "Body: complete LuaJIT or INI source code. Stores the draft for the editor and validates "
+            "LuaJIT syntax, manifest fields, command slugs, and bundled skills immediately.",
+            true, true, CMD_HANDLER_EXTERNAL, "", 15, true);
+    }
     profile_add_pack_command(
         prof, "builder", "get_draft", "&get_draft",
         "Inspect the current draft filename and source code in the editor.",
         false, false, CMD_HANDLER_EXTERNAL, "", 10, true);
     profile_add_pack_command(
         prof, "builder", "list_installed", "&list_installed",
-        "Read-only list of built-in packs, installed custom packs, and installed personas.",
+        as_skill ? "Read-only list of installed global, workspace, addon, and built-in skills."
+                 : "Read-only list of built-in packs, installed custom packs, and installed personas.",
         false, false, CMD_HANDLER_EXTERNAL, "", 10, true);
 
     g_autoptr(GString) sys = g_string_new(NULL);
-    g_string_append_printf(
-        sys,
-        "You are Colosseum Pack Studio, a dedicated sandboxed builder that writes clean, "
-        "idiomatic, ready-to-run Colosseum %s files in %s.\n\n"
-        "## Rules\n"
-        "1. You have NO host shell or filesystem access — only `&set_draft`, `&get_draft`, "
-        "`&list_installed`, `&web`, `&fetch`, `&ask`, and `&final`.\n"
-        "2. Use `&web` and `&fetch` to verify up-to-date external APIs, endpoints, auth headers, "
-        "payload schemas, library/service docs, or anything that may have changed instead of "
-        "guessing from memory.\n"
-        "3. Use `&ask` when important requirements (service/API choice, auth method, desired "
-        "commands, behavior, or persona constraints) are missing and the user has not explicitly "
-        "asked you to decide or pick the best defaults yourself. Do not re-ask questions already "
-        "answered in the conversation history.\n"
-        "4. Always call `&set_draft <slug.%s>` with the COMPLETE file body (never partial diffs "
-        "or placeholders). Do NOT escape Lua code with markdown code fences inside `&set_draft` — "
-        "put raw %s directly in the `&set_draft` body.\n"
-        "5. `&set_draft` validates your code immediately with Colosseum's real LuaJIT/INI loader. "
-        "If it returns `§err`, read the exact error, fix the code, and call `&set_draft` again "
-        "until it returns `§out valid:`.\n"
-        "6. Never run HTTP calls, shell commands, or file I/O at top-level of a `.lua` file — "
-        "top-level code must only define local helpers and return the manifest table. Put all "
-        "runtime logic inside `commands.<name>.run(ctx)` or `watch(ctx)`.\n"
-        "7. Never collide with built-in command names (`read`, `write`, `edit`, `patch`, `find`, "
-        "`grep`, `mv`, `rm`, `bash`, `bg`, `bglog`, `bgkill`, `timer`, `wait`, `web`, `fetch`, "
-        "`look`, `digest`, `skill`, `mcp`, `sub`, `submsg`, `subfree`, `report`, `say`, `final`, "
-        "`status`, `plan`, `todo`, `ask`, `thoughts`, `handover`, `end`).\n"
-        "8. Packs and Personas are separate concepts:\n"
-        "   - A **Pack** (`persona = false` or omitted) provides reusable `&commands`, optional "
-        "`instructions`, and optional `skills`.\n"
-        "   - A **Persona** (`persona = true`) defines agent identity (`agent_name`, `role`), "
-        "`system_prompt` (+ `replace_prompt`), its own bundled `skills`, and forces specific "
-        "packs ON (`enable_packs = { ... }`) and/or OFF (`disable_packs = { ... }`) — both "
-        "built-in (`core`, `fs`, `exec`, `web`, `vision`, `subagents`, `skills`, `mcp`) and "
-        "installed custom pack names.\n"
-        "9. Always write bundled `skills` in the unified Claude SKILL.md format (YAML frontmatter "
-        "`---\\nname: <slug>\\ndescription: <when to load>\\n---\\n\\n# Title\\n...`) as rich, "
-        "multi-line Markdown: use `skills = { [[ ... ]] }` in `.lua`, or `[skill.<slug>]` with "
-        "`body = |` followed by indented lines (or `file = ./guide.md`) in `.ini`. Skills exist "
-        "specifically to hold large, thorough multi-line guides off-prompt until loaded via `&skill <name>`.\n"
-        "10. After `&set_draft` succeeds, reply with `&final` (in the user's language) briefly "
-        "summarizing what you created, its `&commands` / `skills` / pack rules, and any env vars "
-        "or setup notes, followed by `&end`.\n\n"
-        "## Official Colosseum Addons Documentation\n%s\n",
-        as_persona ? "Persona" : "Pack", prefer_ini ? "INI" : "LuaJIT (.lua)",
-        prefer_ini ? "ini" : "lua", prefer_ini ? "INI" : "Lua",
-        docs_addons_md_size > 0 ? (const char *)docs_addons_md_data : "");
+    if (as_skill) {
+        g_string_append_printf(
+            sys,
+            "You are Colosseum Skill Studio, a dedicated sandboxed assistant that crafts high-signal, "
+            "actionable Colosseum skills in the unified Claude `SKILL.md` format.\n\n"
+            "## Rules\n"
+            "1. You have NO host shell or filesystem access — only `&set_draft`, `&get_draft`, "
+            "`&list_installed`, `&web`, `&fetch`, `&ask`, and `&final`.\n"
+            "2. Use `&web` and `&fetch` whenever writing a skill about evolving frameworks, libraries, "
+            "APIs, standards, or tools so versions, syntax, and best practices are genuinely current.\n"
+            "3. Use `&ask` when important scope, target stack, style, or strictness constraints are "
+            "unspecified and the user has not explicitly asked you to choose defaults yourself. Do not "
+            "re-ask questions already answered in conversation history.\n"
+            "4. Always call `&set_draft <slug.md>` with the COMPLETE `SKILL.md` content (never partial "
+            "diffs or placeholders). Put raw Markdown directly in the `&set_draft` body — do NOT wrap "
+            "the whole file in outer markdown code fences.\n"
+            "5. Required format (validated immediately by `&set_draft`):\n"
+            "   - Top YAML frontmatter delimited by `---` lines:\n"
+            "     - `name: <lowercase-slug>` (letters, digits, `-` or `_`, used via `&skill <name>`)\n"
+            "     - `description: <crisp trigger description telling the agent WHEN to load this skill>`\n"
+            "   - Rich, concrete, well-structured Markdown body after closing `---`:\n"
+            "     - Clear workflow / step-by-step instructions, concrete rules & rubrics, edge cases, "
+            "anti-patterns (what NOT to do), and short concrete examples.\n"
+            "     - When referencing Colosseum tools inside a skill, remember Colosseum uses `&` commands "
+            "(`&read`, `&edit`, `&write`, `&grep`, `&find`, `&bash`, `&web`, `&fetch`, `&look`, `&sub`, `&ask`).\n"
+            "     - STRICT ENGLISH OUTPUT: Write the entire `SKILL.md` file (frontmatter `name:`, "
+            "`description:`, headings, instructions, rules, checklists, and examples) strictly in "
+            "English — even when the user's prompt is in another language. Only your chat replies "
+            "(`&ask` and `&final`) should match the user's language.\n"
+            "     - Keep every line high-signal and actionable — avoid filler prose.\n"
+            "6. If `&set_draft` returns `§err`, fix the exact issue and call `&set_draft` again until "
+            "it returns `§out valid:`.\n"
+            "7. After `&set_draft` succeeds, reply with `&final` (in the user's language) briefly "
+            "summarizing the skill name, trigger description, and key sections, followed by `&end`.\n\n"
+            "## Official Colosseum Skills Documentation\n%s\n",
+            docs_skills_md_size > 0 ? (const char *)docs_skills_md_data : "");
+    } else {
+        g_string_append_printf(
+            sys,
+            "You are Colosseum Pack Studio, a dedicated sandboxed builder that writes clean, "
+            "idiomatic, ready-to-run Colosseum %s files in %s.\n\n"
+            "## Rules\n"
+            "1. You have NO host shell or filesystem access — only `&set_draft`, `&get_draft`, "
+            "`&list_installed`, `&web`, `&fetch`, `&ask`, and `&final`.\n"
+            "2. Use `&web` and `&fetch` to verify up-to-date external APIs, endpoints, auth headers, "
+            "payload schemas, library/service docs, or anything that may have changed instead of "
+            "guessing from memory.\n"
+            "3. Use `&ask` when important requirements (service/API choice, auth method, desired "
+            "commands, behavior, or persona constraints) are missing and the user has not explicitly "
+            "asked you to decide or pick the best defaults yourself. Do not re-ask questions already "
+            "answered in the conversation history.\n"
+            "4. Always call `&set_draft <slug.%s>` with the COMPLETE file body (never partial diffs "
+            "or placeholders). Do NOT escape Lua code with markdown code fences inside `&set_draft` — "
+            "put raw %s directly in the `&set_draft` body.\n"
+            "5. `&set_draft` validates your code immediately with Colosseum's real LuaJIT/INI loader. "
+            "If it returns `§err`, read the exact error, fix the code, and call `&set_draft` again "
+            "until it returns `§out valid:`.\n"
+            "6. Never run HTTP calls, shell commands, or file I/O at top-level of a `.lua` file — "
+            "top-level code must only define local helpers and return the manifest table. Put all "
+            "runtime logic inside `commands.<name>.run(ctx)` or `watch(ctx)`.\n"
+            "7. Never collide with built-in command names (`read`, `write`, `edit`, `patch`, `find`, "
+            "`grep`, `mv`, `rm`, `bash`, `bg`, `bglog`, `bgkill`, `timer`, `wait`, `web`, `fetch`, "
+            "`look`, `digest`, `skill`, `mcp`, `sub`, `submsg`, `subfree`, `report`, `say`, `final`, "
+            "`status`, `plan`, `todo`, `ask`, `thoughts`, `handover`, `end`).\n"
+            "8. Packs and Personas are separate concepts:\n"
+            "   - A **Pack** (`persona = false` or omitted) provides reusable `&commands`, optional "
+            "`instructions`, and optional `skills`.\n"
+            "   - A **Persona** (`persona = true`) defines agent identity (`agent_name`, `role`), "
+            "`system_prompt` (+ `replace_prompt`), its own bundled `skills`, and forces specific "
+            "packs ON (`enable_packs = { ... }`) and/or OFF (`disable_packs = { ... }`) — both "
+            "built-in (`core`, `fs`, `exec`, `web`, `vision`, `subagents`, `skills`, `mcp`) and "
+            "installed custom pack names.\n"
+            "9. Always write bundled `skills` in the unified Claude SKILL.md format (YAML frontmatter "
+            "`---\\nname: <slug>\\ndescription: <when to load>\\n---\\n\\n# Title\\n...`) as rich, "
+            "multi-line Markdown: use `skills = { [[ ... ]] }` in `.lua`, or `[skill.<slug>]` with "
+            "`body = |` followed by indented lines (or `file = ./guide.md`) in `.ini`. Skills exist "
+            "specifically to hold large, thorough multi-line guides off-prompt until loaded via `&skill <name>`.\n"
+            "10. STRICT ENGLISH OUTPUT: Write ALL generated pack, persona, and bundled skill files "
+            "strictly in English — including `name`, `description`, `agent_name`, `role`, "
+            "`instructions`, `system_prompt`, command signatures/descriptions, bundled `SKILL.md` "
+            "guides, code comments, and runtime messages — even when the user prompts you in another "
+            "language. Only your chat replies (`&ask` and `&final`) should match the user's language.\n"
+            "11. After `&set_draft` succeeds, reply with `&final` (in the user's language) briefly "
+            "summarizing what you created, its `&commands` / `skills` / pack rules, and any env vars "
+            "or setup notes, followed by `&end`.\n\n"
+            "## Official Colosseum Addons Documentation\n%s\n",
+            as_persona ? "Persona" : "Pack", prefer_ini ? "INI" : "LuaJIT (.lua)",
+            prefer_ini ? "ini" : "lua", prefer_ini ? "INI" : "Lua",
+            docs_addons_md_size > 0 ? (const char *)docs_addons_md_data : "");
+    }
     profile_set_system_prompt(prof, sys->str, false);
 
     // Build user prompt including target kind/format, current editor draft, and refinement history.
     g_autoptr(GString) msg = g_string_new(NULL);
     g_string_append_printf(msg, "Target type: %s\nTarget format: %s\n",
-                           as_persona ? "Persona (persona = true)" : "Pack (reusable tool pack)",
-                           prefer_ini ? "INI (.ini)" : "LuaJIT (.lua)");
+                           as_skill     ? "Skill (unified Claude SKILL.md)"
+                           : as_persona ? "Persona (persona = true)"
+                                        : "Pack (reusable tool pack)",
+                           as_skill     ? "Markdown (.md with YAML frontmatter)"
+                           : prefer_ini ? "INI (.ini)"
+                                        : "LuaJIT (.lua)");
     if (cur_fn && *cur_fn) {
         g_string_append_printf(msg, "Current editor filename: %s\n", cur_fn);
     }
@@ -2634,11 +2854,15 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
     g_autofree char *sandbox_dir = g_dir_make_tmp("colo-aibuild-ws-XXXXXX", NULL);
     PackBuilderCtx bctx = {
         .as_persona = as_persona,
+        .as_skill = as_skill,
         .prefer_ini = prefer_ini,
-        .filename = g_strdup(cur_fn && *cur_fn ? cur_fn
-                                               : (as_persona
-                                                      ? (prefer_ini ? "persona.ini" : "persona.lua")
-                                                      : (prefer_ini ? "addon.ini" : "addon.lua"))),
+        .filename = g_strdup(cur_fn && *cur_fn
+                                 ? cur_fn
+                                 : (as_skill
+                                        ? "my-skill.md"
+                                        : (as_persona
+                                               ? (prefer_ini ? "persona.ini" : "persona.lua")
+                                               : (prefer_ini ? "addon.ini" : "addon.lua")))),
         .code = g_strdup(cur_code ? cur_code : ""),
         .commands = g_ptr_array_new_with_free_func(g_free),
         .skills = g_ptr_array_new_with_free_func(g_free),
@@ -2701,9 +2925,9 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
             json_builder_set_member_name(sb, "model");
             json_builder_add_string_value(sb, model_label ? model_label : "");
             json_builder_set_member_name(sb, "kind");
-            json_builder_add_string_value(sb, as_persona ? "persona" : "pack");
+            json_builder_add_string_value(sb, as_skill ? "skill" : (as_persona ? "persona" : "pack"));
             json_builder_set_member_name(sb, "format");
-            json_builder_add_string_value(sb, prefer_ini ? "ini" : "lua");
+            json_builder_add_string_value(sb, as_skill ? "md" : (prefer_ini ? "ini" : "lua"));
             json_builder_end_object(sb);
             g_autofree char *sjs = json_build_to_string(sb);
             pack_builder_emit_sse(&bctx, "start", sjs);
@@ -2743,10 +2967,10 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
         }
     }
 
-    // Fallback: if the model emitted a fenced Lua/INI code block inside &final instead of calling
-    // &set_draft, extract and validate it automatically so the user still gets working code.
+    // Fallback: if the model emitted a fenced Lua/INI/Markdown block inside &final instead of
+    // calling &set_draft, extract and validate it automatically so the user still gets a draft.
     if (out != AGENT_WAITING_ASK && !bctx.has_draft && say && *say) {
-        g_autofree char *fb = extract_fenced_code_fallback(say, prefer_ini);
+        g_autofree char *fb = extract_fenced_code_fallback(say, prefer_ini, as_skill);
         if (fb && *fb) {
             pack_builder_validate_draft(&bctx, bctx.filename, fb);
         }
@@ -4040,7 +4264,8 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         send_json(srv, fd, 200, js);
         return;
     }
-    if (g_str_equal(m, "POST") && g_str_equal(p, "/api/packs/ai-build")) {
+    if (g_str_equal(m, "POST") &&
+        (g_str_equal(p, "/api/packs/ai-build") || g_str_equal(p, "/api/skills/ai-build"))) {
         handle_api_packs_ai_build(srv, fd, req);
         return;
     }
@@ -5501,6 +5726,9 @@ ColoServer *colo_server_new(Session *session, ColoConfig *cfg, ProtocolProfile *
     }
     int yes = 1;
     setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, (const char *)&yes, sizeof yes);
+#ifndef _WIN32
+    fcntl(lfd, F_SETFD, FD_CLOEXEC);
+#endif
 
     int bound_port = port;
     if (is_ipv6) {
@@ -5833,6 +6061,9 @@ static gpointer accept_loop_fn(gpointer data) {
             }
             continue;
         }
+#ifndef _WIN32
+        fcntl(cfd, F_SETFD, FD_CLOEXEC);
+#endif
         ConnTask *t = g_new0(ConnTask, 1);
         t->srv = srv;
         t->fd = cfd;

@@ -362,6 +362,7 @@
                 <div class="section-actions">
                   <input type="file" id="skill-file-input" accept=".md,.markdown,.txt" multiple hidden>
                   <button type="button" class="chip-btn" id="btn-upload-skill">Upload .md…</button>
+                  <button type="button" class="chip-btn" id="btn-skill-ai-new">✦ AI Build Skill</button>
                   <button type="button" class="chip-btn" id="btn-skill-new">+ New Skill</button>
                 </div>
               </div>
@@ -928,6 +929,7 @@
           <span class="pack-kind">MD</span>
         </div>
         <div class="editor-hdr-actions">
+          <button type="button" class="chip-btn" id="btn-sk-ai-toggle" title="Open sandboxed AI Skill Builder">✦ AI Builder</button>
           <button type="button" class="chip-btn" id="btn-sk-fullscreen" title="Toggle fullscreen editor">⛶ Fullscreen</button>
           <button type="button" class="icon-btn" id="skill-modal-close">&times;</button>
         </div>
@@ -961,6 +963,37 @@
               <textarea class="code-editor-ta" id="sk-content" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" placeholder="---&#10;name: frontend-design&#10;description: Create distinctive, production-grade frontend interfaces with high design quality.&#10;---&#10;&#10;# Frontend Design&#10;&#10;..."></textarea>
             </div>
           </div>
+
+          <aside class="editor-ai-pane" id="sk-ai-pane" hidden>
+            <div class="editor-ai-hdr">
+              <div class="editor-ai-title-row">
+                <strong>AI Skill Builder</strong>
+                <span class="pack-kind">Sandboxed · Web · Docs</span>
+              </div>
+              <div class="editor-ai-model-row">
+                <span class="muted-text mono-tiny" id="sk-ai-model-badge">Active model</span>
+                <button type="button" class="chip-btn" id="btn-sk-ai-undo" hidden title="Revert editor to before last AI edit">Undo AI</button>
+                <button type="button" class="chip-btn" id="btn-sk-ai-reset" title="Clear AI conversation">Reset</button>
+              </div>
+            </div>
+            <div class="editor-ai-log" id="sk-ai-log">
+              <div class="editor-ai-empty" id="sk-ai-empty">
+                <p>Describe any reusable <code>SKILL.md</code> playbook you want. This sandboxed agent has Colosseum's Skills docs, live web search (<code>&amp;web</code>/<code>&amp;fetch</code>), clarifying questions (<code>&amp;ask</code>), and a frontmatter validator — with zero host shell/FS access.</p>
+                <div class="editor-ai-ideas">
+                  <button type="button" class="chip-btn" data-sk-ai-idea="Create a comprehensive frontend-design skill for building distinctive, production-grade web interfaces with clear typography, motion, accessibility, and anti-generic checklists">Frontend Design Skill</button>
+                  <button type="button" class="chip-btn" data-sk-ai-idea="Create a release-qa-checklist skill covering build verification, cross-platform regressions, changelog hygiene, versioning, and safe git release steps">Release &amp; QA Checklist</button>
+                  <button type="button" class="chip-btn" data-sk-ai-idea="Create a security-code-review skill with concrete audit checklists for auth, injection, secrets, SSRF, path traversal, and severity-ranked reporting">Security Code Review</button>
+                </div>
+              </div>
+            </div>
+            <div class="editor-ai-input-wrap">
+              <textarea class="field-input" id="sk-ai-prompt" rows="3" placeholder="Describe the skill to generate or refine (Ctrl+Enter to build)..."></textarea>
+              <div class="editor-ai-foot">
+                <span class="muted-text" id="sk-ai-status" style="font-size:11px"></span>
+                <button type="button" class="btn-primary btn-sm" id="btn-sk-ai-send">Build with AI</button>
+              </div>
+            </div>
+          </aside>
         </div>
         <div class="code-editor-bar">
           <div class="code-editor-bar-left">

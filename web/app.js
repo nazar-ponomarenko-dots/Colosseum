@@ -20,6 +20,16 @@
     editorKind: "pack",
     editorFullscreen: false,
     skillEditorFullscreen: false,
+    skillAiOpen: false,
+    skillAiBusy: false,
+    skillAiHistory: [],
+    skillAiPrevCode: null,
+    skillAiPrevFn: null,
+    skillAiAbort: null,
+    skillAiTimer: null,
+    skillAiLive: null,
+    skillAiThinkOpen: false,
+    skillAiPendingAsk: null,
     aiBuilderOpen: false,
     aiBuilderBusy: false,
     aiBuilderHistory: [],
@@ -65,6 +75,9 @@
     stick: true,
     busySince: 0,
     busyTimer: null,
+    lastSseAt: 0,
+    lastReconcileAt: 0,
+    reconciling: false,
     wasOffline: false,
     bootId: "",
     updateInfo: null,
@@ -2526,6 +2539,60 @@
     }
   }
 
+  async function reconcileBusyState(force = false) {
+    if (state.reconciling || !state.status || !state.status.busy) return;
+    const now = Date.now();
+    if (!force && (now - state.lastSseAt < 4000 || now - state.lastReconcileAt < 3500)) return;
+    state.reconciling = true;
+    state.lastReconcileAt = now;
+    try {
+      const st = await api("/api/status");
+      const wasBusy = !!(state.status && state.status.busy);
+      state.status = st;
+      if (wasBusy && !st.busy) {
+        state.streamSay = "";
+        state.streamReasoning = "";
+        state.liveTools = [];
+        state.liveStepOpen = false;
+        updateBusyUI(false);
+        await loadSessions();
+        if (state.activeSession) {
+          await loadSession(state.activeSession.id);
+        }
+      } else if (st.busy) {
+        if (st.live_status) {
+          updateBusyUI(true, st.live_status);
+        }
+        // Sync streaming text if SSE missed updates while tab was throttled
+        if (state.activeSession) {
+          const s = await api(`/api/sessions/${state.activeSession.id}`);
+          if (!s.busy) {
+            state.streamSay = "";
+            state.streamReasoning = "";
+            state.liveTools = [];
+            state.liveStepOpen = false;
+            updateBusyUI(false);
+            state.activeSession = s;
+            renderChat();
+            renderInspector();
+            await loadSessions();
+          } else {
+            if (s.stream_say && s.stream_say.length > (state.streamSay || "").length) {
+              state.streamSay = s.stream_say;
+            }
+            if (s.stream_reasoning && s.stream_reasoning.length > (state.streamReasoning || "").length) {
+              state.streamReasoning = s.stream_reasoning;
+            }
+            renderLiveRegion();
+          }
+        }
+      }
+    } catch (_) {
+    } finally {
+      state.reconciling = false;
+    }
+  }
+
   function tickBusyTimer() {
     const el = $("status-elapsed");
     if (!state.busySince) {
@@ -2534,6 +2601,9 @@
     }
     const s = Math.floor((Date.now() - state.busySince) / 1000);
     el.textContent = s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
+    if (Date.now() - state.lastSseAt >= 4500) {
+      reconcileBusyState(false);
+    }
   }
 
   // ---------- Inspector ----------
@@ -3325,6 +3395,547 @@
     }
   }
 
+  function setSkillAiOpen(on) {
+    state.skillAiOpen = !!on;
+    const pane = $("sk-ai-pane");
+    const btn = $("btn-sk-ai-toggle");
+    if (pane) pane.hidden = !state.skillAiOpen;
+    if (btn) btn.classList.toggle("active", state.skillAiOpen);
+    refreshAiBuilderModelBadge();
+    if (state.skillAiOpen && $("sk-ai-prompt")) {
+      requestAnimationFrame(() => $("sk-ai-prompt").focus());
+    }
+  }
+
+  function renderSkillAiLog() {
+    const log = $("sk-ai-log");
+    const empty = $("sk-ai-empty");
+    if (!log) return;
+    const items = state.skillAiHistory || [];
+    const hasLive = !!state.skillAiLive;
+    if (!items.length && !hasLive) {
+      if (empty) empty.hidden = false;
+      log.querySelectorAll(".editor-ai-msg, .editor-ai-live").forEach((n) => n.remove());
+      return;
+    }
+    if (empty) empty.hidden = true;
+    const liveEl = log.querySelector(".editor-ai-live");
+    log.querySelectorAll(".editor-ai-msg").forEach((n) => n.remove());
+    for (let idx = 0; idx < items.length; idx++) {
+      const m = items[idx];
+      const div = document.createElement("div");
+      div.className = `editor-ai-msg ${m.role === "user" ? "user" : m.isErr ? "ai err" : m.ask ? "ai ask" : "ai"}`;
+      if (m.meta) {
+        const meta = document.createElement("div");
+        meta.className = "editor-ai-meta";
+        meta.innerHTML = m.meta;
+        div.appendChild(meta);
+      }
+      if (m.text) {
+        const body = document.createElement("div");
+        if (m.role === "assistant" && !m.isErr) {
+          body.className = "msg-body";
+          body.innerHTML = renderMarkdown(m.text || "");
+        } else {
+          body.textContent = m.text || "";
+        }
+        div.appendChild(body);
+      }
+      if (m.ask && m.ask.question) {
+        const isActiveAsk =
+          !m.askAnswered &&
+          state.skillAiPendingAsk &&
+          state.skillAiPendingAsk === m.ask &&
+          !state.skillAiBusy;
+        const isMulti =
+          /\s\[multi\]\s*$/i.test(m.ask.question) || /\smulti\s*$/i.test(m.ask.question);
+        const cleanQ = m.ask.question.replace(/\s+\[?multi\]?\s*$/i, "");
+        const opts = (m.ask.body || "")
+          .split("\n")
+          .map((l) => l.trim())
+          .filter(Boolean);
+        const askWrap = document.createElement("div");
+        askWrap.className = "editor-ai-ask";
+        askWrap.innerHTML = `
+          <div class="editor-ai-ask-q"><strong>Question:</strong> ${esc(cleanQ)}${isMulti ? ` <span class="muted-text">(multi)</span>` : ""}</div>
+          <div class="editor-ai-ask-opts">
+            ${opts
+              .map((line) => {
+                const [lbl, desc] = line.split("|").map((x) => x.trim());
+                return `<button type="button" class="ask-opt-btn editor-ai-ask-btn" data-sk-ai-ans="${esc(lbl)}" ${isActiveAsk ? "" : "disabled"}>${isMulti ? `<span class="ask-chk" aria-hidden="true">○</span> ` : ""}<strong>${esc(lbl)}</strong>${desc ? ` <span class="muted-text">— ${esc(desc)}</span>` : ""}</button>`;
+              })
+              .join("")}
+          </div>
+          ${isMulti && isActiveAsk ? `<div style="margin-top:6px"><button type="button" class="btn-primary btn-sm" data-sk-ai-ask-submit disabled>Submit selection</button></div>` : ""}
+          ${isActiveAsk ? `<div class="muted-text" style="font-size:11px;margin-top:5px">Pick an option above or type a custom reply below.</div>` : ""}`;
+        if (isActiveAsk) {
+          const selected = new Set();
+          const submitMulti = askWrap.querySelector("[data-sk-ai-ask-submit]");
+          askWrap.querySelectorAll("[data-sk-ai-ans]").forEach((b) => {
+            b.addEventListener("click", () => {
+              const ans = b.dataset.skAiAns || "";
+              if (isMulti) {
+                if (selected.has(ans)) {
+                  selected.delete(ans);
+                  b.classList.remove("selected");
+                  const chk = b.querySelector(".ask-chk");
+                  if (chk) chk.textContent = "○";
+                } else {
+                  selected.add(ans);
+                  b.classList.add("selected");
+                  const chk = b.querySelector(".ask-chk");
+                  if (chk) chk.textContent = "✓";
+                }
+                if (submitMulti) submitMulti.disabled = selected.size === 0;
+              } else {
+                m.askAnswered = true;
+                state.skillAiPendingAsk = null;
+                runSkillAiBuilder(ans);
+              }
+            });
+          });
+          if (submitMulti) {
+            submitMulti.addEventListener("click", () => {
+              if (!selected.size) return;
+              m.askAnswered = true;
+              state.skillAiPendingAsk = null;
+              runSkillAiBuilder(Array.from(selected).join(", "));
+            });
+          }
+        }
+        div.appendChild(askWrap);
+      }
+      if (liveEl) {
+        log.insertBefore(div, liveEl);
+      } else {
+        log.appendChild(div);
+      }
+    }
+    renderSkillAiLiveCard();
+    log.scrollTop = log.scrollHeight;
+  }
+
+  function renderSkillAiLiveCard() {
+    const log = $("sk-ai-log");
+    if (!log) return;
+    const live = state.skillAiLive;
+    let card = log.querySelector(".editor-ai-live");
+    if (!live) {
+      if (card) card.remove();
+      return;
+    }
+    const empty = $("sk-ai-empty");
+    if (empty) empty.hidden = true;
+    if (!card) {
+      card = document.createElement("div");
+      card.className = "editor-ai-live";
+      card.innerHTML = `
+        <div class="editor-ai-live-head">
+          <span class="spinner accent" aria-hidden="true"></span>
+          <span class="sb-label shimmer" data-sk-live-status></span>
+          <span class="editor-ai-live-meta" data-sk-live-meta></span>
+        </div>
+        <div class="think think-live editor-ai-think" data-sk-live-think hidden>
+          <button type="button" class="think-head" data-sk-think-toggle>
+            <span class="spinner accent" aria-hidden="true"></span>
+            <span class="think-title shimmer">Thoughts</span>
+            <span class="think-meta" data-sk-think-meta></span>
+            <span class="think-mode-hint" data-sk-think-hint></span>
+            <span class="chev" aria-hidden="true"></span>
+          </button>
+          <div class="think-window" data-sk-think-win></div>
+        </div>
+        <div class="editor-ai-tools" data-sk-live-tools hidden></div>
+        <div class="editor-ai-live-say msg-body" data-sk-live-say hidden></div>`;
+      const tgl = card.querySelector("[data-sk-think-toggle]");
+      if (tgl) {
+        tgl.addEventListener("click", () => {
+          state.skillAiThinkOpen = !state.skillAiThinkOpen;
+          renderSkillAiLiveCard();
+        });
+      }
+      log.appendChild(card);
+    }
+
+    const stEl = card.querySelector("[data-sk-live-status]");
+    const metaEl = card.querySelector("[data-sk-live-meta]");
+    const lbl = live.status || (live.reasoning ? "Thinking" : "Building");
+    const fullLbl = /(\.\.\.|…)$/.test(lbl) ? lbl : `${lbl}…`;
+    if (stEl && stEl.textContent !== fullLbl) stEl.textContent = fullLbl;
+
+    const secs = ((Date.now() - live.startedAt) / 1000).toFixed(1);
+    const metaParts = [];
+    if (live.step > 0) metaParts.push(`step ${live.step}`);
+    metaParts.push(`${secs}s`);
+    const metaStr = metaParts.join(" · ");
+    if (metaEl && metaEl.textContent !== metaStr) metaEl.textContent = metaStr;
+
+    const footerSt = $("sk-ai-status");
+    if (footerSt) {
+      const fTxt = `${fullLbl} (${metaStr})`;
+      if (footerSt.textContent !== fTxt) footerSt.textContent = fTxt;
+    }
+
+    const thinkBox = card.querySelector("[data-sk-live-think]");
+    const hasThink = !!(live.reasoning && live.reasoning.trim());
+    if (thinkBox) {
+      thinkBox.hidden = !hasThink;
+      if (hasThink) {
+        thinkBox.classList.toggle("open", !!state.skillAiThinkOpen);
+        const tMeta = card.querySelector("[data-sk-think-meta]");
+        const tHint = card.querySelector("[data-sk-think-hint]");
+        const tWin = card.querySelector("[data-sk-think-win]");
+        const cm = `${fmtChars(live.reasoning.length)} chars`;
+        const hi = state.skillAiThinkOpen ? "fold" : "expand";
+        if (tMeta && tMeta.textContent !== cm) tMeta.textContent = cm;
+        if (tHint && tHint.textContent !== hi) tHint.textContent = hi;
+        if (tWin && tWin.textContent !== live.reasoning) {
+          tWin.textContent = live.reasoning;
+          if (!state.skillAiThinkOpen) tWin.scrollTop = tWin.scrollHeight;
+        }
+      }
+    }
+
+    const toolsEl = card.querySelector("[data-sk-live-tools]");
+    if (toolsEl) {
+      const tools = live.tools || [];
+      toolsEl.hidden = !tools.length;
+      const sig = tools.map((t) => `${t.name}|${t.arg}|${t.state}|${t.note}`).join(";");
+      if (toolsEl.dataset.sig !== sig) {
+        toolsEl.dataset.sig = sig;
+        toolsEl.innerHTML = tools
+          .map((t) => {
+            const cls = t.state === "ok" ? "ok" : t.state === "err" ? "err" : "run";
+            const icon =
+              t.state === "ok"
+                ? "✓"
+                : t.state === "err"
+                ? "✗"
+                : `<span class="spinner accent" aria-hidden="true"></span>`;
+            return `<div class="editor-ai-tool ${cls}">${icon} <code>&amp;${esc(t.name)}${t.arg ? ` ${esc(t.arg)}` : ""}</code>${t.note ? ` <span class="muted-text">${esc(t.note)}</span>` : ""}</div>`;
+          })
+          .join("");
+      }
+    }
+
+    const sayEl = card.querySelector("[data-sk-live-say]");
+    if (sayEl) {
+      const hasSay = !!(live.say && live.say.trim());
+      sayEl.hidden = !hasSay;
+      if (hasSay) {
+        const sSig = `${live.say.length}:${live.say.slice(-16)}`;
+        if (sayEl.dataset.sig !== sSig) {
+          sayEl.dataset.sig = sSig;
+          sayEl.innerHTML = renderMarkdown(live.say);
+        }
+      }
+    }
+
+    log.scrollTop = log.scrollHeight;
+  }
+
+  function stopSkillAiRun() {
+    if (state.skillAiAbort) {
+      try {
+        state.skillAiAbort.abort();
+      } catch (_) {}
+      state.skillAiAbort = null;
+    }
+  }
+
+  async function runSkillAiBuilder(overridePrompt = null) {
+    if (state.skillAiBusy) {
+      stopSkillAiRun();
+      return;
+    }
+    const promptEl = $("sk-ai-prompt");
+    const rawPrompt =
+      typeof overridePrompt === "string"
+        ? overridePrompt.trim()
+        : (promptEl && promptEl.value.trim()) || "";
+    const prompt = rawPrompt;
+    if (!prompt) {
+      toast("Describe the skill you want to build", "err");
+      if (promptEl) promptEl.focus();
+      return;
+    }
+    if (!state.status || !state.status.connected) {
+      toast("Connect a provider & model first in Providers & Models", "err");
+      return;
+    }
+
+    if (state.skillAiPendingAsk) {
+      state.skillAiHistory.forEach((h) => {
+        if (h.ask === state.skillAiPendingAsk) h.askAnswered = true;
+      });
+      state.skillAiPendingAsk = null;
+    }
+
+    state.skillAiBusy = true;
+    const controller = new AbortController();
+    state.skillAiAbort = controller;
+    const sendBtn = $("btn-sk-ai-send");
+    const stEl = $("sk-ai-status");
+    if (sendBtn) {
+      sendBtn.disabled = false;
+      sendBtn.textContent = "Stop";
+      sendBtn.classList.add("danger-stop");
+    }
+
+    const priorHistory = state.skillAiHistory
+      .filter((x) => !x.isErr)
+      .map((x) => ({
+        role: x.role,
+        text: x.ask
+          ? `${x.text ? x.text + "\n" : ""}[Asked user]: ${x.ask.question}${x.ask.body ? "\n" + x.ask.body : ""}`
+          : x.text,
+      }));
+    state.skillAiHistory.push({ role: "user", text: prompt });
+    state.skillAiLive = {
+      startedAt: Date.now(),
+      step: 1,
+      status: "Connecting to sandboxed agent",
+      reasoning: "",
+      say: "",
+      tools: [],
+    };
+    renderSkillAiLog();
+    if (promptEl && typeof overridePrompt !== "string") promptEl.value = "";
+
+    if (state.skillAiTimer) clearInterval(state.skillAiTimer);
+    state.skillAiTimer = setInterval(() => {
+      if (state.skillAiLive) renderSkillAiLiveCard();
+    }, 250);
+
+    const prevCode = $("sk-content").value;
+    const prevFn = $("sk-filename").value;
+    let savedUndo = false;
+    const applyDraftToSkillEditor = (draft) => {
+      if (!draft || !draft.code) return;
+      if (!savedUndo) {
+        state.skillAiPrevCode = prevCode;
+        state.skillAiPrevFn = prevFn;
+        savedUndo = true;
+        if ($("btn-sk-ai-undo")) $("btn-sk-ai-undo").hidden = false;
+      }
+      if (draft.filename) $("sk-filename").value = draft.filename;
+      $("sk-content").value = draft.code;
+      $("sk-content").scrollTop = 0;
+      syncSkillEditorView();
+    };
+
+    try {
+      const resp = await fetch("/api/skills/ai-build?stream=1", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+        },
+        body: JSON.stringify({
+          prompt,
+          kind: "skill",
+          format: "md",
+          filename: prevFn.trim(),
+          current_code: prevCode,
+          history: priorHistory,
+          stream: true,
+        }),
+        signal: controller.signal,
+      });
+
+      const ctype = (resp.headers.get("content-type") || "").toLowerCase();
+      let res = null;
+
+      if (!resp.ok && !ctype.includes("text/event-stream")) {
+        const errJson = await resp.json().catch(() => ({}));
+        throw new Error(errJson.error || `HTTP ${resp.status}`);
+      }
+
+      if (ctype.includes("text/event-stream") && resp.body) {
+        const reader = resp.body.getReader();
+        const dec = new TextDecoder();
+        let buf = "";
+
+        const handleSseBlock = (block) => {
+          if (!block.trim()) return;
+          let evName = "message";
+          const dataLines = [];
+          for (const line of block.split(/\r?\n/)) {
+            if (line.startsWith("event:")) evName = line.slice(6).trim();
+            else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+          }
+          if (!dataLines.length) return;
+          let payload = null;
+          try {
+            payload = JSON.parse(dataLines.join("\n"));
+          } catch (_) {
+            return;
+          }
+          const live = state.skillAiLive;
+          if (!live) return;
+          if (evName === "start") {
+            live.status = `Thinking (${payload.model || "model"})`;
+            renderSkillAiLiveCard();
+          } else if (evName === "status") {
+            live.status = payload.status || "Working";
+            if (payload.step) live.step = payload.step;
+            renderSkillAiLiveCard();
+          } else if (evName === "reasoning") {
+            live.reasoning = payload.text || "";
+            if (!live.status || live.status.startsWith("Connecting")) live.status = "Thinking";
+            if (payload.step) live.step = payload.step;
+            renderSkillAiLiveCard();
+          } else if (evName === "say") {
+            live.say = payload.text || "";
+            live.status = "Writing summary";
+            renderSkillAiLiveCard();
+          } else if (evName === "tool_start") {
+            const label =
+              payload.name === "set_draft"
+                ? `Validating ${payload.argument || "SKILL.md"}`
+                : payload.name === "web"
+                ? `Searching web`
+                : payload.name === "fetch"
+                ? `Fetching docs`
+                : `Running &${payload.name}`;
+            live.status = label;
+            live.tools.push({
+              name: payload.name || "tool",
+              arg: payload.argument || "",
+              state: "run",
+              note: "running…",
+            });
+            renderSkillAiLiveCard();
+          } else if (evName === "tool_result") {
+            const last = live.tools[live.tools.length - 1];
+            const ok = payload.kind !== "err";
+            const note = ok
+              ? payload.name === "set_draft"
+                ? "valid"
+                : "ok"
+              : (payload.output || "error").slice(0, 72);
+            if (last && last.name === payload.name && last.state === "run") {
+              last.state = ok ? "ok" : "err";
+              last.note = note;
+            } else {
+              live.tools.push({
+                name: payload.name || "tool",
+                arg: payload.argument || "",
+                state: ok ? "ok" : "err",
+                note,
+              });
+            }
+            live.status =
+              payload.name === "set_draft"
+                ? ok
+                  ? "Draft validated"
+                  : "Fixing frontmatter"
+                : payload.name === "web" || payload.name === "fetch"
+                ? "Analyzing web results"
+                : "Working";
+            renderSkillAiLiveCard();
+          } else if (evName === "draft") {
+            if (payload.valid && payload.code) {
+              applyDraftToSkillEditor(payload);
+            }
+          } else if (evName === "step_done") {
+            live.step = (payload.step || live.step) + 1;
+            renderSkillAiLiveCard();
+          } else if (evName === "done") {
+            res = payload;
+          }
+        };
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          let idx;
+          while ((idx = buf.indexOf("\n\n")) !== -1) {
+            const blk = buf.slice(0, idx);
+            buf = buf.slice(idx + 2);
+            handleSseBlock(blk);
+          }
+        }
+        buf += dec.decode();
+        if (buf.trim()) handleSseBlock(buf);
+      } else {
+        res = await resp.json();
+      }
+
+      if (!res) {
+        throw new Error("AI skill builder stream ended without a final response");
+      }
+
+      if (res.has_draft && res.code) {
+        applyDraftToSkillEditor(res);
+      }
+      if (res.outcome === "ask" && res.ask && res.ask.question) {
+        const timing = res.elapsed_ms
+          ? `<span class="muted-text">${(res.elapsed_ms / 1000).toFixed(1)}s</span>`
+          : "";
+        state.skillAiLive = null;
+        state.skillAiPendingAsk = res.ask;
+        state.skillAiHistory.push({
+          role: "assistant",
+          text: res.message || "",
+          ask: res.ask,
+          askAnswered: false,
+          meta: `<span class="editor-val-badge">? Clarification needed</span> ${timing}`,
+          isErr: false,
+        });
+        renderSkillAiLog();
+        if (promptEl) promptEl.focus();
+      } else {
+        const badgeHtml = res.valid
+          ? `<span class="editor-val-badge ok">✓ Valid SKILL.md${res.pack_name ? ` '${esc(res.pack_name)}'` : ""}</span>`
+          : res.has_draft
+          ? `<span class="editor-val-badge err">✗ ${esc(res.validation_error || "Validation error")}</span>`
+          : `<span class="editor-val-badge err">No draft emitted</span>`;
+        const timing = res.elapsed_ms ? `<span class="muted-text">${(res.elapsed_ms / 1000).toFixed(1)}s</span>` : "";
+        state.skillAiLive = null;
+        state.skillAiHistory.push({
+          role: "assistant",
+          text: res.message || (res.valid ? "Generated and validated SKILL.md draft in editor." : res.error || "Failed to generate skill."),
+          meta: `${badgeHtml} ${timing}`,
+          isErr: !res.has_draft && !res.ok,
+        });
+        renderSkillAiLog();
+        if (res.valid) {
+          toast(`AI built valid skill '${res.pack_name || res.filename}'`);
+        } else if (res.error) {
+          toast(res.error, "err");
+        }
+      }
+    } catch (err) {
+      state.skillAiLive = null;
+      if (err && err.name === "AbortError") {
+        state.skillAiHistory.push({ role: "assistant", text: "Build stopped.", isErr: true });
+        renderSkillAiLog();
+        toast("AI build cancelled");
+      } else {
+        state.skillAiHistory.push({ role: "assistant", text: err.message, isErr: true });
+        renderSkillAiLog();
+        toast(err.message, "err");
+      }
+    } finally {
+      if (state.skillAiTimer) {
+        clearInterval(state.skillAiTimer);
+        state.skillAiTimer = null;
+      }
+      state.skillAiAbort = null;
+      state.skillAiLive = null;
+      state.skillAiBusy = false;
+      if (sendBtn) {
+        sendBtn.disabled = false;
+        sendBtn.textContent = "Build with AI";
+        sendBtn.classList.remove("danger-stop");
+      }
+      if (stEl) stEl.textContent = "";
+      renderSkillAiLiveCard();
+    }
+  }
+
   function openSkillEditorModal(opts = {}) {
     const modal = $("skill-editor-modal");
     if (!modal) return;
@@ -3332,12 +3943,22 @@
     $("skill-modal-title").textContent = opts.title || "New Global Skill";
     $("sk-filename").value = opts.filename || "";
     $("sk-scope").value = opts.scope || "global";
-    $("sk-content").value = opts.content !== undefined ? opts.content : defaultSkillMd;
+    $("sk-content").value = opts.content !== undefined ? opts.content : opts.openAI ? "" : defaultSkillMd;
     $("sk-content").scrollTop = 0;
+    state.skillAiHistory = [];
+    state.skillAiPendingAsk = null;
+    state.skillAiPrevCode = null;
+    state.skillAiPrevFn = null;
+    if ($("btn-sk-ai-undo")) $("btn-sk-ai-undo").hidden = true;
+    renderSkillAiLog();
     setSkillEditorFullscreen(!!opts.fullscreen);
+    setSkillAiOpen(!!opts.openAI);
     modal.hidden = false;
     syncSkillEditorView();
-    requestAnimationFrame(() => $("sk-content").focus());
+    requestAnimationFrame(() => {
+      if (opts.openAI && $("sk-ai-prompt")) $("sk-ai-prompt").focus();
+      else $("sk-content").focus();
+    });
   }
 
   async function uploadSkillFiles(fileList) {
@@ -3611,13 +4232,14 @@ body = |
   }
 
   function refreshAiBuilderModelBadge() {
-    const el = $("pi-ai-model-badge");
-    if (!el) return;
     const st = state.status;
-    if (st && st.connected && st.model) {
-      el.textContent = `${st.provider_name || st.provider_kind || "provider"} · ${st.model}`;
-    } else {
-      el.textContent = "Not connected — configure a provider first";
+    const text =
+      st && st.connected && st.model
+        ? `${st.provider_name || st.provider_kind || "provider"} · ${st.model}`
+        : "Not connected — configure a provider first";
+    for (const id of ["pi-ai-model-badge", "sk-ai-model-badge"]) {
+      const el = $(id);
+      if (el) el.textContent = text;
     }
   }
 
@@ -5323,13 +5945,19 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     const switched = !state.activeSession || state.activeSession.id !== sid;
     const s = await api(`/api/sessions/${sid}`);
     state.activeSession = s;
-    state.streamSay = s.stream_say || "";
-    state.streamReasoning = s.stream_reasoning || "";
-    if (switched) {
+    state.streamSay = s.busy ? s.stream_say || "" : "";
+    state.streamReasoning = s.busy ? s.stream_reasoning || "" : "";
+    if (switched || !s.busy) {
       state.liveTools = [];
-      state.liveThinkOpen = false;
-      state.stick = true;
+      if (switched) {
+        state.liveThinkOpen = false;
+        state.stick = true;
+      }
     }
+    if (state.status) {
+      state.status.live_status = s.live_status || "";
+    }
+    updateBusyUI(!!s.busy, s.live_status || "Working...");
     $("topbar-title").textContent = s.title || `Session #${s.id}`;
     $("topbar-title").title = s.title || `Session #${s.id}`;
     const sl = await api("/api/sessions");
@@ -5504,9 +6132,10 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     const es = new EventSource("/api/events");
     state.sse = es;
     es.addEventListener("connected", async () => {
+      state.lastSseAt = Date.now();
       $("conn-dot").classList.remove("offline");
       $("conn-dot").title = "Connected";
-      if (state.wasOffline) {
+      if (state.wasOffline || (state.status && state.status.busy)) {
         state.wasOffline = false;
         try {
           await refreshStatus();
@@ -5520,6 +6149,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       $("conn-dot").title = "Reconnecting...";
     };
     es.addEventListener("status", (e) => {
+      state.lastSseAt = Date.now();
       const d = JSON.parse(e.data);
       const txt = d.status || "Working...";
       if (state.status) state.status.live_status = txt;
@@ -5527,16 +6157,19 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       renderLiveRegion();
     });
     es.addEventListener("say", (e) => {
+      state.lastSseAt = Date.now();
       const d = JSON.parse(e.data);
       state.streamSay = d.text || "";
       renderLiveRegion();
     });
     es.addEventListener("reasoning", (e) => {
+      state.lastSseAt = Date.now();
       const d = JSON.parse(e.data);
       state.streamReasoning = d.text || "";
       renderLiveRegion();
     });
     es.addEventListener("plan", (e) => {
+      state.lastSseAt = Date.now();
       const d = JSON.parse(e.data);
       if (state.activeSession) {
         state.activeSession.plan = d.plan || "";
@@ -5544,6 +6177,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       }
     });
     es.addEventListener("todo", (e) => {
+      state.lastSseAt = Date.now();
       const d = JSON.parse(e.data);
       if (state.activeSession) {
         state.activeSession.todo = d.todo || "";
@@ -5551,6 +6185,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       }
     });
     es.addEventListener("subagents", (e) => {
+      state.lastSseAt = Date.now();
       const d = JSON.parse(e.data);
       if (!state.activeSession) return;
       if (d.session_id && state.activeSession.id && d.session_id !== state.activeSession.id) return;
@@ -5559,11 +6194,13 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       renderLiveRegion();
     });
     es.addEventListener("tool_start", (e) => {
+      state.lastSseAt = Date.now();
       const d = JSON.parse(e.data);
       state.liveTools.push({ name: d.name, argument: d.argument, body: d.body || "", kind: "", output: "" });
       renderLiveRegion();
     });
     es.addEventListener("tool_result", (e) => {
+      state.lastSseAt = Date.now();
       const d = JSON.parse(e.data);
       const last = state.liveTools[state.liveTools.length - 1];
       if (last && last.name === d.name && !last.output) {
@@ -5575,6 +6212,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       renderLiveRegion();
     });
     es.addEventListener("step_done", async () => {
+      state.lastSseAt = Date.now();
       state.streamSay = "";
       state.streamReasoning = "";
       state.liveTools = [];
@@ -5583,18 +6221,21 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       }
     });
     es.addEventListener("workspace", async () => {
+      state.lastSseAt = Date.now();
       state.activityCache.clear();
       state.openKeys.clear();
       state.mcpToolsCache.clear();
       await refreshAll();
     });
     es.addEventListener("update", (e) => {
+      state.lastSseAt = Date.now();
       try {
         const u = JSON.parse(e.data);
         renderUpdateUI(u, false);
       } catch (_) {}
     });
     es.addEventListener("done", async (e) => {
+      state.lastSseAt = Date.now();
       const d = JSON.parse(e.data);
       state.streamSay = "";
       state.streamReasoning = "";
@@ -5613,6 +6254,12 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       }
     });
   }
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && state.status && state.status.busy) {
+      reconcileBusyState(true);
+    }
+  });
 
   // ---------- Event Wiring ----------
 
@@ -5858,6 +6505,16 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       ta.value = "";
       ta.style.height = "auto";
       syncSendState();
+      const wasBusyBefore = !!(state.status && state.status.busy);
+      if (!wasBusyBefore) {
+        state.liveTools = [];
+        state.streamSay = "";
+        state.streamReasoning = "";
+        state.liveThinkOpen = false;
+        state.lastSseAt = Date.now();
+        if (state.status) state.status.live_status = "Thinking...";
+        updateBusyUI(true, "Thinking...");
+      }
       try {
         const res = await api(`/api/sessions/${state.activeSession.id}/message`, {
           method: "POST",
@@ -5868,15 +6525,10 @@ webhook = http://127.0.0.1:9000/ops/notify`,
           $("queue-chip").textContent = `${res.queue_len} queued`;
           toast("Queued message to steer active turn");
         } else {
-          state.liveTools = [];
-          state.streamSay = "";
-          state.streamReasoning = "";
-          state.liveThinkOpen = false;
-          if (state.status) state.status.live_status = "Thinking...";
-          updateBusyUI(true, "Thinking...");
           await loadSession(state.activeSession.id, { forceScroll: true });
         }
       } catch (err) {
+        if (!wasBusyBefore) updateBusyUI(false);
         ta.value = text;
         syncSendState();
         toast(err.message, "err");
@@ -5959,15 +6611,63 @@ webhook = http://127.0.0.1:9000/ops/notify`,
         e.target.value = "";
       });
     }
+    if ($("btn-skill-ai-new")) {
+      $("btn-skill-ai-new").addEventListener("click", () =>
+        openSkillEditorModal({ openAI: true, fullscreen: true })
+      );
+    }
     if ($("btn-skill-new")) {
       $("btn-skill-new").addEventListener("click", () => openSkillEditorModal());
     }
     const closeSkillModal = () => {
+      stopSkillAiRun();
       setSkillEditorFullscreen(false);
       if ($("skill-editor-modal")) $("skill-editor-modal").hidden = true;
     };
     if ($("skill-modal-close")) $("skill-modal-close").addEventListener("click", closeSkillModal);
     if ($("skill-modal-cancel")) $("skill-modal-cancel").addEventListener("click", closeSkillModal);
+    if ($("btn-sk-ai-toggle")) {
+      $("btn-sk-ai-toggle").addEventListener("click", () => setSkillAiOpen(!state.skillAiOpen));
+    }
+    if ($("btn-sk-ai-send")) {
+      $("btn-sk-ai-send").addEventListener("click", () => runSkillAiBuilder());
+    }
+    if ($("sk-ai-prompt")) {
+      $("sk-ai-prompt").addEventListener("keydown", (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+          e.preventDefault();
+          runSkillAiBuilder();
+        }
+      });
+    }
+    if ($("btn-sk-ai-undo")) {
+      $("btn-sk-ai-undo").addEventListener("click", () => {
+        if (state.skillAiPrevCode === null) return;
+        $("sk-content").value = state.skillAiPrevCode;
+        if (state.skillAiPrevFn !== null) $("sk-filename").value = state.skillAiPrevFn;
+        state.skillAiPrevCode = null;
+        state.skillAiPrevFn = null;
+        $("btn-sk-ai-undo").hidden = true;
+        syncSkillEditorView();
+        toast("Reverted last AI edit");
+      });
+    }
+    if ($("btn-sk-ai-reset")) {
+      $("btn-sk-ai-reset").addEventListener("click", () => {
+        state.skillAiHistory = [];
+        state.skillAiPendingAsk = null;
+        renderSkillAiLog();
+      });
+    }
+    document.querySelectorAll("[data-sk-ai-idea]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idea = btn.dataset.skAiIdea || "";
+        if ($("sk-ai-prompt")) {
+          $("sk-ai-prompt").value = idea;
+          $("sk-ai-prompt").focus();
+        }
+      });
+    });
     if ($("btn-sk-fullscreen")) {
       $("btn-sk-fullscreen").addEventListener("click", () =>
         setSkillEditorFullscreen(!state.skillEditorFullscreen)
@@ -6368,7 +7068,11 @@ webhook = http://127.0.0.1:9000/ops/notify`,
           "theme-modal",
         ]) {
           const el = $(mid);
-          if (el && !el.hidden) el.hidden = true;
+          if (el && !el.hidden) {
+            if (mid === "pack-install-modal") stopAiBuilderRun();
+            if (mid === "skill-editor-modal") stopSkillAiRun();
+            el.hidden = true;
+          }
         }
         if ($("sidebar").classList.contains("open")) setSidebarOpen(false);
       }

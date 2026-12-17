@@ -352,13 +352,16 @@ char *prompt_build(const ProtocolProfile *p) {
                 out,
                 "- **Subagents (`&sub`):** Delegate independent exploration (`role=explore`), "
                 "parallel edits (`role=work owns=<globs>`), or independent critique "
-                "(`role=review`, no `fork`) with a self-contained English brief. Use `&wait` to "
-                "collect `§from` reports, `&submsg` to follow up, and `&subfree <name1>,<name2>` "
-                "to free finished subagents once no longer needed (before `&final`). "
-                "Subagents (depth >= 1) already know protocol syntax and `&report` — put all "
-                "findings directly inside the `&report` body (never empty, never write "
-                "`.colosseum/reports/` manually) and do not put unescaped `&report` or `&end` "
-                "lines at column 0 inside a `&sub` brief.\n"
+                "(`role=review`, no `fork`) with a self-contained English brief. Subagents "
+                "(`depth = 1`) inherit your enabled packs & skills (respecting disabled packs), "
+                "share the workspace filesystem (so parallel `role=work` must use non-overlapping "
+                "`owns=`), and cannot spawn nested subagents. Use `&wait [all|from=a,b]` to "
+                "collect `§from` reports (use `&read` on the saved `report=` path if truncated), "
+                "`&submsg` to follow up, and `&subfree <name1>,<name2>` to free finished subagents "
+                "once no longer needed (may be paired with `&final`). Subagents already know "
+                "protocol syntax and `&report` — put all findings directly inside the `&report` "
+                "body (never empty, never write `.colosseum/reports/` manually) and do not put "
+                "unescaped `&report` or `&end` lines at column 0 inside a `&sub` brief.\n"
                 "- **Critique (`role=review`):** For UI/design or requested reviews, spawn a fresh "
                 "critic (`&sub critic role=review`) with `&skill design-review`; max 3 rounds per turn.\n");
         }

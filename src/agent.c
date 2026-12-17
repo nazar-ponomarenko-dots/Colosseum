@@ -355,10 +355,19 @@ void agent_apply_config_mode(ProtocolProfile *p, const ColoConfig *cfg) {
 }
 
 static ProtocolProfile *make_subagent_profile(const Agent *parent, const char *role) {
-    ProtocolProfile *p = profile_new_default();
-    profile_set_thoughts(p, parent->profile->thoughts);
-    if (parent->profile->vision == VISION_NONE) {
-        profile_set_pack_enabled(p, "vision", false);
+    ProtocolProfile *p =
+        (parent && parent->profile) ? profile_clone(parent->profile) : profile_new_default();
+    // Subagents always run the plain-text & protocol (never plain chat mode or parent persona prose),
+    // while inheriting all enabled/disabled packs (including custom Lua/INI packs & addon skills)
+    // and respecting parent persona pack restrictions!
+    p->plain_chat = false;
+    profile_set_system_prompt(p, "", false);
+    profile_set_identity(p, "Colosseum", "a subagent worker");
+    if (parent && parent->profile) {
+        profile_set_thoughts(p, parent->profile->thoughts);
+        if (parent->profile->vision == VISION_NONE) {
+            profile_set_pack_enabled(p, "vision", false);
+        }
     }
     profile_set_status(p, false);
     profile_set_say(p, false, false);
@@ -370,7 +379,9 @@ static ProtocolProfile *make_subagent_profile(const Agent *parent, const char *r
     profile_set_command_enabled(p, "subfree", false);
     profile_set_command_enabled(p, "timer", false);
     profile_set_command_enabled(p, "wait", false);
-    profile_set_command_enabled(p, "patch", true);
+    if (profile_has_pack_enabled(p, PACK_FS)) {
+        profile_set_command_enabled(p, "patch", true);
+    }
     profile_set_command_enabled(p, "report", true);
 
     if (g_str_equal(role, "explore")) {
@@ -2922,13 +2933,65 @@ static char *format_waiting_status(Agent *a) {
     return g_string_free(s, false);
 }
 
+static bool any_named_subagent_working(Agent *a, GHashTable *want_names) {
+    if (!a || !a->subagents || !want_names) {
+        return false;
+    }
+    bool working = false;
+    g_mutex_lock(&a->swarm_lock);
+    GHashTableIter it;
+    gpointer k, v;
+    g_hash_table_iter_init(&it, want_names);
+    while (g_hash_table_iter_next(&it, &k, &v)) {
+        const char *name = k;
+        SubAgent *sub = g_hash_table_lookup(a->subagents, name);
+        if (sub) {
+            g_mutex_lock(&sub->lock);
+            bool w = (sub->state == SUB_STATE_WORKING);
+            g_mutex_unlock(&sub->lock);
+            if (w) {
+                working = true;
+                break;
+            }
+        }
+    }
+    g_mutex_unlock(&a->swarm_lock);
+    return working;
+}
+
+static char *format_wait_collected(GPtrArray *collected) {
+    GString *s = g_string_new(NULL);
+    g_string_append_printf(s, "wait: %u event%s", collected->len, collected->len == 1 ? "" : "s");
+    for (guint i = 0; i < collected->len; i++) {
+        g_string_append_printf(s, "\n%s", (const char *)collected->pdata[i]);
+    }
+    return g_string_free(s, false);
+}
+
 static char *do_wait(Agent *a, const char *arg, const AgentCallbacks *cb, const char **kind) {
     g_autoptr(GPtrArray) toks = tools_tokenize(arg ? arg : "");
     int timeout_sec = 600;
+    bool wait_all = false;
+    g_autoptr(GHashTable) want_names = NULL;
     for (guint i = 0; i < toks->len; i++) {
         const char *t = toks->pdata[i];
         if (g_str_has_prefix(t, "t=")) {
             timeout_sec = CLAMP(atoi(t + 2), 1, 600);
+        } else if (g_str_equal(t, "all")) {
+            wait_all = true;
+        } else if (g_str_equal(t, "any")) {
+            wait_all = false;
+        } else if (g_str_has_prefix(t, "from=") && t[5]) {
+            if (!want_names) {
+                want_names = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+            }
+            g_auto(GStrv) parts = g_strsplit(t + 5, ",", -1);
+            for (char **pp = parts; *pp; pp++) {
+                char *nm = g_strstrip(*pp);
+                if (*nm) {
+                    g_hash_table_add(want_names, g_strdup(nm));
+                }
+            }
         } else if (g_ascii_isdigit(*t)) {
             timeout_sec = CLAMP(atoi(t), 1, 600);
         }
@@ -2936,22 +2999,35 @@ static char *do_wait(Agent *a, const char *arg, const AgentCallbacks *cb, const 
 
     gint64 deadline = g_get_monotonic_time() + (gint64)timeout_sec * G_USEC_PER_SEC;
     g_autofree char *last_status = NULL;
+    g_autoptr(GPtrArray) collected = g_ptr_array_new_with_free_func(g_free);
 
     for (;;) {
         if (agent_queue_len(a) > 0) {
             *kind = "out";
+            if (collected->len > 0) {
+                g_autofree char *base = format_wait_collected(collected);
+                return g_strdup_printf(
+                    "%s\nwait: interrupted by incoming user message (remaining tasks still running)",
+                    base);
+            }
             return g_strdup(
                 "wait: interrupted by incoming user message (background tasks still running)");
         }
         g_autoptr(GPtrArray) evs = drain_ready_async_events(a);
-        if (evs->len > 0) {
-            GString *s = g_string_new(NULL);
-            g_string_append_printf(s, "wait: %u event%s", evs->len, evs->len == 1 ? "" : "s");
-            for (guint i = 0; i < evs->len; i++) {
-                g_string_append_printf(s, "\n%s", (const char *)evs->pdata[i]);
-            }
+        for (guint i = 0; evs && i < evs->len; i++) {
+            g_ptr_array_add(collected, g_steal_pointer(&evs->pdata[i]));
+        }
+
+        bool still_waiting = false;
+        if (want_names && g_hash_table_size(want_names) > 0) {
+            still_waiting = any_named_subagent_working(a, want_names);
+        } else if (wait_all) {
+            still_waiting = has_working_subagents(a);
+        }
+
+        if (collected->len > 0 && !still_waiting) {
             *kind = "out";
-            return g_string_free(s, false);
+            return format_wait_collected(collected);
         }
         if (g_atomic_int_get(&a->cancel)) {
             *kind = "err";
@@ -2961,9 +3037,17 @@ static char *do_wait(Agent *a, const char *arg, const AgentCallbacks *cb, const 
         g_mutex_lock(&a->swarm_lock);
         bool any_timers = a->timers->len > 0;
         g_mutex_unlock(&a->swarm_lock);
-        if (!has_working_subagents(a) && !any_timers && !tool_context_has_running_bg(a->tools)) {
+        if (!still_waiting && !has_working_subagents(a) && !any_timers &&
+            !tool_context_has_running_bg(a->tools)) {
             *kind = "out";
+            if (collected->len > 0) {
+                return format_wait_collected(collected);
+            }
             return g_strdup("wait: 0 events (no active subagents, background jobs, or timers)");
+        }
+        if (want_names && !still_waiting && collected->len == 0) {
+            *kind = "out";
+            return g_strdup("wait: 0 events (requested subagents are not currently working)");
         }
         if (cb && cb->on_status) {
             g_autofree char *ws = format_waiting_status(a);
@@ -2976,6 +3060,11 @@ static char *do_wait(Agent *a, const char *arg, const AgentCallbacks *cb, const 
         gint64 now = g_get_monotonic_time();
         if (now >= deadline) {
             *kind = "out";
+            if (collected->len > 0) {
+                g_autofree char *base = format_wait_collected(collected);
+                return g_strdup_printf("%s\nwait: timeout after %ds (partial results)", base,
+                                       timeout_sec);
+            }
             return g_strdup_printf("wait: timeout after %ds (0 events)", timeout_sec);
         }
         if (agent_queue_len(a) > 0) {
@@ -4418,8 +4507,8 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
 
         g_autoptr(GPtrArray) tool_events = g_ptr_array_new_with_free_func(tool_event_free);
         g_autoptr(GString) reply = g_string_new(NULL);
-        bool had_actions = false, has_say = false, has_final = false, has_ask = false,
-             has_todo = false;
+        bool had_actions = false, had_non_cleanup_actions = false, has_say = false,
+             has_final = false, has_ask = false, has_todo = false;
 
         if (batch->issue && g_str_equal(batch->issue, "parse")) {
             parse_errors++;
@@ -4482,6 +4571,7 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
                         g_string_append_printf(reply, "§out ask\n%s: %s (auto)\n", blk->argument,
                                                g_strstrip(first));
                         had_actions = true;
+                        had_non_cleanup_actions = true;
                     }
                     break;
                 }
@@ -4489,6 +4579,10 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
                     continue;
                 }
                 had_actions = true;
+                bool is_cleanup_cmd = g_str_equal(blk->name, "subfree");
+                if (!is_cleanup_cmd) {
+                    had_non_cleanup_actions = true;
+                }
                 bool is_cancelled = g_atomic_int_get(&a->cancel) != 0;
                 if (failures->len > 0 &&
                     batch_blocked_by_prior_failure(failures, blk, is_cancelled)) {
@@ -4532,6 +4626,7 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
                     g_string_append_printf(reply, "§%s %s\n", kind, esc);
                 }
                 if (g_str_equal(kind, "err")) {
+                    had_non_cleanup_actions = true;
                     BatchFailure bf = {
                         .name = blk->name,
                         .arg = blk->argument ? blk->argument : "",
@@ -4550,6 +4645,7 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
             }
             if (batch->issue && g_str_equal(batch->issue, "truncated")) {
                 had_actions = true;
+                had_non_cleanup_actions = true;
                 g_string_append_printf(
                     reply,
                     "§err truncated: output hit max_tokens (%s). All earlier commands in this "
@@ -4593,14 +4689,15 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
         if (had_actions) {
             cycle_had_actions = true;
             say_only_nudges = 0;
-            if (has_final) {
+            if (has_final && had_non_cleanup_actions) {
                 g_string_append(
                     reply,
-                    "§note: action commands ran after &final, so your turn continues. Use &say "
-                    "for mid-task notes and &final (without action commands) only when finished.\n");
+                    "§note: action commands ran alongside &final, so your turn continues. Use &say "
+                    "for mid-task notes and &final (without action commands, except &subfree cleanup) "
+                    "only when finished.\n");
             }
         }
-        if (has_final && !had_actions) {
+        if (has_final && !had_non_cleanup_actions) {
             cycle_final = true;
         }
         if (has_todo) {
@@ -4668,7 +4765,8 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
             g_ptr_array_unref(images);
         }
 
-        if (!had_actions && !had_issue && !had_trailing && !had_queued_user) {
+        bool turn_needs_continue = had_non_cleanup_actions || (had_actions && !has_final);
+        if (!turn_needs_continue && !had_issue && !had_trailing && !had_queued_user) {
             // Spec §2.5 & §7.7: implicit &wait at depth 0 if subagents are still working and no &final!
             if (!has_final && has_working_subagents(a)) {
                 const char *wk = "out";

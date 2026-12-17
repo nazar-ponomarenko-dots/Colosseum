@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(Colosseum VERSION 1.6.5 LANGUAGES C)
+project(Colosseum VERSION 1.6.6 LANGUAGES C)
 set(CMAKE_C_STANDARD 23)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
@@ -69,7 +69,8 @@ if(NOT COLOSSEUM_ONLY_SERVER)
       ${CMAKE_CURRENT_SOURCE_DIR}/web/app.js
       ${CMAKE_CURRENT_SOURCE_DIR}/web/mark.svg
       ${CMAKE_CURRENT_SOURCE_DIR}/docs/addons.md
-    COMMENT "Embedding web UI assets and addon reference docs into web_assets.h")
+      ${CMAKE_CURRENT_SOURCE_DIR}/docs/skills.md
+    COMMENT "Embedding web UI assets and addon/skill reference docs into web_assets.h")
 
   add_library(arena_core
     src/updater.c

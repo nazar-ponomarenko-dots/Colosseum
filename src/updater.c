@@ -17,7 +17,7 @@
 #endif
 
 #ifndef COLOSSEUM_VERSION
-#define COLOSSEUM_VERSION "1.6.5"
+#define COLOSSEUM_VERSION "1.6.6"
 #endif
 
 #ifdef COLOSSEUM_SERVER_ONLY
@@ -42,6 +42,7 @@ static GMutex g_upd_lock;
 static char **g_saved_argv = NULL;
 static int g_saved_argc = 0;
 static char *g_saved_cwd = NULL;
+static char *g_saved_self_exe = NULL;
 static bool g_restart_requested = false;
 static char *g_restart_stage_dir = NULL;
 static bool g_restart_strip_open = false;
@@ -61,6 +62,16 @@ void updater_set_launch_args(int argc, char **argv) {
     }
     g_free(g_saved_cwd);
     g_saved_cwd = g_get_current_dir();
+    if (!g_saved_self_exe) {
+        g_mutex_unlock(&g_upd_lock);
+        char *exe = updater_self_exe_path();
+        g_mutex_lock(&g_upd_lock);
+        if (!g_saved_self_exe && exe && *exe) {
+            g_saved_self_exe = exe;
+        } else {
+            g_free(exe);
+        }
+    }
     g_mutex_unlock(&g_upd_lock);
 }
 
@@ -172,6 +183,13 @@ char *updater_self_exe_path(void) {
     ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
     if (n > 0) {
         buf[n] = '\0';
+        // After atomic rename() during in-place self-update on Linux, /proc/self/exe ends with
+        // " (deleted)" even though the new binary is now at the original path.
+        const char *del = " (deleted)";
+        size_t dlen = strlen(del);
+        if ((size_t)n > dlen && g_str_has_suffix(buf, del)) {
+            buf[(size_t)n - dlen] = '\0';
+        }
         return g_strdup(buf);
     }
     return NULL;
@@ -854,7 +872,13 @@ static char *ps_escape_single(const char *s) {
 #endif
 
 bool updater_execute_restart(const char *stage_dir, bool strip_open, bool is_tui, char **err_out) {
-    g_autofree char *self_exe = updater_self_exe_path();
+    g_mutex_lock(&g_upd_lock);
+    g_autofree char *self_exe = g_saved_self_exe ? g_strdup(g_saved_self_exe) : NULL;
+    g_mutex_unlock(&g_upd_lock);
+    if (!self_exe || !*self_exe) {
+        g_free(self_exe);
+        self_exe = updater_self_exe_path();
+    }
     if (!self_exe || !*self_exe) {
         if (err_out) {
             *err_out = g_strdup("Cannot resolve executable path for restart");
@@ -1050,7 +1074,11 @@ bool updater_execute_restart(const char *stage_dir, bool strip_open, bool is_tui
         char *rm_argv[] = {(char *)"rm", (char *)"-rf", (char *)stage_dir, NULL};
         g_spawn_sync(NULL, rm_argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, NULL, NULL, NULL);
     }
-    (void)is_tui;
+    if (!is_tui) {
+        fprintf(stderr, "\nApplying Colosseum update and restarting...\n");
+        fflush(stderr);
+        fflush(stdout);
+    }
     g_ptr_array_add(rargs, NULL);
     execv(self_exe, (char **)rargs->pdata);
     if (err_out) {
