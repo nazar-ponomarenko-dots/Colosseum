@@ -4208,7 +4208,9 @@ static void self_modification_test(void) {
     g_assert_false(g_file_test(wsk_file, G_FILE_TEST_EXISTS));
     g_string_free(wsk_del.body, true);
 
-    // 2b. pack_save INI: validated, installed, live-enabled, prompt refreshed.
+    // 2b. pack_save INI: validated, installed, live-enabled without changing the cached prefix.
+    const LlmMessage *sys_msg = a->history->pdata[0];
+    g_autofree char *prefix_before = g_strdup(sys_msg->content);
     const char *ini_pack =
         "[pack]\n"
         "name = demo-pack\n"
@@ -4237,8 +4239,13 @@ static void self_modification_test(void) {
     g_autofree char *prompt_pack = prompt_build(a->profile);
     g_assert_nonnull(strstr(prompt_pack, "&demo <x>"));
     g_assert_nonnull(strstr(prompt_pack, "Use &demo before answering."));
-    const LlmMessage *sys_msg = a->history->pdata[0];
-    g_assert_nonnull(strstr(sys_msg->content, "&demo <x>"));
+    // Live pack activation must not rewrite the system prefix (that would invalidate the KV cache);
+    // the new command/instructions are delivered as a runtime delta in the tool result instead.
+    g_assert_cmpstr(sys_msg->content, ==, prefix_before);
+    g_assert_null(strstr(sys_msg->content, "&demo <x>"));
+    g_assert_nonnull(strstr(pk_out, "Runtime pack update"));
+    g_assert_nonnull(strstr(pk_out, "&demo <x>"));
+    g_assert_nonnull(strstr(pk_out, "Use &demo before answering."));
     Block demo_blk = {.name = "demo", .argument = "hi", .body = g_string_new("")};
     g_autofree char *demo_out = tool_execute_with_profile(a->tools, a->profile, &demo_blk, &kind);
     g_assert_cmpstr(kind, ==, "out");
@@ -4252,6 +4259,8 @@ static void self_modification_test(void) {
     g_autofree char *pk_off_out = agent_exec_runtime_command(a, &pk_off, NULL, &kind);
     g_assert_cmpstr(kind, ==, "out");
     g_assert_nonnull(strstr(pk_off_out, "disabled (live)"));
+    g_assert_nonnull(strstr(pk_off_out, "disabled commands:"));
+    g_assert_nonnull(strstr(pk_off_out, "&demo <x>"));
     g_assert_false(profile_has_command(a->profile, "demo"));
     g_autofree char *prompt_off = prompt_build(a->profile);
     g_assert_null(strstr(prompt_off, "&demo <x>"));
@@ -4260,6 +4269,7 @@ static void self_modification_test(void) {
     g_autofree char *pk_on_out = agent_exec_runtime_command(a, &pk_on, NULL, &kind);
     g_assert_cmpstr(kind, ==, "out");
     g_assert_nonnull(strstr(pk_on_out, "enabled (live)"));
+    g_assert_nonnull(strstr(pk_on_out, "available commands:"));
     g_assert_true(profile_has_command(a->profile, "demo"));
     g_string_free(pk_on.body, true);
     Block builtin_toggle = {.name = "pack_enable",

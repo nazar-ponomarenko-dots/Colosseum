@@ -3277,6 +3277,50 @@ static char *do_selfmod_skill_delete(Agent *a, const char *arg, const char **kin
                            scope_set ? (ws ? "workspace" : "global") : "first match");
 }
 
+static char *selfmod_pack_runtime_note(Agent *a, const char *pack_name, bool enabled) {
+    if (!a || !a->profile || !pack_name || !*pack_name) {
+        return g_strdup("");
+    }
+    PackInfo *pk = profile_find_pack(a->profile, pack_name);
+    GString *s = g_string_new(NULL);
+    g_string_append_printf(
+        s,
+        "\nRuntime pack update (authoritative until next compaction; earlier prompt prefix kept "
+        "unchanged to preserve the KV cache):\npack %s: %s\n",
+        pack_name, enabled ? "ENABLED" : "DISABLED");
+    if (pk && pk->instructions && *pk->instructions) {
+        g_string_append_printf(s, "instructions:\n%s\n", pk->instructions);
+    }
+    bool any_cmd = false;
+    for (guint i = 0; a->profile->commands && i < a->profile->commands->len; i++) {
+        const CommandSpec *c = a->profile->commands->pdata[i];
+        if (!c->custom || !c->pack_name || g_ascii_strcasecmp(c->pack_name, pack_name) != 0) {
+            continue;
+        }
+        if (!any_cmd) {
+            g_string_append(s, enabled ? "available commands:\n" : "disabled commands:\n");
+            any_cmd = true;
+        }
+        g_string_append_printf(s, "  - %s - %s\n",
+                               (c->signature && *c->signature) ? c->signature : c->name,
+                               c->description ? c->description : "");
+    }
+    bool any_skill = false;
+    for (guint i = 0; a->profile->addon_skills && i < a->profile->addon_skills->len; i++) {
+        const AddonSkill *sk = a->profile->addon_skills->pdata[i];
+        if (!sk->pack_name || g_ascii_strcasecmp(sk->pack_name, pack_name) != 0) {
+            continue;
+        }
+        if (!any_skill) {
+            g_string_append(s, "bundled skills (load with &skill <name>):\n");
+            any_skill = true;
+        }
+        g_string_append_printf(s, "  - %s - %s\n", sk->name ? sk->name : "",
+                               (sk->summary && *sk->summary) ? sk->summary : "skill");
+    }
+    return g_string_free(s, false);
+}
+
 static char *do_selfmod_pack_save(Agent *a, const char *arg, const char *body,
                                   const char **kind) {
     if (!a || !a->profile) {
@@ -3351,13 +3395,13 @@ static char *do_selfmod_pack_save(Agent *a, const char *arg, const char *body,
     PackInfo *pk = profile_find_pack(a->profile, installed_name);
     bool live = pk && pk->enabled;
     g_autofree char *path = (pk && pk->source_path) ? g_strdup(pk->source_path) : g_strdup("");
-    agent_refresh_system_prompt(a);
     *kind = "out";
     if (live) {
+        g_autofree char *note = selfmod_pack_runtime_note(a, installed_name, true);
         return g_strdup_printf(
-            "pack %s saved (%s scope): %s\nlive: enabled; prompt refreshed and its commands are "
-            "available immediately.",
-            installed_name, ws ? "workspace" : "global", path);
+            "pack %s saved (%s scope): %s\nlive: enabled; commands are available immediately "
+            "(system prompt prefix preserved; KV cache stays warm).%s",
+            installed_name, ws ? "workspace" : "global", path, note ? note : "");
     }
     return g_strdup_printf(
         "pack %s saved (%s scope): %s\nlive: disabled; activate it with &pack_enable %s.",
@@ -3414,10 +3458,11 @@ static char *do_selfmod_pack_enable(Agent *a, const char *arg, const char **kind
         *kind = "err";
         return g_strdup_printf("pack_enable: failed to change pack %s", pk->name);
     }
-    agent_refresh_system_prompt(a);
+    g_autofree char *note = selfmod_pack_runtime_note(a, pk->name, enable);
     *kind = "out";
-    return g_strdup_printf("pack %s %s (live); prompt refreshed.", pk->name,
-                           enable ? "enabled" : "disabled");
+    return g_strdup_printf(
+        "pack %s %s (live); system prompt prefix preserved (KV cache stays warm).%s", pk->name,
+        enable ? "enabled" : "disabled", note ? note : "");
 }
 
 static char *do_selfmod_persona_save(Agent *a, const char *arg, const char *body,
@@ -3496,7 +3541,9 @@ static char *do_selfmod_persona_save(Agent *a, const char *arg, const char *body
     }
     PackInfo *pk = profile_find_pack(a->profile, installed_name);
     g_autofree char *path = (pk && pk->source_path) ? g_strdup(pk->source_path) : g_strdup("");
-    agent_refresh_system_prompt(a);
+    if (is_active) {
+        agent_refresh_system_prompt(a);
+    }
     *kind = "out";
     return g_strdup_printf(
         "persona %s saved (%s scope): %s\nNOT activated: personas are never activated live by "

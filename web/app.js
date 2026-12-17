@@ -2668,18 +2668,29 @@
     // Stats
     const st = (sess && sess.stats) || (state.status && state.status.stats) || {};
     const totalTok = (st.total_prompt_tokens || 0) + (st.total_completion_tokens || 0);
-    $("composer-tokens").textContent = `${totalTok.toLocaleString()} tokens`;
-    $("topbar-cache-text").textContent = `${st.cache_hit_pct || 0}% cache`;
     const effCtx = (state.status && state.status.effective_context_window) || 128000;
     const ctxAuto = !state.status || state.status.context_window_auto !== false;
     const lastPrompt = st.last_prompt_tokens || 0;
     const ctxPct = effCtx > 0 && lastPrompt > 0 ? Math.min(100, Math.round((lastPrompt * 100) / effCtx)) : 0;
+    const ctxTrigger = Math.floor((effCtx * 85) / 100);
+    const composerTok = $("composer-tokens");
+    if (composerTok) {
+      composerTok.textContent = lastPrompt > 0
+        ? `ctx ${ctxPct}% · ${lastPrompt.toLocaleString()} / ${effCtx.toLocaleString()} tok`
+        : `ctx 0% · ${Math.round(effCtx / 1000)}k window`;
+      composerTok.title = `Context: ${lastPrompt.toLocaleString()} / ${effCtx.toLocaleString()} tokens (${ctxPct}%, ${ctxAuto ? "auto" : "manual"}), auto-compact at 85% (~${ctxTrigger.toLocaleString()}) · total ${totalTok.toLocaleString()} tokens`;
+    }
+    if ($("topbar-context-text")) {
+      $("topbar-context-text").textContent = `ctx ${ctxPct}%`;
+      $("topbar-context-pill").title = `Context window: ${lastPrompt.toLocaleString()} / ${effCtx.toLocaleString()} tokens (${ctxPct}%, ${ctxAuto ? "auto" : "manual"}) · auto-compact at 85%`;
+    }
+    $("topbar-cache-text").textContent = `${st.cache_hit_pct || 0}% cache`;
     $("insp-stats").innerHTML = `
       <div class="stat-grid">
         <div class="stat-tile"><div class="stat-label">KV Cache Hit</div><div class="stat-val">${st.cache_hit_pct || 0}%</div></div>
         <div class="stat-tile"><div class="stat-label">Epoch / Steps</div><div class="stat-val">${st.epoch || 1} / ${st.steps || 0}</div></div>
-        <div class="stat-tile"><div class="stat-label">Context (${ctxAuto ? "auto" : "manual"})</div><div class="stat-val">${ctxPct}% of ${Math.round(effCtx / 1000)}k</div></div>
-        <div class="stat-tile"><div class="stat-label">Auto-Compact</div><div class="stat-val">85% (${st.compactions || 0}×)</div></div>
+        <div class="stat-tile"><div class="stat-label">Context ${ctxPct}% (${ctxAuto ? "auto" : "manual"})</div><div class="stat-val">${lastPrompt.toLocaleString()} / ${effCtx.toLocaleString()}</div></div>
+        <div class="stat-tile"><div class="stat-label">Auto-Compact</div><div class="stat-val">85% (~${ctxTrigger.toLocaleString()}) · ${st.compactions || 0}×</div></div>
         <div class="stat-tile"><div class="stat-label">Prompt Tokens</div><div class="stat-val">${(st.total_prompt_tokens || 0).toLocaleString()}</div></div>
         <div class="stat-tile"><div class="stat-label">Cached Tokens</div><div class="stat-val">${(st.total_cached_tokens || 0).toLocaleString()}</div></div>
         <div class="stat-tile"><div class="stat-label">Output Tokens</div><div class="stat-val">${(st.total_completion_tokens || 0).toLocaleString()}</div></div>

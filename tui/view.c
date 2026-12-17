@@ -3090,11 +3090,16 @@ static void sidebar(UI *u, int x, int y, int w, int h, bool compact, gint64 now)
     if (!compact && u->agent && u->agent->stats.total_prompt_tokens > 0) {
         const AgentStats *st = &u->agent->stats;
         int pct = (int)((st->total_cached_tokens * 100) / MAX(1, st->total_prompt_tokens));
+        int eff_cw = u->config ? llm_effective_context_window(u->config, NULL) : 0;
+        int ctx_pct = (eff_cw > 0 && st->last_prompt_tokens > 0)
+                          ? (int)MIN(100, ((gint64)st->last_prompt_tokens * 100) / eff_cw)
+                          : 0;
         g_autofree char *meta =
             st->epoch > 1
-                ? g_strdup_printf("Epoch %d · %.1fk tok · %d%% cache", st->epoch,
-                                  st->last_prompt_tokens / 1000.0, pct)
-                : g_strdup_printf("%.1fk tok · %d%% cache", st->last_prompt_tokens / 1000.0, pct);
+                ? g_strdup_printf("Epoch %d · %.1fk tok · ctx %d%% · %d%% cache", st->epoch,
+                                  st->last_prompt_tokens / 1000.0, ctx_pct, pct)
+                : g_strdup_printf("%.1fk tok · ctx %d%% · %d%% cache",
+                                  st->last_prompt_tokens / 1000.0, ctx_pct, pct);
         add_hit(u, x + inset, title_y + 2, inner, HIT_SHOW_STATUS, 0, NULL, true, false);
         label_marquee(u, x + inset, title_y + 2, inner, MUTED, false, meta,
                       hovered(u, x + inset, title_y + 2, inner), now);

@@ -2,6 +2,14 @@
 
 All notable changes to Colosseum (`colo`) are documented in this file.
 
+## [1.6.10] - 2026-12-16
+
+### Added
+- **Context-Window Fill Percentage in TUI & WebUI:** TUI sidebar now shows `ctx N%` next to prompt tokens and cache hit rate; WebUI topbar adds a live `ctx N%` pill, the composer displays `ctx N% · used / limit tok` (with full tooltip including auto-compact threshold and total tokens), and the Inspector Context tile shows exact `used / limit` tokens. Values use the effective context window (provider metadata / embedded models.dev catalog / manual override) and last prompt tokens.
+
+### Fixed
+- **KV-Cache Preservation for Runtime Self-Modification:** Agent-created skills and live pack activation no longer rewrite the system prompt prefix mid-epoch. `&skill_save` only writes the skill file (loadable immediately with `&skill <name>`), and `&pack_save` / `&pack_enable` update the live profile and return a `Runtime pack update` delta in the tool result (enabled/disabled commands, signatures, descriptions, instructions and bundled skills) while keeping the system message unchanged, so provider prompt/KV cache stays warm. Persona save refreshes the prompt only when the currently active persona itself is updated.
+
 ## [1.6.9] - 2026-12-16
 
 ### Added
