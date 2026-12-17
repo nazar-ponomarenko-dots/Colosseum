@@ -5,7 +5,9 @@
 #include "mcp.h"
 #include "server.h"
 #include "themes.h"
+#ifndef COLOSSEUM_SERVER_ONLY
 #include "ui.h"
+#endif
 #include "updater.h"
 #include <errno.h>
 #include <getopt.h>
@@ -21,7 +23,7 @@
 #endif
 
 #ifndef COLOSSEUM_VERSION
-#define COLOSSEUM_VERSION "1.6.3"
+#define COLOSSEUM_VERSION "1.6.4"
 #endif
 
 static int replay(Session *s, const char *path, Finish finish, bool verbose) {
@@ -1052,15 +1054,23 @@ int main(int argc, char **argv) {
     const char *cli_model_review = NULL, *cli_model_title = NULL;
     const char *cli_gladius_bin = NULL, *cli_gladius_account = NULL;
     bool cli_gladius = false;
+#ifndef COLOSSEUM_SERVER_ONLY
     bool motion = getenv("COLOSSEUM_REDUCED_MOTION") == NULL;
+#endif
     Finish finish = COMPLETE;
     bool verbose = false, print_prompt = false, compact_between = false;
     bool json_out = false, stdio_mode = false, load_default_packs = true;
     bool serve_mode = false, daemon_mode = false, api_only = false, open_browser = false;
+#ifdef COLOSSEUM_SERVER_ONLY
+    api_only = true;
+#endif
     bool daemon_with_http = false, daemon_no_stdin = false;
     const char *srv_host = "127.0.0.1";
     int srv_port = 4096;
     const char *srv_token = getenv("COLOSSEUM_SERVER_TOKEN");
+    if (!srv_token || !*srv_token) {
+        srv_token = getenv("COLOSSEUM_ACCESS_KEY");
+    }
     const char *srv_cors = "*";
     const char *srv_web_dir = NULL;
     int wake_interval_sec = 0;
@@ -1202,14 +1212,20 @@ int main(int argc, char **argv) {
                 }
             }
             return run_cli_update(check_only);
-        } else if (g_str_equal(argv[1], "serve")) {
+        } else if (g_str_equal(argv[1], "serve") || g_str_equal(argv[1], "server")) {
             serve_mode = true;
             argv[1] = argv[0];
             argv++;
             argc--;
         } else if (g_str_equal(argv[1], "web")) {
             serve_mode = true;
+#ifdef COLOSSEUM_SERVER_ONLY
+            fprintf(stderr,
+                    "colo-server: server-only build has no embedded Web UI; starting headless API server.\n");
+            open_browser = false;
+#else
             open_browser = true;
+#endif
             argv[1] = argv[0];
             argv++;
             argc--;
@@ -1255,6 +1271,7 @@ int main(int argc, char **argv) {
         OPT_API_ONLY,
         OPT_OPEN,
         OPT_TOKEN,
+        OPT_NO_AUTH,
         OPT_CORS,
         OPT_WEB_DIR,
         OPT_GLADIUS,
@@ -1301,10 +1318,13 @@ int main(int argc, char **argv) {
         {"serve", 0, NULL, OPT_SERVE},
         {"web", 0, NULL, OPT_WEB},
         {"host", 1, NULL, OPT_HOST},
+        {"bind", 1, NULL, OPT_HOST},
         {"port", 1, NULL, OPT_PORT},
         {"api-only", 0, NULL, OPT_API_ONLY},
         {"open", 0, NULL, OPT_OPEN},
         {"token", 1, NULL, OPT_TOKEN},
+        {"access-key", 1, NULL, OPT_TOKEN},
+        {"no-auth", 0, NULL, OPT_NO_AUTH},
         {"cors", 1, NULL, OPT_CORS},
         {"web-dir", 1, NULL, OPT_WEB_DIR},
         {"gladius", 0, NULL, OPT_GLADIUS},
@@ -1400,10 +1420,15 @@ int main(int argc, char **argv) {
             }
             break;
         case OPT_OPEN:
+#ifndef COLOSSEUM_SERVER_ONLY
             open_browser = true;
+#endif
             break;
         case OPT_TOKEN:
             srv_token = optarg;
+            break;
+        case OPT_NO_AUTH:
+            srv_token = NULL;
             break;
         case OPT_CORS:
             srv_cors = optarg;
@@ -1445,7 +1470,9 @@ int main(int argc, char **argv) {
             verbose = true;
             break;
         case 'n':
+#ifndef COLOSSEUM_SERVER_ONLY
             motion = false;
+#endif
             break;
         case 'f':
             if (!finish_parse(optarg, &finish)) {
@@ -1545,9 +1572,44 @@ int main(int argc, char **argv) {
             print_prompt = true;
             break;
         case 'V':
+#ifdef COLOSSEUM_SERVER_ONLY
+            puts("Colosseum Server (colo-server) " COLOSSEUM_VERSION);
+#else
             puts("Colosseum Harness (colo) " COLOSSEUM_VERSION);
+#endif
             return 0;
         case 'h':
+#ifdef COLOSSEUM_SERVER_ONLY
+            puts("Colosseum Server (colo-server) " COLOSSEUM_VERSION " — lightweight headless API server (no WebUI, no TUI)\n\n"
+                 "HTTP/SSE API Server (default mode):\n"
+                 "  colo-server [--host|--bind 127.0.0.1|0.0.0.0|::|IP] [--port 4096]\n"
+                 "              [--token|--access-key KEY[,KEY2,...] | --no-auth] [--cors ORIGIN]\n"
+                 "              [--mode|--persona agent-coding|chat|custom|<persona>]\n"
+                 "              [--root DIR] [--memory] [--system-prompt TEXT|@FILE] [--replace-prompt]\n"
+                 "              [--api openai|anthropic|google] [--base-url URL] [--api-key KEY]\n"
+                 "              [--model ID] [--effort off|low|medium|high]\n"
+                 "              [--model-explore ID] [--model-work ID] [--model-review ID] [--model-title ID]\n"
+                 "              [--wake-every 5m] [--wake-prompt TEXT]\n\n"
+                 "Autonomous Daemon, Stdio & Headless CLI:\n"
+                 "  colo-server daemon [--mode <persona>] [--wake-every 5m] [--prompt KICKOFF]\n"
+                 "                     [--host IP] [--port PORT] [--token KEY] [--no-stdin]\n"
+                 "  colo-server stdio  [--root DIR]            (NDJSON stdin/stdout backend engine)\n"
+                 "  colo-server --prompt TEXT [--json] [--compact-between] [--verbose]\n"
+                 "  colo-server --replay FILE|- [--verbose] [--finish complete|length|error|filter|unknown]\n\n"
+                 "Modes, Personas, Packs & Updates:\n"
+                 "  colo-server mode   [list | agent-coding | chat | custom | <persona>]\n"
+                 "  colo-server pack   install <file.lua|file.ini|folder|url> [--workspace]\n"
+                 "  colo-server pack   list | colo-server pack remove <name>\n"
+                 "  colo-server update [--check]               (update server-only binary from GitHub)\n"
+                 "  colo-server [--profile FILE] [--pack-file FILE] [--pack-dir DIR] [--no-default-packs]\n"
+                 "              [--packs all|none|core,fs,exec,web,vision,subagents,skills,mcp,<custom>]\n"
+                 "              [--enable-pack NAME,...] [--disable-pack NAME,...]\n"
+                 "              [--enable CMD,...] [--disable CMD,...] [--print-prompt]\n"
+                 "              [--name NAME] [--role ROLE] [--no-thoughts|--with-thoughts]\n"
+                 "              [--no-status] [--no-say] [--no-ask] [--no-plan] [--no-todo] [--no-scratch]\n\n"
+                 "Environment:\n"
+                 "  COLOSSEUM_SERVER_TOKEN / COLOSSEUM_ACCESS_KEY  Comma-separated access key(s)");
+#else
             puts("Colosseum Harness (colo) " COLOSSEUM_VERSION "\n\n"
                  "TUI & Chat:\n"
                  "  colo [--mode agent-coding|chat|custom|<persona>] [--system-prompt TEXT|@FILE]\n"
@@ -1557,8 +1619,8 @@ int main(int argc, char **argv) {
                  "       [--model-explore ID] [--model-work ID] [--model-review ID] [--model-title ID]\n"
                  "  colo chat  [--system-prompt TEXT|@FILE]   (plain LLM chat, zero &-protocol)\n\n"
                  "Server, API & Autonomous Daemon:\n"
-                 "  colo serve [--host 127.0.0.1] [--port 4096] [--open] [--api-only]\n"
-                 "             [--token SECRET] [--cors ORIGIN] [--web-dir DIR]\n"
+                 "  colo serve [--host|--bind 127.0.0.1] [--port 4096] [--open] [--api-only]\n"
+                 "             [--token|--access-key SECRET | --no-auth] [--cors ORIGIN] [--web-dir DIR]\n"
                  "             [--wake-every 5m] [--wake-prompt TEXT]\n"
                  "  colo web   [--port 4096]                  (shortcut for `colo serve --open`)\n"
                  "  colo daemon [--mode <persona>] [--wake-every 5m] [--prompt KICKOFF]\n"
@@ -1580,11 +1642,18 @@ int main(int argc, char **argv) {
                  "       [--no-plan] [--no-todo] [--no-scratch]\n\n"
                  "Inside the TUI: /mode, /cd, /connect, /providers, /model, /packs, /mcp, /plan,\n"
                  "/todo, /theme, /effort, /compact, /undo, /help, Ctrl+Q quits.");
+#endif
             return 0;
         default:
             return 2;
         }
     }
+#ifdef COLOSSEUM_SERVER_ONLY
+    if (!file && !print_prompt && !prompts->len && !daemon_mode && !stdio_mode) {
+        serve_mode = true;
+        api_only = true;
+    }
+#endif
     if (optind != argc ||
         (!file && !print_prompt && !prompts->len && !serve_mode && !daemon_mode && !stdio_mode &&
          (finish != COMPLETE || verbose))) {
@@ -1774,7 +1843,13 @@ int main(int argc, char **argv) {
     } else if (prompts->len > 0) {
         code = run_headless(&s, cfg, prof, prompts, compact_between, verbose, json_out);
     } else {
+#ifdef COLOSSEUM_SERVER_ONLY
+        fputs("colo-server: TUI is not included in the server-only build.\n", stderr);
+        profile_free(prof);
+        code = 2;
+#else
         code = run_tui(&s, cfg, prof, motion);
+#endif
     }
     session_close(&s);
     mcp_shutdown_all();

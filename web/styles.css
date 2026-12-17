@@ -3325,6 +3325,298 @@ details.act-cmd[open] > summary.act-cmd-head .chev { transform: rotate(90deg); }
   justify-content: space-between;
   gap: 8px;
 }
+.editor-ai-live {
+  padding: 9px 10px;
+  border-radius: var(--radius-xs);
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--hairline));
+  background: color-mix(in srgb, var(--panel) 88%, var(--accent) 4%);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 12px;
+}
+.editor-ai-live-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.editor-ai-live-head .sb-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 500;
+}
+.editor-ai-live-meta {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-quiet);
+  white-space: nowrap;
+}
+.editor-ai-think {
+  margin: 0;
+}
+.editor-ai-think .think-window {
+  max-height: 92px;
+  font-size: 11px;
+  line-height: 1.45;
+}
+.editor-ai-think.open .think-window {
+  max-height: 260px;
+}
+.editor-ai-tools {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.editor-ai-tool {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  padding: 4px 7px;
+  border-radius: var(--radius-xs);
+  background: var(--ink);
+  border: 1px solid var(--hairline);
+  color: var(--text-soft);
+  overflow: hidden;
+}
+.editor-ai-tool.ok {
+  border-color: color-mix(in srgb, var(--added) 34%, var(--hairline));
+  color: var(--added);
+}
+.editor-ai-tool.err {
+  border-color: color-mix(in srgb, var(--removed) 38%, var(--hairline));
+  color: var(--removed);
+}
+.editor-ai-tool code {
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+.editor-ai-tool .muted-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.editor-ai-live-say {
+  border-top: 1px solid var(--hairline);
+  padding-top: 6px;
+  font-size: 12px;
+  color: var(--text-soft);
+}
+.btn-primary.danger-stop {
+  background: color-mix(in srgb, var(--removed) 18%, var(--panel));
+  border: 1px solid color-mix(in srgb, var(--removed) 48%, transparent);
+  color: var(--removed);
+}
+.btn-primary.danger-stop:hover {
+  background: color-mix(in srgb, var(--removed) 28%, var(--panel));
+}
+
+/* Subagents (Live Chat Strip + Inspector Agents Cards) */
+.tab-cnt.working {
+  color: var(--accent);
+  font-weight: 600;
+}
+.live-subagents {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.live-subagents-hdr {
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--text-quiet);
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+.sub-card {
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-xs);
+  background: var(--panel);
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  font-size: 12px;
+}
+.sub-card.compact {
+  margin-bottom: 0;
+  background: color-mix(in srgb, var(--panel) 84%, var(--ink));
+}
+.sub-card.working {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--hairline));
+}
+.sub-card.aborted {
+  border-color: color-mix(in srgb, var(--removed) 38%, var(--hairline));
+}
+.sub-card-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.sub-card-toggle {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.sub-card-toggle:disabled {
+  cursor: default;
+}
+.sub-name {
+  font-weight: 600;
+  font-size: 12.5px;
+  color: var(--text);
+}
+.sub-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--text-quiet);
+}
+.sub-dot.idle { background: var(--added); }
+.sub-dot.aborted { background: var(--removed); }
+.sub-dot.freed { background: var(--text-quiet); opacity: 0.6; }
+.sub-pill {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--hairline);
+  color: var(--text-quiet);
+  background: var(--ink);
+}
+.sub-pill.role {
+  color: var(--text-soft);
+}
+.sub-pill.state.working {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+}
+.sub-pill.state.idle {
+  color: var(--added);
+  border-color: color-mix(in srgb, var(--added) 36%, transparent);
+}
+.sub-pill.state.aborted {
+  color: var(--removed);
+  border-color: color-mix(in srgb, var(--removed) 40%, transparent);
+}
+.sub-pill.verdict {
+  color: var(--added);
+  border-color: color-mix(in srgb, var(--added) 36%, transparent);
+}
+.sub-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.sub-act-btn,
+.sub-stop-btn {
+  font-size: 10.5px;
+  padding: 2px 7px;
+}
+.sub-stop-btn {
+  color: var(--removed);
+  border-color: color-mix(in srgb, var(--removed) 42%, var(--hairline));
+}
+.sub-meta {
+  margin-top: 4px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-quiet);
+}
+.sub-live-line {
+  margin-top: 4px;
+  font-size: 11.5px;
+  color: var(--text-soft);
+  line-height: 1.4;
+}
+.sub-live-line.active {
+  color: var(--accent);
+}
+.sub-trace-peek {
+  margin-top: 3px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-quiet);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sub-details {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.sub-det-lbl {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  text-transform: uppercase;
+  color: var(--text-quiet);
+  margin-bottom: 3px;
+}
+.sub-det-pre {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--ink);
+  border: 1px solid var(--hairline);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 180px;
+  overflow-y: auto;
+  color: var(--text-soft);
+}
+.sub-trace-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 5px 7px;
+  border-radius: var(--radius-xs);
+  background: var(--ink);
+  border: 1px solid var(--hairline);
+  max-height: 140px;
+  overflow-y: auto;
+}
+.sub-trace-item {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-soft);
+  line-height: 1.38;
+}
+.sub-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.sub-files code {
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: var(--ink);
+  border: 1px solid var(--hairline);
+}
 
 /* Separated Personas & Packs Sections + Direct Drop Zones */
 .studio-section {

@@ -2,6 +2,17 @@
 
 All notable changes to Colosseum (`colo`) are documented in this file.
 
+## [1.6.4] - 2026-12-16
+
+### Added
+- **Lightweight Server-Only Builds (`colo-server`) for Linux, macOS & Windows:** Added a dedicated headless server-only target (`COLOSSEUM_BUILD_SERVER` / `COLOSSEUM_ONLY_SERVER=ON`) with zero OpenTUI, zero `libcmark`, and zero embedded Web UI assets. Defaults straight to headless HTTP/SSE API mode, supports any mode or persona (`--mode`, `--persona`, plus per-request `mode`/`persona`/`system_prompt` in `POST /api/run`), IPv4 & IPv6 bind addresses (`--host`/`--bind 0.0.0.0|::|IP`), custom ports (`--port`), and optional single or comma-separated multi-key auth (`--token`/`--access-key`, `COLOSSEUM_ACCESS_KEY`, or `--no-auth`). Ships as portable ZIP on Windows (no separate `.exe` installer) and one-command installer on Linux & macOS (`scripts/install-server.sh` and `scripts/install.sh --server`).
+- **Live Streaming Progress & Flying Thoughts in WebUI AI Lua Editor:** Upgraded `POST /api/packs/ai-build` with real-time Server-Sent Events (`?stream=1`) streaming agent status, live reasoning/thoughts, `&set_draft` / LuaJIT validation retries, live draft updates, streaming summary text, ticking elapsed timer, and mid-build Stop/Cancel so the AI Lua builder never appears frozen.
+- **Windows Setup Installer Launch Animation:** Added a smooth 60 fps Vesper-themed GDI+ launch animation in `colosseum-windows-x64-setup.exe` with layered fade-in, concentric Colosseum ring sweep-draw, warm ambient halo & pulse ripple, wordmark reveal, and smooth emblem morph into the setup header (click or press any key to skip).
+
+### Fixed
+- **Subagents not displayed in WebUI:** Added real-time `subagents` SSE streaming driven by `swarm_seq` (plus immediate pushes on `&sub`/`&submsg`/`&subfree`/`&wait`, `step_done`, and `done`), full historical subagent reconstruction from SQLite session events (`agent_snapshot_subagents_full`), `GET /api/subagents` and `POST /api/subagents/:name/stop` endpoints, a live subagents strip directly inside the chat area (visible even when the Inspector is collapsed), and rich expandable Agents cards in the Inspector (role, model, turns, tokens, elapsed time, brief, live activity trace, changed files, verdict/report, and Stop button).
+- **Windows WebUI self-update hiding the console window:** Fixed `updater_execute_restart()` detaching with `CREATE_NO_WINDOW` and closing the active console window when WebUI was launched with a console (e.g. Desktop/Start Menu shortcut or `colo-web.cmd`); the update handoff script now inherits and stays attached to the existing visible console window (including ConPTY / Windows Terminal without `WT_SESSION`) so the restarted server continues cleanly in the same visible console with working `Ctrl+C`.
+
 ## [1.6.3] - 2026-12-16
 
 ### Added

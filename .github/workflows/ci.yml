@@ -100,6 +100,7 @@ jobs:
           fi
           cat ctest.log
           ./build/colo --version
+          ./build/colo-server --version
 
       - name: Configure, build, and test (macOS)
         if: runner.os == 'macOS'
@@ -115,6 +116,7 @@ jobs:
           fi
           cat ctest.log
           ./build/colo --version
+          ./build/colo-server --version
 
       - name: Configure, build, and test (Windows)
         if: runner.os == 'Windows'
@@ -130,3 +132,4 @@ jobs:
           fi
           cat ctest.log
           ./build/colo.exe --version
+          ./build/colo-server.exe --version

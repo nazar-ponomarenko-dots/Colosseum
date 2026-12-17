@@ -24,6 +24,10 @@
     aiBuilderHistory: [],
     aiBuilderPrevCode: null,
     aiBuilderPrevFn: null,
+    aiBuilderAbort: null,
+    aiBuilderTimer: null,
+    aiBuilderLive: null,
+    aiBuilderThinkOpen: false,
     mcpServers: [],
     mcpMeta: { user_path: "", workspace_path: "" },
     mcpToolsCache: new Map(),
@@ -1936,6 +1940,7 @@
             <div class="live-tools" data-live-tools hidden></div>
           </div>
         </div>
+        <div class="live-subagents" data-live-subagents hidden></div>
       </div>
       <article class="msg-agent streaming" data-live-say hidden>
         <span class="agent-dot live" aria-hidden="true">●</span>
@@ -1943,14 +1948,125 @@
       </article>`;
   }
 
+  function fmtSubElapsed(ms) {
+    if (!ms || ms < 100) return "";
+    if (ms < 1000) return `${ms}ms`;
+    const s = ms / 1000;
+    if (s < 60) return `${s.toFixed(1)}s`;
+    return `${Math.floor(s / 60)}m ${Math.floor(s % 60)}s`;
+  }
+
+  function subagentCardHtml(s, opts = {}) {
+    const compact = !!opts.compact;
+    const key = `sub:${compact ? "live:" : "insp:"}${s.name}:${s.review_round || 0}`;
+    const isOpen = state.openKeys.has(key);
+    const isWork = s.state === "working";
+    const isAborted = s.state === "aborted";
+    const isIdle = s.state === "idle";
+    const stateCls = isWork ? "working" : isAborted ? "aborted" : isIdle ? "idle" : "freed";
+    const statusDot = isWork
+      ? `<span class="spinner accent" aria-hidden="true"></span>`
+      : `<span class="sub-dot ${stateCls}" aria-hidden="true"></span>`;
+    const metaBits = [];
+    if (s.model) metaBits.push(s.model);
+    if (s.turns) metaBits.push(`${s.turns} turn${s.turns === 1 ? "" : "s"}`);
+    if (s.total_tokens) metaBits.push(`${Number(s.total_tokens).toLocaleString()} tok`);
+    const elStr = fmtSubElapsed(s.elapsed_ms);
+    if (elStr) metaBits.push(elStr);
+    const trace = Array.isArray(s.trace) ? s.trace : [];
+    const files = Array.isArray(s.changed_files) ? s.changed_files : [];
+    const lastTrace = trace.length ? trace[trace.length - 1] : "";
+    const hasDetails = !!(s.brief || trace.length || files.length || s.report_body || s.owns);
+    return `
+      <div class="sub-card ${stateCls}${compact ? " compact" : ""}">
+        <div class="sub-card-hdr">
+          <button type="button" class="sub-card-toggle" data-sub-toggle="${esc(key)}" ${hasDetails ? "" : "disabled"}>
+            ${statusDot}
+            <strong class="sub-name">${esc(s.name)}</strong>
+            ${s.role ? `<span class="sub-pill role">${esc(s.role)}</span>` : ""}
+            ${s.review_round > 0 ? `<span class="sub-pill round">R${s.review_round}</span>` : ""}
+            <span class="sub-pill state ${stateCls}">${esc(s.state || "idle")}</span>
+            ${s.verdict ? `<span class="sub-pill verdict">${esc(s.verdict)}</span>` : ""}
+            ${hasDetails ? `<span class="chev ${isOpen ? "open" : ""}" aria-hidden="true"></span>` : ""}
+          </button>
+          <div class="sub-card-actions">
+            ${compact ? `<button type="button" class="chip-btn sub-act-btn" data-sub-inspect="1" title="Open Agents panel">Agents</button>` : ""}
+            ${isWork ? `<button type="button" class="chip-btn sub-stop-btn" data-sub-stop="${esc(s.name)}" title="Stop subagent">Stop</button>` : ""}
+          </div>
+        </div>
+        ${metaBits.length ? `<div class="sub-meta">${esc(metaBits.join(" · "))}</div>` : ""}
+        ${s.live_status ? `<div class="sub-live-line${isWork ? " active" : ""}">${esc(s.live_status)}</div>` : ""}
+        ${!isOpen && lastTrace && lastTrace !== s.live_status ? `<div class="sub-trace-peek">${esc(lastTrace)}</div>` : ""}
+        ${
+          isOpen && hasDetails
+            ? `<div class="sub-details">
+                ${s.owns ? `<div class="sub-det-row"><span class="muted-text">Owns:</span> <code>${esc(s.owns)}</code></div>` : ""}
+                ${s.brief ? `<div class="sub-det-sec"><div class="sub-det-lbl">Brief</div><pre class="sub-det-pre">${esc(s.brief)}</pre></div>` : ""}
+                ${
+                  trace.length
+                    ? `<div class="sub-det-sec"><div class="sub-det-lbl">Activity (${trace.length})</div><div class="sub-trace-list">${trace
+                        .map((t) => `<div class="sub-trace-item">${esc(t)}</div>`)
+                        .join("")}</div></div>`
+                    : ""
+                }
+                ${
+                  files.length
+                    ? `<div class="sub-det-sec"><div class="sub-det-lbl">Changed Files</div><div class="sub-files">${files
+                        .map((f) => `<code>${esc(f)}</code>`)
+                        .join(" ")}</div></div>`
+                    : ""
+                }
+                ${
+                  s.report_body
+                    ? `<div class="sub-det-sec"><div class="sub-det-lbl">Report${s.report_status ? ` (${esc(s.report_status)})` : ""}</div><pre class="sub-det-pre">${esc(s.report_body)}</pre></div>`
+                    : ""
+                }
+              </div>`
+            : ""
+        }
+      </div>`;
+  }
+
+  function openAgentsInspector() {
+    const insp = $("inspector");
+    if (insp) {
+      insp.classList.remove("collapsed");
+      insp.classList.add("open");
+    }
+    document.querySelectorAll(".insp-tab").forEach((b) => {
+      b.classList.toggle("active", b.dataset.tab === "agents");
+    });
+    document.querySelectorAll(".insp-pane").forEach((p) => {
+      p.classList.toggle("active", p.id === "insp-agents");
+    });
+  }
+
+  async function stopSubagentByName(name) {
+    if (!name) return;
+    try {
+      const res = await api(`/api/subagents/${encodeURIComponent(name)}/stop`, { method: "POST" });
+      if (state.activeSession && Array.isArray(res.subagents)) {
+        state.activeSession.subagents = res.subagents;
+      }
+      renderInspector();
+      renderLiveRegion();
+      toast(res.message || `Stopped subagent ${name}`);
+    } catch (e) {
+      toast(e.message, "err");
+    }
+  }
+
   function renderLiveRegion() {
     const el = $("live-region");
     const busy = !!(state.status && state.status.busy);
-    if (!busy && !state.streamSay && !state.streamReasoning && !state.liveTools.length) {
+    const allSubs = (state.activeSession && state.activeSession.subagents) || [];
+    const activeSubs = allSubs.filter((s) => s.state === "working" || (busy && s.state === "idle"));
+    if (!busy && !state.streamSay && !state.streamReasoning && !state.liveTools.length && !activeSubs.length) {
       el.hidden = true;
       el.innerHTML = "";
       el.dataset.toolsSig = "";
       el.dataset.sayLen = "";
+      el.dataset.subsSig = "";
       return;
     }
     el.hidden = false;
@@ -1967,7 +2083,7 @@
         ? `${fmtChars(state.streamReasoning.length)} chars`
         : "";
     const canExpand = !!(state.streamReasoning || actCount > 0);
-    const showRail = busy || canExpand;
+    const showRail = busy || canExpand || activeSubs.length > 0;
 
     // Update persistent live rail in place so .spinner and .shimmer animations NEVER reset/twitch.
     const rail = el.querySelector("[data-live-rail]");
@@ -2011,6 +2127,25 @@
         if (el.dataset.toolsSig !== toolsSig) {
           el.dataset.toolsSig = toolsSig;
           toolsEl.innerHTML = actCount ? state.liveTools.map(liveToolRowHtml).join("") : "";
+        }
+      }
+
+      const subBox = el.querySelector("[data-live-subagents]");
+      if (subBox) {
+        subBox.hidden = activeSubs.length === 0;
+        const subsSig = activeSubs
+          .map(
+            (s) =>
+              `${s.name}|${s.state}|${s.turns}|${s.total_tokens}|${s.live_status || ""}|${(s.trace && s.trace.length) || 0}|${s.verdict || ""}|${state.openKeys.has(`sub:live:${s.name}:${s.review_round || 0}`) ? 1 : 0}`
+          )
+          .join(";");
+        if (el.dataset.subsSig !== subsSig) {
+          el.dataset.subsSig = subsSig;
+          subBox.innerHTML = activeSubs.length
+            ? `<div class="live-subagents-hdr"><span>Subagents (${activeSubs.filter((x) => x.state === "working").length} working / ${activeSubs.length})</span></div>${activeSubs
+                .map((s) => subagentCardHtml(s, { compact: true }))
+                .join("")}`
+            : "";
         }
       }
     }
@@ -2201,6 +2336,25 @@
       if (ev.target.closest("[data-live-think]")) {
         state.liveThinkOpen = !state.liveThinkOpen;
         renderLiveRegion();
+        return;
+      }
+      const subTog = ev.target.closest("[data-sub-toggle]");
+      if (subTog) {
+        const k = subTog.dataset.subToggle;
+        if (state.openKeys.has(k)) state.openKeys.delete(k);
+        else state.openKeys.add(k);
+        renderLiveRegion();
+        renderInspector();
+        return;
+      }
+      const subStop = ev.target.closest("[data-sub-stop]");
+      if (subStop) {
+        stopSubagentByName(subStop.dataset.subStop);
+        return;
+      }
+      if (ev.target.closest("[data-sub-inspect]")) {
+        openAgentsInspector();
+        return;
       }
     });
   }
@@ -2279,20 +2433,16 @@
 
     // Subagents
     const subs = (sess && sess.subagents) || [];
+    const workingCount = subs.filter((s) => s.state === "working").length;
     const agCnt = $("tab-cnt-agents");
-    if (agCnt) agCnt.textContent = subs.length ? String(subs.length) : "";
-    $("insp-agents").innerHTML = !subs.length
+    if (agCnt) {
+      agCnt.textContent = subs.length ? (workingCount ? `${workingCount}/${subs.length}` : String(subs.length)) : "";
+      agCnt.classList.toggle("working", workingCount > 0);
+    }
+    const agPane = $("insp-agents");
+    agPane.innerHTML = !subs.length
       ? `<p class="muted-text">No subagents spawned in this session.</p>`
-      : subs
-          .map(
-            (s) => `
-        <div class="stat-tile" style="margin-bottom:8px">
-          <div class="section-row"><strong>${esc(s.name)}</strong><span class="tool-badge ${s.state === "working" ? "" : "ok"}">${esc(s.role)} &middot; ${esc(s.state)}</span></div>
-          <div class="muted-text" style="margin-top:4px">${esc(s.model)} &middot; ${s.turns} turns &middot; ${s.total_tokens} tok</div>
-          ${s.live_status ? `<div style="font-size:11.5px;margin-top:4px">${esc(s.live_status)}</div>` : ""}
-        </div>`
-          )
-          .join("");
+      : subs.map((s) => subagentCardHtml(s, { compact: false })).join("");
 
     // Stats
     const st = (sess && sess.stats) || (state.status && state.status.stats) || {};
@@ -3286,12 +3436,14 @@ body = |
     const empty = $("pi-ai-empty");
     if (!log) return;
     const items = state.aiBuilderHistory || [];
-    if (!items.length) {
+    const hasLive = !!state.aiBuilderLive;
+    if (!items.length && !hasLive) {
       if (empty) empty.hidden = false;
-      log.querySelectorAll(".editor-ai-msg").forEach((n) => n.remove());
+      log.querySelectorAll(".editor-ai-msg, .editor-ai-live").forEach((n) => n.remove());
       return;
     }
     if (empty) empty.hidden = true;
+    const liveEl = log.querySelector(".editor-ai-live");
     log.querySelectorAll(".editor-ai-msg").forEach((n) => n.remove());
     for (const m of items) {
       const div = document.createElement("div");
@@ -3310,9 +3462,142 @@ body = |
         body.textContent = m.text || "";
       }
       div.appendChild(body);
-      log.appendChild(div);
+      if (liveEl) {
+        log.insertBefore(div, liveEl);
+      } else {
+        log.appendChild(div);
+      }
     }
+    renderAiBuilderLiveCard();
     log.scrollTop = log.scrollHeight;
+  }
+
+  function renderAiBuilderLiveCard() {
+    const log = $("pi-ai-log");
+    if (!log) return;
+    const live = state.aiBuilderLive;
+    let card = log.querySelector(".editor-ai-live");
+    if (!live) {
+      if (card) card.remove();
+      return;
+    }
+    const empty = $("pi-ai-empty");
+    if (empty) empty.hidden = true;
+    if (!card) {
+      card = document.createElement("div");
+      card.className = "editor-ai-live";
+      card.innerHTML = `
+        <div class="editor-ai-live-head">
+          <span class="spinner accent" aria-hidden="true"></span>
+          <span class="sb-label shimmer" data-ai-live-status></span>
+          <span class="editor-ai-live-meta" data-ai-live-meta></span>
+        </div>
+        <div class="think think-live editor-ai-think" data-ai-live-think hidden>
+          <button type="button" class="think-head" data-ai-think-toggle>
+            <span class="spinner accent" aria-hidden="true"></span>
+            <span class="think-title shimmer">Thoughts</span>
+            <span class="think-meta" data-ai-think-meta></span>
+            <span class="think-mode-hint" data-ai-think-hint></span>
+            <span class="chev" aria-hidden="true"></span>
+          </button>
+          <div class="think-window" data-ai-think-win></div>
+        </div>
+        <div class="editor-ai-tools" data-ai-live-tools hidden></div>
+        <div class="editor-ai-live-say msg-body" data-ai-live-say hidden></div>`;
+      const tgl = card.querySelector("[data-ai-think-toggle]");
+      if (tgl) {
+        tgl.addEventListener("click", () => {
+          state.aiBuilderThinkOpen = !state.aiBuilderThinkOpen;
+          renderAiBuilderLiveCard();
+        });
+      }
+      log.appendChild(card);
+    }
+
+    const stEl = card.querySelector("[data-ai-live-status]");
+    const metaEl = card.querySelector("[data-ai-live-meta]");
+    const lbl = live.status || (live.reasoning ? "Thinking" : "Building");
+    const fullLbl = /(\.\.\.|…)$/.test(lbl) ? lbl : `${lbl}…`;
+    if (stEl && stEl.textContent !== fullLbl) stEl.textContent = fullLbl;
+
+    const secs = ((Date.now() - live.startedAt) / 1000).toFixed(1);
+    const metaParts = [];
+    if (live.step > 0) metaParts.push(`step ${live.step}`);
+    metaParts.push(`${secs}s`);
+    const metaStr = metaParts.join(" · ");
+    if (metaEl && metaEl.textContent !== metaStr) metaEl.textContent = metaStr;
+
+    const footerSt = $("pi-ai-status");
+    if (footerSt) {
+      const fTxt = `${fullLbl} (${metaStr})`;
+      if (footerSt.textContent !== fTxt) footerSt.textContent = fTxt;
+    }
+
+    const thinkBox = card.querySelector("[data-ai-live-think]");
+    const hasThink = !!(live.reasoning && live.reasoning.trim());
+    if (thinkBox) {
+      thinkBox.hidden = !hasThink;
+      if (hasThink) {
+        thinkBox.classList.toggle("open", !!state.aiBuilderThinkOpen);
+        const tMeta = card.querySelector("[data-ai-think-meta]");
+        const tHint = card.querySelector("[data-ai-think-hint]");
+        const tWin = card.querySelector("[data-ai-think-win]");
+        const cm = `${fmtChars(live.reasoning.length)} chars`;
+        const hi = state.aiBuilderThinkOpen ? "fold" : "expand";
+        if (tMeta && tMeta.textContent !== cm) tMeta.textContent = cm;
+        if (tHint && tHint.textContent !== hi) tHint.textContent = hi;
+        if (tWin && tWin.textContent !== live.reasoning) {
+          tWin.textContent = live.reasoning;
+          if (!state.aiBuilderThinkOpen) tWin.scrollTop = tWin.scrollHeight;
+        }
+      }
+    }
+
+    const toolsEl = card.querySelector("[data-ai-live-tools]");
+    if (toolsEl) {
+      const tools = live.tools || [];
+      toolsEl.hidden = !tools.length;
+      const sig = tools.map((t) => `${t.name}|${t.arg}|${t.state}|${t.note}`).join(";");
+      if (toolsEl.dataset.sig !== sig) {
+        toolsEl.dataset.sig = sig;
+        toolsEl.innerHTML = tools
+          .map((t) => {
+            const cls = t.state === "ok" ? "ok" : t.state === "err" ? "err" : "run";
+            const icon =
+              t.state === "ok"
+                ? "✓"
+                : t.state === "err"
+                ? "✗"
+                : `<span class="spinner accent" aria-hidden="true"></span>`;
+            return `<div class="editor-ai-tool ${cls}">${icon} <code>&amp;${esc(t.name)}${t.arg ? ` ${esc(t.arg)}` : ""}</code>${t.note ? ` <span class="muted-text">${esc(t.note)}</span>` : ""}</div>`;
+          })
+          .join("");
+      }
+    }
+
+    const sayEl = card.querySelector("[data-ai-live-say]");
+    if (sayEl) {
+      const hasSay = !!(live.say && live.say.trim());
+      sayEl.hidden = !hasSay;
+      if (hasSay) {
+        const sSig = `${live.say.length}:${live.say.slice(-16)}`;
+        if (sayEl.dataset.sig !== sSig) {
+          sayEl.dataset.sig = sSig;
+          sayEl.innerHTML = renderMarkdown(live.say);
+        }
+      }
+    }
+
+    log.scrollTop = log.scrollHeight;
+  }
+
+  function stopAiBuilderRun() {
+    if (state.aiBuilderAbort) {
+      try {
+        state.aiBuilderAbort.abort();
+      } catch (_) {}
+      state.aiBuilderAbort = null;
+    }
   }
 
   async function validatePackEditor() {
@@ -3347,7 +3632,10 @@ body = |
   }
 
   async function runAiPackBuilder() {
-    if (state.aiBuilderBusy) return;
+    if (state.aiBuilderBusy) {
+      stopAiBuilderRun();
+      return;
+    }
     const promptEl = $("pi-ai-prompt");
     const prompt = (promptEl && promptEl.value.trim()) || "";
     if (!prompt) {
@@ -3361,46 +3649,200 @@ body = |
     }
 
     state.aiBuilderBusy = true;
+    const controller = new AbortController();
+    state.aiBuilderAbort = controller;
     const sendBtn = $("btn-pi-ai-send");
     const stEl = $("pi-ai-status");
     if (sendBtn) {
-      sendBtn.disabled = true;
-      sendBtn.textContent = "Building…";
+      sendBtn.disabled = false;
+      sendBtn.textContent = "Stop";
+      sendBtn.classList.add("danger-stop");
     }
-    if (stEl) stEl.textContent = "Running sandboxed Colosseum agent + LuaJIT validator…";
 
     const priorHistory = state.aiBuilderHistory
       .filter((x) => !x.isErr)
       .map((x) => ({ role: x.role, text: x.text }));
     state.aiBuilderHistory.push({ role: "user", text: prompt });
+    state.aiBuilderLive = {
+      startedAt: Date.now(),
+      step: 1,
+      status: "Connecting to sandboxed agent",
+      reasoning: "",
+      say: "",
+      tools: [],
+    };
     renderAiBuilderLog();
     if (promptEl) promptEl.value = "";
 
+    if (state.aiBuilderTimer) clearInterval(state.aiBuilderTimer);
+    state.aiBuilderTimer = setInterval(() => {
+      if (state.aiBuilderLive) renderAiBuilderLiveCard();
+    }, 250);
+
     const prevCode = $("pi-content").value;
     const prevFn = $("pi-filename").value;
+    let savedUndo = false;
+    const applyDraftToEditor = (draft) => {
+      if (!draft || !draft.code) return;
+      if (!savedUndo) {
+        state.aiBuilderPrevCode = prevCode;
+        state.aiBuilderPrevFn = prevFn;
+        savedUndo = true;
+        if ($("btn-pi-ai-undo")) $("btn-pi-ai-undo").hidden = false;
+      }
+      if (draft.filename) $("pi-filename").value = draft.filename;
+      if (typeof draft.is_persona === "boolean") {
+        setEditorKind(draft.is_persona ? "persona" : "pack");
+      }
+      $("pi-content").value = draft.code;
+      $("pi-content").scrollTop = 0;
+      syncPackEditorView();
+      if (draft.valid) {
+        setEditorValStatus(
+          "ok",
+          `✓ Valid ${draft.is_persona ? "persona" : "pack"} '${draft.pack_name || ""}'`
+        );
+      } else if (draft.validation_error) {
+        setEditorValStatus("err", `✗ ${draft.validation_error}`);
+      }
+    };
+
     try {
-      const res = await api("/api/packs/ai-build", {
+      const resp = await fetch("/api/packs/ai-build?stream=1", {
         method: "POST",
-        body: {
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+        },
+        body: JSON.stringify({
           prompt,
           kind: state.editorKind,
           format: getPackEditorLang(),
           filename: prevFn.trim(),
           current_code: prevCode,
           history: priorHistory,
-        },
+          stream: true,
+        }),
+        signal: controller.signal,
       });
-      if (res.has_draft && res.code) {
-        state.aiBuilderPrevCode = prevCode;
-        state.aiBuilderPrevFn = prevFn;
-        if ($("btn-pi-ai-undo")) $("btn-pi-ai-undo").hidden = false;
-        if (res.filename) $("pi-filename").value = res.filename;
-        if (typeof res.is_persona === "boolean") {
-          setEditorKind(res.is_persona ? "persona" : "pack");
+
+      const ctype = (resp.headers.get("content-type") || "").toLowerCase();
+      let res = null;
+
+      if (!resp.ok && !ctype.includes("text/event-stream")) {
+        const errJson = await resp.json().catch(() => ({}));
+        throw new Error(errJson.error || `HTTP ${resp.status}`);
+      }
+
+      if (ctype.includes("text/event-stream") && resp.body) {
+        const reader = resp.body.getReader();
+        const dec = new TextDecoder();
+        let buf = "";
+
+        const handleSseBlock = (block) => {
+          if (!block.trim()) return;
+          let evName = "message";
+          const dataLines = [];
+          for (const line of block.split(/\r?\n/)) {
+            if (line.startsWith("event:")) evName = line.slice(6).trim();
+            else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+          }
+          if (!dataLines.length) return;
+          let payload = null;
+          try {
+            payload = JSON.parse(dataLines.join("\n"));
+          } catch (_) {
+            return;
+          }
+          const live = state.aiBuilderLive;
+          if (!live) return;
+          if (evName === "start") {
+            live.status = `Thinking (${payload.model || "model"})`;
+            renderAiBuilderLiveCard();
+          } else if (evName === "status") {
+            live.status = payload.status || "Working";
+            if (payload.step) live.step = payload.step;
+            renderAiBuilderLiveCard();
+          } else if (evName === "reasoning") {
+            live.reasoning = payload.text || "";
+            if (!live.status || live.status.startsWith("Connecting")) live.status = "Thinking";
+            if (payload.step) live.step = payload.step;
+            renderAiBuilderLiveCard();
+          } else if (evName === "say") {
+            live.say = payload.text || "";
+            live.status = "Writing summary";
+            renderAiBuilderLiveCard();
+          } else if (evName === "tool_start") {
+            const label =
+              payload.name === "set_draft"
+                ? `Validating ${payload.argument || "draft"}`
+                : `Running &${payload.name}`;
+            live.status = label;
+            live.tools.push({
+              name: payload.name || "tool",
+              arg: payload.argument || "",
+              state: "run",
+              note: "running…",
+            });
+            renderAiBuilderLiveCard();
+          } else if (evName === "tool_result") {
+            const last = live.tools[live.tools.length - 1];
+            const ok = payload.kind !== "err";
+            const note = ok
+              ? payload.name === "set_draft"
+                ? "valid"
+                : "ok"
+              : (payload.output || "error").slice(0, 72);
+            if (last && last.name === payload.name && last.state === "run") {
+              last.state = ok ? "ok" : "err";
+              last.note = note;
+            } else {
+              live.tools.push({
+                name: payload.name || "tool",
+                arg: payload.argument || "",
+                state: ok ? "ok" : "err",
+                note,
+              });
+            }
+            live.status = ok ? "Draft validated" : "Fixing validation error";
+            renderAiBuilderLiveCard();
+          } else if (evName === "draft") {
+            if (payload.valid && payload.code) {
+              applyDraftToEditor(payload);
+            } else if (payload.validation_error) {
+              setEditorValStatus("err", `Fixing: ${payload.validation_error}`);
+            }
+          } else if (evName === "step_done") {
+            live.step = (payload.step || live.step) + 1;
+            renderAiBuilderLiveCard();
+          } else if (evName === "done") {
+            res = payload;
+          }
+        };
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          let idx;
+          while ((idx = buf.indexOf("\n\n")) !== -1) {
+            const blk = buf.slice(0, idx);
+            buf = buf.slice(idx + 2);
+            handleSseBlock(blk);
+          }
         }
-        $("pi-content").value = res.code;
-        $("pi-content").scrollTop = 0;
-        syncPackEditorView();
+        buf += dec.decode();
+        if (buf.trim()) handleSseBlock(buf);
+      } else {
+        res = await resp.json();
+      }
+
+      if (!res) {
+        throw new Error("AI builder stream ended without a final response");
+      }
+
+      if (res.has_draft && res.code) {
+        applyDraftToEditor(res);
       }
       const badgeHtml = res.valid
         ? `<span class="editor-val-badge ok">✓ Valid ${res.is_persona ? "persona" : "pack"}${res.pack_name ? ` '${esc(res.pack_name)}'` : ""}</span>`
@@ -3415,6 +3857,7 @@ body = |
           ? `✓ Valid ${res.is_persona ? "persona" : "pack"} '${res.pack_name || ""}'`
           : `✗ ${res.validation_error || res.error || "Check code"}`
       );
+      state.aiBuilderLive = null;
       state.aiBuilderHistory.push({
         role: "assistant",
         text: res.message || (res.valid ? "Generated and validated draft in editor." : res.error || "Failed to generate draft."),
@@ -3428,16 +3871,31 @@ body = |
         toast(res.error, "err");
       }
     } catch (err) {
-      state.aiBuilderHistory.push({ role: "assistant", text: err.message, isErr: true });
-      renderAiBuilderLog();
-      toast(err.message, "err");
+      state.aiBuilderLive = null;
+      if (err && err.name === "AbortError") {
+        state.aiBuilderHistory.push({ role: "assistant", text: "Build stopped.", isErr: true });
+        renderAiBuilderLog();
+        toast("AI build cancelled");
+      } else {
+        state.aiBuilderHistory.push({ role: "assistant", text: err.message, isErr: true });
+        renderAiBuilderLog();
+        toast(err.message, "err");
+      }
     } finally {
+      if (state.aiBuilderTimer) {
+        clearInterval(state.aiBuilderTimer);
+        state.aiBuilderTimer = null;
+      }
+      state.aiBuilderAbort = null;
+      state.aiBuilderLive = null;
       state.aiBuilderBusy = false;
       if (sendBtn) {
         sendBtn.disabled = false;
         sendBtn.textContent = "Build with AI";
+        sendBtn.classList.remove("danger-stop");
       }
       if (stEl) stEl.textContent = "";
+      renderAiBuilderLiveCard();
     }
   }
 
@@ -4762,6 +5220,14 @@ webhook = http://127.0.0.1:9000/ops/notify`,
         renderInspector();
       }
     });
+    es.addEventListener("subagents", (e) => {
+      const d = JSON.parse(e.data);
+      if (!state.activeSession) return;
+      if (d.session_id && state.activeSession.id && d.session_id !== state.activeSession.id) return;
+      state.activeSession.subagents = Array.isArray(d.subagents) ? d.subagents : [];
+      renderInspector();
+      renderLiveRegion();
+    });
     es.addEventListener("tool_start", (e) => {
       const d = JSON.parse(e.data);
       state.liveTools.push({ name: d.name, argument: d.argument, body: d.body || "", kind: "", output: "" });
@@ -5008,6 +5474,23 @@ webhook = http://127.0.0.1:9000/ops/notify`,
         if (t.dataset.tab === "diff") refreshDiff();
       });
     });
+    if ($("insp-agents")) {
+      $("insp-agents").addEventListener("click", (ev) => {
+        const stopBtn = ev.target.closest("[data-sub-stop]");
+        if (stopBtn) {
+          stopSubagentByName(stopBtn.dataset.subStop);
+          return;
+        }
+        const tog = ev.target.closest("[data-sub-toggle]");
+        if (tog) {
+          const k = tog.dataset.subToggle;
+          if (state.openKeys.has(k)) state.openKeys.delete(k);
+          else state.openKeys.add(k);
+          renderInspector();
+          renderLiveRegion();
+        }
+      });
+    }
     $("btn-refresh-diff").addEventListener("click", refreshDiff);
 
     // Starter prompts
@@ -5207,6 +5690,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     }
 
     const closePackEditor = () => {
+      stopAiBuilderRun();
       setEditorFullscreen(false);
       $("pack-install-modal").hidden = true;
     };

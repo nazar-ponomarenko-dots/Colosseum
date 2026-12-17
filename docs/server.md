@@ -27,15 +27,39 @@ On Windows, double-click **`Colosseum Web UI`** from the Start Menu (after runni
 
 ## Headless Backend Modes
 
-### 1. API-Only HTTP/SSE Server
+### 1. Lightweight Server-Only Build (`colo-server`) & API-Only Mode
 
-Use Colosseum as an agentic backend for bots, IDE plugins, CI fixers, or custom frontends without serving the web UI:
+For bots, IDE plugins, CI fixers, or external harnesses that never need the TUI or Web UI, use the lightweight **`colo-server`** build (zero OpenTUI, zero `libcmark`, zero embedded Web UI assets):
 
 ```sh
+# Install on Linux & macOS (one command, no sudo):
+curl -fsSL https://raw.githubusercontent.com/pka-human/Colosseum/main/scripts/install-server.sh | sh
+# (or: curl -fsSL https://raw.githubusercontent.com/pka-human/Colosseum/main/scripts/install.sh | sh -s -- --server)
+
+# Windows: extract colosseum-server-v*-windows-x64.zip (no separate .exe setup installer)
+```
+
+`colo-server` starts directly in headless HTTP/SSE API server mode and supports all modes, personas, IPv4/IPv6 bind addresses, ports, and optional access keys:
+
+```sh
+# Bind on all IPv4 interfaces with one or multiple comma-separated access keys:
+colo-server --host 0.0.0.0 --port 4096 --persona reviewer --access-key key1,key2
+
+# Bind on IPv6 dual-stack (or loopback ::1 / 127.0.0.1) without auth:
+colo-server --bind :: --port 8080 --mode chat --no-auth
+
+# Or with the full binary:
 colo serve --api-only --host 127.0.0.1 --port 4096 --token my-secret
 ```
 
-When `--token` (or `COLOSSEUM_SERVER_TOKEN`) is set, every `/api/*` endpoint (except `/api/health`) requires `Authorization: Bearer <token>`.
+When `--token` / `--access-key` (or `COLOSSEUM_SERVER_TOKEN` / `COLOSSEUM_ACCESS_KEY`) is set, every `/api/*` endpoint (except `/api/health`) requires `Authorization: Bearer <key>`, `X-API-Key: <key>`, or `?token=<key>` / `?api_key=<key>` (multiple comma-separated keys supported with constant-time matching). Omit the flag (or pass `--no-auth`) to run without authentication.
+
+To compile ONLY `colo-server` from source without OpenTUI or `libcmark`:
+
+```sh
+cmake -S . -B build-server -G Ninja -DCOLOSSEUM_ONLY_SERVER=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build-server --parallel
+```
 
 #### Key Endpoints
 
@@ -56,9 +80,10 @@ When `--token` (or `COLOSSEUM_SERVER_TOKEN`) is set, every `/api/*` endpoint (ex
 | `POST /api/sessions/:id/ask` | Answer a pending `&ask` question and resume the agent loop. |
 | `POST /api/sessions/:id/cancel` · `compact` · `undo` | Abort active run, compact context, or undo last turn & restore files. |
 | `GET /api/sessions/:id/export` · `diff` | Export Markdown transcript or read workspace `git diff`. |
-| `GET /api/events` · `/api/sessions/:id/events` | Server-Sent Events stream (`status`, `say`, `reasoning`, `plan`, `todo`, `tool_start`, `tool_result`, `step_done`, `external_tool_call`, `done`). |
+| `GET /api/events` · `/api/sessions/:id/events` | Server-Sent Events stream (`status`, `say`, `reasoning`, `plan`, `todo`, `subagents`, `tool_start`, `tool_result`, `step_done`, `external_tool_call`, `done`). |
+| `GET /api/subagents` · `POST /api/subagents/:name/stop` | Snapshot live + historical session subagents (state, role, model, turns, tokens, trace, report) or stop a running subagent. |
 | `POST /api/tool-calls/:call_id` | Resolve an `external` custom-pack tool call (`{"ok": true, "output": "..."}`). |
-| `POST /api/run` | Stateless one-shot execution with per-request `packs`, `model`, `effort`, `root`. |
+| `POST /api/run` | Stateless one-shot execution with per-request `mode`/`persona`, `system_prompt`, `packs`, `model`, `effort`, `root`. |
 
 Example one-shot call:
 

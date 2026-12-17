@@ -44,6 +44,9 @@
 #define WM_APP_PROGRESS (WM_APP + 1)
 #define WM_APP_FINISHED (WM_APP + 2)
 #define WM_APP_META     (WM_APP + 3)
+#define TIMER_INTRO     101
+#define INTRO_STAGE1_MS 860.0f
+#define INTRO_TOTAL_MS  1380.0f
 
 // ---------- Minimal Flat C GDI+ Declarations (no C++ runtime required) ----------
 
@@ -90,6 +93,12 @@ extern GpStatus __stdcall GdipSetClipPath(GpGraphics *graphics, GpPath *path, in
 extern GpStatus __stdcall GdipResetClip(GpGraphics *graphics);
 extern GpStatus __stdcall GdipDrawLine(GpGraphics *graphics, GpPen *pen, float x1, float y1,
                                        float x2, float y2);
+extern GpStatus __stdcall GdipFillRectangle(GpGraphics *graphics, GpBrush *brush, float x, float y,
+                                            float w, float h);
+extern GpStatus __stdcall GdipDrawArc(GpGraphics *graphics, GpPen *pen, float x, float y, float w,
+                                      float h, float startAngle, float sweepAngle);
+extern GpStatus __stdcall GdipSetPenStartCap(GpPen *pen, int startCap);
+extern GpStatus __stdcall GdipSetPenEndCap(GpPen *pen, int endCap);
 
 static inline ARGB argb(uint8_t a, uint32_t rgb) {
     return ((ARGB)a << 24) | (rgb & 0x00FFFFFFu);
@@ -259,6 +268,7 @@ typedef struct {
 
     // Fonts
     HFONT f_title;
+    HFONT f_intro_title;
     HFONT f_sub;
     HFONT f_h2;
     HFONT f_body;
@@ -266,6 +276,11 @@ typedef struct {
     HFONT f_small;
     HFONT f_mono;
     HFONT f_mono_sm;
+
+    // Launch animation state
+    bool intro_active;
+    ULONGLONG intro_start_ms;
+    bool layered_active;
 } AppState;
 
 static AppState g_app;
@@ -845,7 +860,8 @@ static bool resolve_latest_release(wchar_t *ver_out, int ver_cap, wchar_t *zip_u
     while ((scan = json_find_str_after(scan, "browser_download_url", cand, sizeof cand)) != NULL) {
         const char *leaf = strrchr(cand, '/');
         leaf = leaf ? leaf + 1 : cand;
-        if (!zip_url[0] && strstr(leaf, "windows-x64.zip") && !strstr(leaf, "setup")) {
+        if (!zip_url[0] && strstr(leaf, "windows-x64.zip") && !strstr(leaf, "setup") &&
+            !strstr(leaf, "server")) {
             snprintf(zip_url, sizeof zip_url, "%s", cand);
             snprintf(zip_name, sizeof zip_name, "%s", leaf);
         } else if (!sums_url[0] && _stricmp(leaf, "SHA256SUMS.txt") == 0) {
@@ -1521,8 +1537,43 @@ static void draw_round_box(GpGraphics *g, RECT rc, float radius, ARGB fill_col, 
     GdipDeletePath(p);
 }
 
-// Anti-aliased Colosseum Emblem matching web/mark.svg (obsidian rounded tile + two cropped rings).
-static void draw_colosseum_mark(GpGraphics *g, float x, float y, float sz, ARGB color) {
+static float clamp01(float v) {
+    return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+}
+
+static float ease_out_cubic(float t) {
+    t = clamp01(t);
+    float u = 1.0f - t;
+    return 1.0f - u * u * u;
+}
+
+static float ease_in_out_cubic(float t) {
+    t = clamp01(t);
+    return t < 0.5f ? 4.0f * t * t * t : 1.0f - ((-2.0f * t + 2.0f) * (-2.0f * t + 2.0f) * (-2.0f * t + 2.0f)) * 0.5f;
+}
+
+static float ease_out_back(float t) {
+    t = clamp01(t);
+    const float c1 = 1.35f;
+    const float c3 = c1 + 1.0f;
+    float u = t - 1.0f;
+    return 1.0f + c3 * u * u * u + c1 * u * u;
+}
+
+static uint32_t lerp_rgb(uint32_t c0, uint32_t c1, float t) {
+    t = clamp01(t);
+    int r0 = (int)((c0 >> 16) & 0xFF), g0 = (int)((c0 >> 8) & 0xFF), b0 = (int)(c0 & 0xFF);
+    int r1 = (int)((c1 >> 16) & 0xFF), g1 = (int)((c1 >> 8) & 0xFF), b1 = (int)(c1 & 0xFF);
+    int r = r0 + (int)((float)(r1 - r0) * t + 0.5f);
+    int g = g0 + (int)((float)(g1 - g0) * t + 0.5f);
+    int b = b0 + (int)((float)(b1 - b0) * t + 0.5f);
+    return ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+}
+
+// Anti-aliased Colosseum Emblem with animated sweeping arcs (matching web/mark.svg).
+static void draw_colosseum_mark_animated(GpGraphics *g, float x, float y, float sz, ARGB color,
+                                         float outer_sweep, float inner_sweep, uint8_t tile_alpha) {
+    if (sz < 2.0f) return;
     float s = sz / 500.0f;
     float r = 108.0f * s;
     float d = r * 2.0f;
@@ -1536,25 +1587,43 @@ static void draw_colosseum_mark(GpGraphics *g, float x, float y, float sz, ARGB 
     GdipClosePathFigure(tile);
 
     GpSolidFill *bg = NULL;
-    GdipCreateSolidFill(argb(255, V_INK), &bg);
+    GdipCreateSolidFill(argb(tile_alpha, V_INK), &bg);
     GdipFillPath(g, bg, tile);
     GdipDeleteBrush(bg);
 
     GdipSetClipPath(g, tile, 0 /*CombineModeReplace*/);
     GpPen *ring = NULL;
     GdipCreatePen1(color, 64.0f * s, 2 /*UnitPixel*/, &ring);
-    GdipDrawEllipse(g, ring, x + (310.0f - 255.0f) * s, y + (250.0f - 190.0f) * s,
-                    510.0f * s, 380.0f * s);
-    GdipDrawEllipse(g, ring, x + (310.0f - 135.0f) * s, y + (250.0f - 90.0f) * s,
-                    270.0f * s, 180.0f * s);
+    GdipSetPenStartCap(ring, 2 /*LineCapRound*/);
+    GdipSetPenEndCap(ring, 2 /*LineCapRound*/);
+    if (outer_sweep >= 359.5f) {
+        GdipDrawEllipse(g, ring, x + (310.0f - 255.0f) * s, y + (250.0f - 190.0f) * s,
+                        510.0f * s, 380.0f * s);
+    } else if (outer_sweep > 0.5f) {
+        GdipDrawArc(g, ring, x + (310.0f - 255.0f) * s, y + (250.0f - 190.0f) * s,
+                    510.0f * s, 380.0f * s, -150.0f, outer_sweep);
+    }
+    if (inner_sweep >= 359.5f) {
+        GdipDrawEllipse(g, ring, x + (310.0f - 135.0f) * s, y + (250.0f - 90.0f) * s,
+                        270.0f * s, 180.0f * s);
+    } else if (inner_sweep > 0.5f) {
+        GdipDrawArc(g, ring, x + (310.0f - 135.0f) * s, y + (250.0f - 90.0f) * s,
+                    270.0f * s, 180.0f * s, 30.0f, -inner_sweep);
+    }
     GdipDeletePen(ring);
     GdipResetClip(g);
 
+    uint8_t rim_a = (uint8_t)((46u * (unsigned)tile_alpha) / 255u);
     GpPen *rim = NULL;
-    GdipCreatePen1(argb(46, V_TEXT), 1.0f, 2 /*UnitPixel*/, &rim);
+    GdipCreatePen1(argb(rim_a, V_TEXT), 1.0f, 2 /*UnitPixel*/, &rim);
     GdipDrawPath(g, rim, tile);
     GdipDeletePen(rim);
     GdipDeletePath(tile);
+}
+
+// Anti-aliased Colosseum Emblem matching web/mark.svg (obsidian rounded tile + two cropped rings).
+static void draw_colosseum_mark(GpGraphics *g, float x, float y, float sz, ARGB color) {
+    draw_colosseum_mark_animated(g, x, y, sz, color, 360.0f, 360.0f, 255);
 }
 
 static void add_hit(HitId id, RECT rc) {
@@ -1972,6 +2041,110 @@ static void paint_ui(HDC hdc, int w, int h) {
                     (ok && g_app.active_op != OP_UNINSTALL) ? L"Finish" : L"Close");
     }
 
+    // Smooth Vesper launch animation overlay (emblem ring sweep + morph to header)
+    if (g_app.intro_active) {
+        float elapsed = (float)(GetTickCount64() - g_app.intro_start_ms);
+        if (elapsed < 0.0f) elapsed = 0.0f;
+
+        float morph_t = clamp01((elapsed - INTRO_STAGE1_MS) / (INTRO_TOTAL_MS - INTRO_STAGE1_MS));
+        float morph_e = ease_in_out_cubic(morph_t);
+
+        // 1. Obsidian veil fading smoothly to reveal the main installer UI beneath
+        uint8_t veil_a = (uint8_t)(255.0f * (1.0f - morph_e));
+        if (veil_a > 0) {
+            GpSolidFill *veil = NULL;
+            GdipCreateSolidFill(argb(veil_a, V_INK), &veil);
+            GdipFillRectangle(g, veil, 0.0f, 0.0f, (float)w, (float)h);
+            GdipDeleteBrush(veil);
+        }
+
+        // 2. Compute emblem position & size (centered during Stage 1 -> glides to header slot)
+        float pop_e = ease_out_back(clamp01(elapsed / 420.0f));
+        float base_sz = (float)S(88) * (0.80f + 0.20f * pop_e);
+        float end_sz = (float)S(34);
+        float cur_sz = base_sz + (end_sz - base_sz) * morph_e;
+
+        float start_cx = (float)w * 0.5f;
+        float start_cy = (float)h * 0.42f;
+        float end_cx = (float)pad + end_sz * 0.5f;
+        float end_cy = (float)S(22) + end_sz * 0.5f;
+        float cur_cx = start_cx + (end_cx - start_cx) * morph_e;
+        float cur_cy = start_cy + (end_cy - start_cy) * morph_e;
+
+        // 3. Soft warm Vesper ambient halo + expanding ripple behind the centered emblem
+        float halo_alpha = ease_out_cubic(clamp01(elapsed / 380.0f)) * (1.0f - morph_e);
+        if (halo_alpha > 0.01f) {
+            for (int ring_i = 0; ring_i < 4; ring_i++) {
+                float rad = cur_sz * (0.72f + (float)ring_i * 0.28f);
+                uint8_t ga = (uint8_t)((float)(16 - ring_i * 3) * halo_alpha);
+                if (ga > 0) {
+                    GpSolidFill *glow = NULL;
+                    GdipCreateSolidFill(argb(ga, V_ACCENT), &glow);
+                    GdipFillEllipse(g, glow, cur_cx - rad, cur_cy - rad, rad * 2.0f, rad * 2.0f);
+                    GdipDeleteBrush(glow);
+                }
+            }
+            // Subtle shockwave ring pulse
+            float rip_t = clamp01((elapsed - 360.0f) / 620.0f);
+            if (rip_t > 0.0f && rip_t < 1.0f) {
+                float rip_e = ease_out_cubic(rip_t);
+                float rip_r = cur_sz * (0.58f + 0.65f * rip_e);
+                uint8_t rip_a = (uint8_t)(72.0f * (1.0f - rip_t) * (1.0f - morph_e));
+                if (rip_a > 0) {
+                    GpPen *rpen = NULL;
+                    GdipCreatePen1(argb(rip_a, V_ACCENT), 1.5f, 2, &rpen);
+                    GdipDrawEllipse(g, rpen, cur_cx - rip_r, cur_cy - rip_r, rip_r * 2.0f,
+                                    rip_r * 2.0f);
+                    GdipDeletePen(rpen);
+                }
+            }
+        }
+
+        // 4. Emblem with sweeping outer & counter-sweeping inner rings (#FFC799 -> #FFFFFF)
+        float outer_sw = 360.0f * ease_out_cubic(clamp01((elapsed - 80.0f) / 520.0f));
+        float inner_sw = 360.0f * ease_out_cubic(clamp01((elapsed - 220.0f) / 500.0f));
+        float col_mix = ease_out_cubic(clamp01((elapsed - 460.0f) / 480.0f));
+        uint32_t ring_rgb = lerp_rgb(V_ACCENT, V_TEXT, col_mix);
+        uint8_t tile_a = (uint8_t)(255.0f * ease_out_cubic(clamp01(elapsed / 220.0f)));
+        draw_colosseum_mark_animated(g, cur_cx - cur_sz * 0.5f, cur_cy - cur_sz * 0.5f, cur_sz,
+                                     argb(242, ring_rgb), outer_sw, inner_sw, tile_a);
+
+        // 5. Intro wordmark, animated accent divider, and tagline fading out during morph
+        float txt_in = ease_out_cubic(clamp01((elapsed - 240.0f) / 380.0f));
+        float txt_out = 1.0f - ease_out_cubic(clamp01(morph_t * 1.9f));
+        float txt_vis = txt_in * txt_out;
+        if (txt_vis > 0.02f) {
+            int dy = (int)((1.0f - txt_in) * (float)S(12));
+            uint32_t title_col = lerp_rgb(V_INK, V_TEXT, txt_vis);
+            uint32_t sub_col = lerp_rgb(V_INK, V_MUTED, txt_vis);
+
+            int ty = (int)(start_cy + (float)S(62)) + dy;
+            RECT tr = {pad, ty, w - pad, ty + S(36)};
+            draw_text_rc(hdc, g_app.f_intro_title, title_col, tr, L"Colosseum",
+                         DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+            // Animated warm accent hairline rule sweeping from center
+            float line_e = ease_out_cubic(clamp01((elapsed - 340.0f) / 380.0f)) * txt_out;
+            float half_w = (float)S(64) * line_e;
+            if (half_w > 1.0f) {
+                GpPen *apen = NULL;
+                GdipCreatePen1(argb((uint8_t)(210.0f * txt_vis), V_ACCENT), 1.5f, 2, &apen);
+                float ly = (float)(ty + S(40));
+                GdipDrawLine(g, apen, start_cx - half_w, ly, start_cx + half_w, ly);
+                GdipDeletePen(apen);
+            }
+
+            const wchar_t *sub_lbl =
+                g_app.screen == SCREEN_UNINSTALL
+                    ? L"Uninstall Wizard"
+                    : g_app.already_installed ? L"Manage & Update Installation"
+                                              : L"AI Agent Harness  ·  Setup";
+            RECT sr = {pad, ty + S(48), w - pad, ty + S(70)};
+            draw_text_rc(hdc, g_app.f_sub, sub_col, sr, sub_lbl,
+                         DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+    }
+
     GdipDeleteGraphics(g);
 }
 
@@ -2076,6 +2249,12 @@ static void create_fonts(void) {
         g_app.f_title = CreateFontW(-S(21), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
                                     CLEARTYPE_QUALITY, 0, L"Segoe UI");
     }
+    g_app.f_intro_title = CreateFontW(-S(27), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                                      CLEARTYPE_QUALITY, 0, L"Segoe UI Variable Display");
+    if (!g_app.f_intro_title) {
+        g_app.f_intro_title = CreateFontW(-S(27), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0,
+                                          0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    }
     g_app.f_sub = CreateFontW(-S(12), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
                               CLEARTYPE_QUALITY, 0, L"Segoe UI");
     g_app.f_h2 = CreateFontW(-S(13), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
@@ -2092,8 +2271,37 @@ static void create_fonts(void) {
                                   CLEARTYPE_QUALITY, FIXED_PITCH, L"Consolas");
 }
 
+static void finish_intro_animation(HWND hwnd) {
+    if (!g_app.intro_active) return;
+    g_app.intro_active = false;
+    KillTimer(hwnd, TIMER_INTRO);
+    if (g_app.layered_active) {
+        SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+        LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & ~WS_EX_LAYERED);
+        g_app.layered_active = false;
+    }
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
 static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+    case WM_TIMER:
+        if (wp == TIMER_INTRO) {
+            float elapsed = (float)(GetTickCount64() - g_app.intro_start_ms);
+            if (g_app.layered_active) {
+                float a_t = ease_out_cubic(clamp01(elapsed / 240.0f));
+                BYTE alpha = (BYTE)(a_t * 255.0f + 0.5f);
+                SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+            }
+            if (elapsed >= INTRO_TOTAL_MS) {
+                finish_intro_animation(hwnd);
+            } else {
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
+        }
+        break;
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hwnd, &ps);
@@ -2114,6 +2322,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ERASEBKGND:
         return 1;
     case WM_MOUSEMOVE: {
+        if (g_app.intro_active) return 0;
         int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
         HitId h = hit_test_pt(x, y);
         if (h != g_app.hover_hit) {
@@ -2137,12 +2346,20 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         break;
     case WM_LBUTTONUP: {
+        if (g_app.intro_active) {
+            finish_intro_animation(hwnd);
+            return 0;
+        }
         int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
         HitId id = hit_test_pt(x, y);
         if (id != HIT_NONE) handle_click(id);
         return 0;
     }
     case WM_KEYDOWN:
+        if (g_app.intro_active) {
+            finish_intro_animation(hwnd);
+            return 0;
+        }
         if (wp == VK_ESCAPE && g_app.screen != SCREEN_PROGRESS) {
             DestroyWindow(hwnd);
             return 0;
@@ -2403,8 +2620,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nCmd
         wcsncpy(wtitle, L"Colosseum Setup", 127);
         wtitle[127] = L'\0';
     }
-    g_app.hwnd = CreateWindowExW(0, wc.lpszClassName, wtitle, style, wx, wy, ww, wh, NULL, NULL,
-                                 hInst, NULL);
+    g_app.hwnd = CreateWindowExW(WS_EX_LAYERED, wc.lpszClassName, wtitle, style, wx, wy, ww, wh,
+                                 NULL, NULL, hInst, NULL);
     if (!g_app.hwnd) {
         GdiplusShutdown(gdiplus_tok);
         CoUninitialize();
@@ -2421,6 +2638,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nCmd
     DwmSetWindowAttribute(g_app.hwnd, 35 /*DWMWA_CAPTION_COLOR*/, &cap_col, sizeof cap_col);
     DwmSetWindowAttribute(g_app.hwnd, 36 /*DWMWA_TEXT_COLOR*/, &txt_col, sizeof txt_col);
     DwmSetWindowAttribute(g_app.hwnd, 34 /*DWMWA_BORDER_COLOR*/, &bd_col, sizeof bd_col);
+
+    // Start smooth Vesper fade-in + emblem ring sweep launch animation
+    g_app.intro_active = true;
+    g_app.layered_active = true;
+    g_app.intro_start_ms = GetTickCount64();
+    SetLayeredWindowAttributes(g_app.hwnd, 0, 0, LWA_ALPHA);
+    SetTimer(g_app.hwnd, TIMER_INTRO, 16, NULL);
 
     ShowWindow(g_app.hwnd, nCmdShow);
     UpdateWindow(g_app.hwnd);

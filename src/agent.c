@@ -2419,6 +2419,234 @@ GPtrArray *agent_snapshot_subagents(Agent *a) {
     return out;
 }
 
+static char *sub_hist_kv(const char *hdr, const char *key) {
+    if (!hdr || !key) {
+        return NULL;
+    }
+    g_autofree char *needle = g_strdup_printf("%s=", key);
+    const char *p = hdr;
+    while ((p = strstr(p, needle)) != NULL) {
+        if (p == hdr || p[-1] == ' ' || p[-1] == '\t' || p[-1] == ',' || p[-1] == '(') {
+            const char *val = p + strlen(needle);
+            size_t len = strcspn(val, " \t\r\n,)");
+            return len > 0 ? g_strndup(val, len) : g_strdup("");
+        }
+        p += strlen(needle);
+    }
+    return NULL;
+}
+
+static SubAgentSnapshot *sub_hist_ensure(GPtrArray *arr, const char *name, int round) {
+    for (guint i = 0; i < arr->len; i++) {
+        SubAgentSnapshot *s = arr->pdata[i];
+        if (g_strcmp0(s->name, name) == 0 &&
+            (round == 0 || s->review_round == round || s->review_round == 0)) {
+            if (round > 0 && s->review_round == 0) {
+                s->review_round = round;
+            }
+            return s;
+        }
+    }
+    SubAgentSnapshot *s = g_new0(SubAgentSnapshot, 1);
+    s->name = g_strdup(name);
+    s->role = g_strdup(round > 0 ? "review" : "work");
+    s->state = SUB_STATE_IDLE;
+    s->review_round = round;
+    s->changed_files = g_ptr_array_new_with_free_func(g_free);
+    s->trace = g_ptr_array_new_with_free_func(g_free);
+    g_ptr_array_add(arr, s);
+    return s;
+}
+
+static void sub_hist_apply_subfree(GPtrArray *list, const char *body) {
+    if (!list || !body || !g_str_has_prefix(body, "subfree:")) {
+        return;
+    }
+    g_auto(GStrv) clauses = g_strsplit(body + strlen("subfree:"), ";", -1);
+    for (char **cp = clauses; *cp; cp++) {
+        char *c = g_strstrip(*cp);
+        SubAgentState st = SUB_STATE_FREED;
+        const char *name = NULL;
+        if (g_str_has_prefix(c, "freed ")) {
+            st = SUB_STATE_FREED;
+            name = g_strstrip(c + 6);
+        } else if (g_str_has_prefix(c, "aborted ")) {
+            st = SUB_STATE_ABORTED;
+            name = c + 8;
+        } else {
+            continue;
+        }
+        size_t nlen = strcspn(name, " \t(");
+        if (!nlen) {
+            continue;
+        }
+        g_autofree char *target = g_strndup(name, nlen);
+        for (guint i = 0; i < list->len; i++) {
+            SubAgentSnapshot *s = list->pdata[i];
+            if (g_strcmp0(s->name, target) == 0 && s->state != SUB_STATE_WORKING &&
+                s->state != SUB_STATE_FREED && s->state != SUB_STATE_ABORTED) {
+                s->state = st;
+                if (!s->live_status || g_str_equal(s->live_status, "done") ||
+                    g_str_equal(s->live_status, "idle")) {
+                    g_free(s->live_status);
+                    s->live_status = g_strdup(st == SUB_STATE_ABORTED ? "aborted" : "freed");
+                }
+            }
+        }
+    }
+}
+
+GPtrArray *agent_snapshot_subagents_full(Agent *a, Session *session) {
+    GPtrArray *list = a ? agent_snapshot_subagents(a)
+                        : g_ptr_array_new_with_free_func(subagent_snapshot_free);
+    if (!session) {
+        return list;
+    }
+    g_autoptr(GPtrArray) events = session_chat_ex(session, 400, true);
+    int last_turn = -1;
+    for (guint i = 0; events && i < events->len; i++) {
+        const Event *e = events->pdata[i];
+        if (e->body && g_str_equal(e->kind, "out") && g_str_has_prefix(e->body, "subfree:")) {
+            sub_hist_apply_subfree(list, e->body);
+        }
+        if (e->turn == last_turn) {
+            continue;
+        }
+        if (!e->body || !g_str_equal(e->kind, "out") ||
+            (!g_str_has_prefix(e->body, "sub ") && !g_str_has_prefix(e->body, "wait:") &&
+             !g_str_has_prefix(e->body, "§from "))) {
+            continue;
+        }
+        last_turn = e->turn;
+        g_autoptr(GPtrArray) act = session_activity(session, e->turn);
+        for (guint j = 0; act && j < act->len; j++) {
+            const Event *ae = act->pdata[j];
+            if (!ae->body) {
+                continue;
+            }
+            if (g_str_equal(ae->kind, "command") && g_str_has_prefix(ae->body, "&sub ")) {
+                const char *nl = strchr(ae->body, '\n');
+                g_autofree char *head =
+                    nl ? g_strndup(ae->body, (size_t)(nl - ae->body)) : g_strdup(ae->body);
+                const char *np = head + 5;
+                while (*np == ' ') {
+                    np++;
+                }
+                size_t nlen = strcspn(np, " \t");
+                if (!nlen) {
+                    continue;
+                }
+                g_autofree char *name = g_strndup(np, nlen);
+                g_autofree char *role = sub_hist_kv(head, "role");
+                g_autofree char *owns = sub_hist_kv(head, "owns");
+                int round = 0;
+                if (j + 1 < act->len) {
+                    const Event *nxt = act->pdata[j + 1];
+                    if (g_str_equal(nxt->kind, "out") && nxt->body &&
+                        g_str_has_prefix(nxt->body, "sub ") && strstr(nxt->body, name)) {
+                        g_autofree char *rs = sub_hist_kv(nxt->body, "round");
+                        if (rs) {
+                            round = atoi(rs);
+                        }
+                    }
+                }
+                if (round > 0) {
+                    for (guint k = 0; k < list->len; k++) {
+                        SubAgentSnapshot *prev = list->pdata[k];
+                        if (g_strcmp0(prev->name, name) == 0 && prev->review_round > 0 &&
+                            prev->review_round != round && prev->state == SUB_STATE_IDLE) {
+                            prev->state = SUB_STATE_FREED;
+                        }
+                    }
+                }
+                SubAgentSnapshot *s = sub_hist_ensure(list, name, round);
+                if (role && *role) {
+                    g_free(s->role);
+                    s->role = g_strdup(role);
+                }
+                if (owns && !s->owns_csv) {
+                    s->owns_csv = g_strdup(owns);
+                }
+                if (nl && nl[1] && !s->brief) {
+                    s->brief = g_strdup(nl + 1);
+                }
+            } else if (g_str_equal(ae->kind, "out") &&
+                       (g_str_has_prefix(ae->body, "§from ") || strstr(ae->body, "\n§from "))) {
+                const char *cur = g_str_has_prefix(ae->body, "§from ")
+                                      ? ae->body
+                                      : strstr(ae->body, "\n§from ") + 1;
+                while (cur && g_str_has_prefix(cur, "§from ")) {
+                    const char *next_card = strstr(cur + 6, "\n§from ");
+                    const char *nl = strchr(cur, '\n');
+                    g_autofree char *hline =
+                        nl ? g_strndup(cur, (size_t)(nl - cur)) : g_strdup(cur);
+                    const char *np = hline + strlen("§from ");
+                    while (*np == ' ') {
+                        np++;
+                    }
+                    size_t nlen = strcspn(np, " \t\r\n");
+                    if (nlen) {
+                        g_autofree char *name = g_strndup(np, nlen);
+                        g_autofree char *rs = sub_hist_kv(hline, "round");
+                        g_autofree char *st = sub_hist_kv(hline, "status");
+                        g_autofree char *vd = sub_hist_kv(hline, "verdict");
+                        g_autofree char *ts = sub_hist_kv(hline, "turns");
+                        g_autofree char *tk = sub_hist_kv(hline, "tokens");
+                        g_autofree char *fl = sub_hist_kv(hline, "files");
+                        g_autofree char *rp = sub_hist_kv(hline, "report");
+                        int round = rs ? atoi(rs) : 0;
+                        SubAgentSnapshot *s = sub_hist_ensure(list, name, round);
+                        if (st && !s->report_status) {
+                            s->report_status = g_strdup(st);
+                        }
+                        if (vd && !s->verdict) {
+                            s->verdict = g_strdup(vd);
+                        }
+                        if (ts && s->turns == 0) {
+                            s->turns = atoi(ts);
+                        }
+                        if (tk && s->total_tokens == 0) {
+                            s->total_tokens = atoi(tk);
+                        }
+                        if (rp && !s->report_path) {
+                            s->report_path = g_strdup(rp);
+                        }
+                        if (!s->live_status) {
+                            s->live_status =
+                                (vd && *vd) ? g_strdup_printf("%s (verdict=%s)",
+                                                              st ? st : "done", vd)
+                                            : g_strdup(st ? st : "done");
+                        }
+                        if (e->elapsed_us > 0 && !s->started_us) {
+                            s->started_us = 1;
+                            s->finished_us = 1 + e->elapsed_us;
+                        }
+                        if (fl && *fl && !g_str_equal(fl, "none") &&
+                            s->changed_files->len == 0) {
+                            g_auto(GStrv) parts = g_strsplit(fl, ",", -1);
+                            for (char **pp = parts; *pp; pp++) {
+                                g_ptr_array_add(s->changed_files, g_strdup(*pp));
+                            }
+                        }
+                        const char *bstart = nl ? nl + 1 : cur + strlen(cur);
+                        const char *bend = next_card ? next_card : cur + strlen(cur);
+                        if (bend > bstart && !s->report_body) {
+                            g_autofree char *rb =
+                                g_strstrip(g_strndup(bstart, (size_t)(bend - bstart)));
+                            if (*rb) {
+                                s->report_body = g_steal_pointer(&rb);
+                            }
+                        }
+                    }
+                    cur = next_card ? next_card + 1 : NULL;
+                }
+            }
+        }
+    }
+    g_ptr_array_sort(list, cmp_snapshot_order);
+    return list;
+}
+
 guint agent_working_subagent_count(Agent *a) {
     if (!a || !a->subagents) {
         return 0;

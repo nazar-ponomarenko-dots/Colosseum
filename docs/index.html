@@ -589,7 +589,7 @@
           </svg>
         </span>
         <span>Colosseum Harness</span>
-        <span class="ver-pill" id="latest-ver">v1.6.3</span>
+        <span class="ver-pill" id="latest-ver">v1.6.4</span>
       </a>
       <nav class="nav-links">
         <a class="nav-btn active" href="#top" id="nav-home">Overview</a>
@@ -631,6 +631,7 @@
               <div class="tab-group" role="tablist">
                 <button type="button" class="tab-btn active" data-os-tab="unix">Linux &amp; macOS</button>
                 <button type="button" class="tab-btn" data-os-tab="windows">Windows</button>
+                <button type="button" class="tab-btn" data-os-tab="server">Server Only</button>
                 <button type="button" class="tab-btn" data-os-tab="uninstall">Uninstall (Unix)</button>
               </div>
               <span class="install-meta" id="install-meta">Self-contained · Per-user (no sudo) · Auto-updates</span>
@@ -651,6 +652,14 @@
                   <span>~350 KB online installer — always fetches &amp; verifies the latest GitHub release (no admin needed).</span>
                 </div>
                 <a class="btn btn-primary" href="https://github.com/pka-human/Colosseum/releases/latest/download/colosseum-windows-x64-setup.exe">Download Setup</a>
+              </div>
+            </div>
+
+            <div id="panel-server" hidden>
+              <div class="cmd-box">
+                <span class="cmd-prompt">$</span>
+                <span class="cmd-text" id="cmd-server">curl -fsSL https://raw.githubusercontent.com/pka-human/Colosseum/main/scripts/install-server.sh | sh</span>
+                <button type="button" class="copy-btn" data-copy-target="cmd-server">Copy</button>
               </div>
             </div>
 
@@ -1076,13 +1085,14 @@ colo daemon --mode crypto-trader --wake-every 15m</pre>
       const metaLabels = {
         unix: "Self-contained · Per-user (no sudo) · Auto-updates",
         windows: "Online Setup · Per-user · Adds colo to PATH cleanly",
+        server: "Headless colo-server (no WebUI/TUI) · Windows: portable ZIP in Releases",
         uninstall: "Add --purge to also remove config & sessions"
       };
       document.querySelectorAll("[data-os-tab]").forEach((btn) => {
         btn.addEventListener("click", () => {
           const tab = btn.dataset.osTab;
           document.querySelectorAll("[data-os-tab]").forEach((b) => b.classList.toggle("active", b === btn));
-          ["unix", "windows", "uninstall"].forEach((id) => {
+          ["unix", "windows", "server", "uninstall"].forEach((id) => {
             document.getElementById(`panel-${id}`).hidden = id !== tab;
           });
           document.getElementById("install-meta").textContent = metaLabels[tab] || "";

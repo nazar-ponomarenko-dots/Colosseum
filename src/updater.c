@@ -17,7 +17,23 @@
 #endif
 
 #ifndef COLOSSEUM_VERSION
-#define COLOSSEUM_VERSION "1.6.3"
+#define COLOSSEUM_VERSION "1.6.4"
+#endif
+
+#ifdef COLOSSEUM_SERVER_ONLY
+#ifdef _WIN32
+#define COLO_BIN_NAME "colo-server.exe"
+#else
+#define COLO_BIN_NAME "colo-server"
+#endif
+#define COLO_ASSET_IS_SERVER 1
+#else
+#ifdef _WIN32
+#define COLO_BIN_NAME "colo.exe"
+#else
+#define COLO_BIN_NAME "colo"
+#endif
+#define COLO_ASSET_IS_SERVER 0
 #endif
 
 #define COLOSSEUM_RELEASES_API "https://api.github.com/repos/pka-human/Colosseum/releases/latest"
@@ -402,10 +418,14 @@ bool updater_check_sync(UpdateStatus *out, char **err_out) {
                 g_free(out->checksums_url);
                 out->checksums_url = g_strdup(aurl);
             } else if (g_str_has_suffix(aname, want_suffix)) {
-                g_free(out->asset_name);
-                g_free(out->asset_url);
-                out->asset_name = g_strdup(aname);
-                out->asset_url = g_strdup(aurl);
+                bool is_srv_asset = g_str_has_prefix(aname, "colosseum-server-");
+                if ((COLO_ASSET_IS_SERVER && is_srv_asset) ||
+                    (!COLO_ASSET_IS_SERVER && !is_srv_asset && g_str_has_prefix(aname, "colosseum-"))) {
+                    g_free(out->asset_name);
+                    g_free(out->asset_url);
+                    out->asset_name = g_strdup(aname);
+                    out->asset_url = g_strdup(aurl);
+                }
             }
         }
     }
@@ -749,10 +769,10 @@ bool updater_prepare_sync(const UpdateStatus *info, UpdateProgressCb cb, void *u
     g_unlink(archive_path);
 
 #ifdef _WIN32
-    g_autofree char *bin_root = find_extracted_binary_root(extract_dir, "colo.exe", 0);
+    g_autofree char *bin_root = find_extracted_binary_root(extract_dir, COLO_BIN_NAME, 0);
     if (!bin_root) {
         if (err_out) {
-            *err_out = g_strdup("Extracted update archive is missing colo.exe");
+            *err_out = g_strdup("Extracted update archive is missing " COLO_BIN_NAME);
         }
         return false;
     }
@@ -764,10 +784,10 @@ bool updater_prepare_sync(const UpdateStatus *info, UpdateProgressCb cb, void *u
     }
     return true;
 #else
-    g_autofree char *bin_root = find_extracted_binary_root(extract_dir, "colo", 0);
+    g_autofree char *bin_root = find_extracted_binary_root(extract_dir, COLO_BIN_NAME, 0);
     if (!bin_root) {
         if (err_out) {
-            *err_out = g_strdup("Extracted update archive is missing colo binary");
+            *err_out = g_strdup("Extracted update archive is missing " COLO_BIN_NAME " binary");
         }
         return false;
     }
@@ -782,7 +802,7 @@ bool updater_prepare_sync(const UpdateStatus *info, UpdateProgressCb cb, void *u
     if (!copy_tree_atomic_unix(bin_root, exe_dir, err_out)) {
         return false;
     }
-    g_autofree char *new_colo = g_build_filename(exe_dir, "colo", NULL);
+    g_autofree char *new_colo = g_build_filename(exe_dir, COLO_BIN_NAME, NULL);
     chmod(new_colo, 0755);
     if (stage_dir_out) {
         *stage_dir_out = g_strdup(work_dir);
@@ -846,10 +866,10 @@ bool updater_execute_restart(const char *stage_dir, bool strip_open, bool is_tui
 #ifdef _WIN32
     g_autofree char *exe_dir = g_path_get_dirname(self_exe);
     g_autofree char *extract_dir = g_build_filename(stage_dir ? stage_dir : "", "stage", NULL);
-    g_autofree char *src_bin = find_extracted_binary_root(extract_dir, "colo.exe", 0);
+    g_autofree char *src_bin = find_extracted_binary_root(extract_dir, COLO_BIN_NAME, 0);
     if (!src_bin) {
         if (err_out) {
-            *err_out = g_strdup("Staged colo.exe not found");
+            *err_out = g_strdup("Staged " COLO_BIN_NAME " not found");
         }
         return false;
     }
@@ -934,51 +954,50 @@ bool updater_execute_restart(const char *stage_dir, bool strip_open, bool is_tui
         "}\n",
         q_exe);
 
-    if (is_tui) {
+    // Determine whether this process is running inside a visible console (e.g., Desktop/Start Menu
+    // shortcut, colo-web.cmd, conhost, Windows Terminal, or ConPTY). When it is, inherit the EXACT
+    // same console window for the update handoff script and restarted server instead of detaching
+    // with CREATE_NO_WINDOW (which closes the console window and leaves the server hidden).
+    HWND cw = GetConsoleWindow();
+    STARTUPINFOW cur_si = {.cb = sizeof cur_si};
+    GetStartupInfoW(&cur_si);
+    bool explicit_hide =
+        (cur_si.dwFlags & STARTF_USESHOWWINDOW) && (cur_si.wShowWindow == SW_HIDE);
+    bool in_wt = (g_getenv("WT_SESSION") != NULL);
+    DWORD con_mode = 0;
+    HANDLE h_out = GetStdHandle(STD_OUTPUT_HANDLE);
+    bool has_con_tty = (h_out != NULL && h_out != INVALID_HANDLE_VALUE &&
+                        GetConsoleMode(h_out, &con_mode) != 0);
+    bool has_visible_console =
+        !explicit_hide && (in_wt || has_con_tty || (cw != NULL && IsWindowVisible(cw)));
+    bool inherit_console = is_tui || has_visible_console;
+
+    if (inherit_console) {
         g_string_append_printf(
             ps,
+            "Write-Host ''\n"
+            "Write-Host 'Applying Colosseum update and restarting...' -ForegroundColor DarkYellow\n"
             "Set-Location -LiteralPath %s\n"
             "$argsList = %s\n"
             "& %s @argsList\n"
             "Remove-Item -LiteralPath %s -Recurse -Force -ErrorAction SilentlyContinue\n",
             q_cwd, arg_arr->str, q_exe, q_stage);
     } else {
-        // Preserve console visibility across WebUI self-update restarts:
-        // - If colo was launched via the Desktop/Start Menu shortcut or a terminal (visible
-        //   conhost, Windows Terminal, or ConPTY), reopen the restarted server in a visible
-        //   console window (-WindowStyle Normal / Minimized) instead of hiding it forever.
-        // - Only use -WindowStyle Hidden if colo itself was launched headless/hidden.
-        HWND cw = GetConsoleWindow();
-        STARTUPINFOW cur_si = {.cb = sizeof cur_si};
-        GetStartupInfoW(&cur_si);
-        bool explicit_hide =
-            (cur_si.dwFlags & STARTF_USESHOWWINDOW) && (cur_si.wShowWindow == SW_HIDE);
-        bool in_wt = (g_getenv("WT_SESSION") != NULL);
-        DWORD con_mode = 0;
-        HANDLE h_out = GetStdHandle(STD_OUTPUT_HANDLE);
-        bool has_con_tty = (h_out != NULL && h_out != INVALID_HANDLE_VALUE &&
-                            GetConsoleMode(h_out, &con_mode) != 0);
-        bool has_visible_console =
-            !explicit_hide && (in_wt || (cw != NULL && (IsWindowVisible(cw) || has_con_tty)));
-        bool is_minimized = !in_wt && cw != NULL && IsWindowVisible(cw) && IsIconic(cw);
-        const char *win_style =
-            !has_visible_console ? "Hidden" : (is_minimized ? "Minimized" : "Normal");
-
         g_string_append_printf(
             ps,
             "$argsList = %s\n"
             "try {\n"
             "  if ($argsList.Count -gt 0) {\n"
-            "    Start-Process -FilePath %s -ArgumentList $argsList -WorkingDirectory %s -WindowStyle %s -ErrorAction Stop\n"
+            "    Start-Process -FilePath %s -ArgumentList $argsList -WorkingDirectory %s -WindowStyle Hidden -ErrorAction Stop\n"
             "  } else {\n"
-            "    Start-Process -FilePath %s -WorkingDirectory %s -WindowStyle %s -ErrorAction Stop\n"
+            "    Start-Process -FilePath %s -WorkingDirectory %s -WindowStyle Hidden -ErrorAction Stop\n"
             "  }\n"
             "} catch {\n"
             "  Add-Content -LiteralPath $logPath -Value \"Restart failed: $($_.Exception.Message)\" -Encoding UTF8\n"
             "}\n"
             "Start-Sleep -Milliseconds 500\n"
             "Remove-Item -LiteralPath %s -Recurse -Force -ErrorAction SilentlyContinue\n",
-            arg_arr->str, q_exe, q_cwd, win_style, q_exe, q_cwd, win_style, q_stage);
+            arg_arr->str, q_exe, q_cwd, q_exe, q_cwd, q_stage);
     }
     g_string_free(arg_arr, true);
 
@@ -1001,19 +1020,20 @@ bool updater_execute_restart(const char *stage_dir, bool strip_open, bool is_tui
                              : "powershell.exe";
     g_autofree char *cmdline = g_strdup_printf(
         "\"%s\" -NoProfile -ExecutionPolicy Bypass%s -File \"%s\"", ps_exe,
-        is_tui ? "" : " -WindowStyle Hidden", script_path);
+        inherit_console ? "" : " -WindowStyle Hidden", script_path);
     g_autofree gunichar2 *wcmd = g_utf8_to_utf16(cmdline, -1, NULL, NULL, NULL);
     STARTUPINFOW si = {.cb = sizeof si};
-    if (!is_tui) {
+    if (!inherit_console) {
         si.dwFlags = STARTF_USESHOWWINDOW;
         si.wShowWindow = SW_HIDE;
     }
     PROCESS_INFORMATION pi = {0};
     // Note: CREATE_NO_WINDOW and DETACHED_PROCESS are mutually exclusive in Win32 CreateProcessW!
-    DWORD flags = is_tui ? CREATE_NEW_PROCESS_GROUP
-                         : (CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
-    BOOL ok = CreateProcessW(NULL, (LPWSTR)wcmd, NULL, NULL, is_tui ? TRUE : FALSE, flags, NULL,
-                             NULL, &si, &pi);
+    // When inherit_console is true, keep flags=0 so the helper & restarted server stay attached
+    // to the existing visible console window (and Ctrl+C keeps working cleanly).
+    DWORD flags = inherit_console ? 0 : (CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    BOOL ok = CreateProcessW(NULL, (LPWSTR)wcmd, NULL, NULL, inherit_console ? TRUE : FALSE, flags,
+                             NULL, NULL, &si, &pi);
     if (!ok) {
         DWORD le = GetLastError();
         if (err_out) {

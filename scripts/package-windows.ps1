@@ -1,5 +1,5 @@
 param(
-  [string]$Version = "1.6.3",
+  [string]$Version = "1.6.4",
   [string]$Tag = "",
   [string]$BuildDir = "build-release",
   [switch]$SkipTests,
@@ -47,8 +47,8 @@ Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $StageDir
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 
 # Install colo.exe + opentui.dll into bin/
-& "$MsysPrefix\bin\cmake.exe" --install $BuildPath --prefix $BinDir
-if ($LASTEXITCODE -ne 0) { throw "CMake install failed" }
+& "$MsysPrefix\bin\cmake.exe" --install $BuildPath --component full --prefix $BinDir
+if ($LASTEXITCODE -ne 0) { throw "CMake install (full) failed" }
 
 # Copy all required MSYS2 runtime DLLs using ldd
 $ColoPosix = (& "C:\msys64\usr\bin\cygpath.exe" -u (Join-Path $BinDir "colo.exe")).Trim()
@@ -102,11 +102,62 @@ if ($proc.ExitCode -ne 0) {
 }
 Write-Host "Standalone verified: $vOut"
 
-# Create portable ZIP
+# Create portable ZIP (full)
 $ZipPath = Join-Path $DistRoot "$StageName.zip"
 Remove-Item -Force -ErrorAction SilentlyContinue $ZipPath
 Compress-Archive -Path $StageDir -DestinationPath $ZipPath -CompressionLevel Optimal
 Write-Host "Created portable archive: $ZipPath"
+
+# Create lightweight server-only portable ZIP (no WebUI, no TUI, no opentui.dll, no libcmark, no .exe setup)
+$SrvStageName = "colosseum-server-$Tag-windows-x64"
+$SrvStageDir = Join-Path $DistRoot $SrvStageName
+Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $SrvStageDir
+New-Item -ItemType Directory -Force -Path $SrvStageDir | Out-Null
+
+& "$MsysPrefix\bin\cmake.exe" --install $BuildPath --component server --prefix $SrvStageDir
+if ($LASTEXITCODE -ne 0) { throw "CMake install (server) failed" }
+
+$SrvExePosix = (& "C:\msys64\usr\bin\cygpath.exe" -u (Join-Path $SrvStageDir "colo-server.exe")).Trim()
+$srvLddOut = & "C:\msys64\usr\bin\bash.exe" -c "PATH='$MsysPrefixPosix/bin:/usr/bin' ldd '$SrvExePosix'"
+$srvDlls = $srvLddOut | ForEach-Object {
+  if ($_ -match "=>\s+($MsysPrefixPosix/[^\s]+)\s") { $matches[1] }
+} | Sort-Object -Unique
+foreach ($dp in $srvDlls) {
+  $winSrc = "C:\msys64" + ($dp -replace '/', '\')
+  if (Test-Path $winSrc) { Copy-Item -Force $winSrc $SrvStageDir }
+}
+foreach ($helper in @("gspawn-win64-helper.exe", "gspawn-win64-helper-console.exe")) {
+  $hp = Join-Path "$MsysPrefix\bin" $helper
+  if (Test-Path $hp) { Copy-Item -Force $hp $SrvStageDir }
+}
+foreach ($ca in @("$MsysPrefix\etc\ssl\certs\ca-bundle.crt", "C:\msys64\usr\ssl\certs\ca-bundle.crt")) {
+  if (Test-Path $ca) {
+    Copy-Item -Force $ca (Join-Path $SrvStageDir "ca-bundle.crt")
+    break
+  }
+}
+Copy-Item -Force (Join-Path $RepoRoot "LICENSE") $SrvStageDir
+
+$spinfo = New-Object System.Diagnostics.ProcessStartInfo
+$spinfo.FileName = Join-Path $SrvStageDir "colo-server.exe"
+$spinfo.Arguments = "--version"
+$spinfo.UseShellExecute = $false
+$spinfo.RedirectStandardOutput = $true
+$spinfo.RedirectStandardError = $true
+$spinfo.EnvironmentVariables["PATH"] = "C:\Windows\System32;C:\Windows"
+$sproc = [System.Diagnostics.Process]::Start($spinfo)
+$svOut = $sproc.StandardOutput.ReadToEnd().Trim()
+$svErr = $sproc.StandardError.ReadToEnd().Trim()
+$sproc.WaitForExit()
+if ($sproc.ExitCode -ne 0) {
+  throw "Standalone colo-server.exe verification FAILED (exit $($sproc.ExitCode)): $svErr"
+}
+Write-Host "Standalone server verified: $svOut"
+
+$SrvZipPath = Join-Path $DistRoot "$SrvStageName.zip"
+Remove-Item -Force -ErrorAction SilentlyContinue $SrvZipPath
+Compress-Archive -Path $SrvStageDir -DestinationPath $SrvZipPath -CompressionLevel Optimal
+Write-Host "Created server-only archive: $SrvZipPath"
 
 # Build Native Lightweight Online Windows Setup Installer (version-agnostic: always fetches latest GitHub release)
 $SetupPath = Join-Path $DistRoot "colosseum-windows-x64-setup.exe"
@@ -133,7 +184,7 @@ if (-not $NoInstaller) {
 
 # Generate SHA256SUMS.txt
 $sums = @()
-foreach ($art in @($ZipPath, $SetupPath)) {
+foreach ($art in @($ZipPath, $SrvZipPath, $SetupPath)) {
   if (Test-Path $art) {
     $h = (Get-FileHash -Path $art -Algorithm SHA256).Hash.ToLower()
     $sums += "$h  $(Split-Path -Leaf $art)"

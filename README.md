@@ -48,6 +48,21 @@ curl -fsSL https://raw.githubusercontent.com/pka-human/Colosseum/main/scripts/un
 
 Download and run [**`colosseum-windows-x64-setup.exe`**](https://github.com/pka-human/Colosseum/releases/latest/download/colosseum-windows-x64-setup.exe) (lightweight ~350 KB online installer — always fetches & verifies the latest release per-user, with Install, Update & Uninstall), or grab a portable ZIP from [GitHub Releases](https://github.com/pka-human/Colosseum/releases).
 
+### Lightweight Server-Only (`colo-server`, no WebUI / no TUI)
+
+Pure headless Colosseum HTTP/SSE/stdio/daemon server without OpenTUI, `libcmark`, or embedded Web UI assets — run any mode or persona on any IP/port with or without access keys:
+
+```sh
+# Linux & macOS (per-user, no sudo)
+curl -fsSL https://raw.githubusercontent.com/pka-human/Colosseum/main/scripts/install-server.sh | sh
+
+# Start on any IP/port, with any persona/mode, with or without access keys:
+colo-server --host 0.0.0.0 --port 4096 --persona my-persona --access-key secret1,secret2
+colo-server --mode chat --bind 127.0.0.1 --port 8080 --no-auth
+```
+
+On **Windows**, download the portable `colosseum-server-v*-windows-x64.zip` directly from [GitHub Releases](https://github.com/pka-human/Colosseum/releases) (no separate `.exe` installer required — just extract and run `colo-server.exe`).
+
 > **Auto-Update:** Colosseum checks GitHub Releases automatically and shows an in-app **New Version Available** dialog in both TUI (`/update`) and Web UI (with **Not now**). Accepting downloads, verifies SHA-256, updates in place, and restarts seamlessly (reloading Web UI tabs automatically). You can also run `colo update` from the terminal.
 
 ---
@@ -104,8 +119,9 @@ colo
 # 2. Local Web UI (opens http://127.0.0.1:4096)
 colo web
 
-# 3. Headless HTTP/SSE Backend API (no web UI)
+# 3. Headless HTTP/SSE Backend API (full binary or lightweight colo-server)
 colo serve --api-only --host 127.0.0.1 --port 4096 --token my-secret
+colo-server --host 0.0.0.0 --port 4096 --persona my-persona --access-key key1,key2
 
 # 4. Zero-Port NDJSON Stdio Backend
 colo stdio --root . --packs core,fs

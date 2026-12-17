@@ -7,11 +7,16 @@
 set -eu
 
 INSTALL_DIR="${COLOSSEUM_INSTALL_DIR:-$HOME/.local/lib/colosseum}"
+SERVER_INSTALL_DIR="${COLOSSEUM_SERVER_INSTALL_DIR:-$HOME/.local/lib/colosseum-server}"
 BIN_DIR="${COLOSSEUM_BIN_DIR:-$HOME/.local/bin}"
 PURGE=0
+SERVER_ONLY=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --server|--server-only)
+      SERVER_ONLY=1
+      ;;
     --dir)
       shift
       INSTALL_DIR="${1:-}"
@@ -28,8 +33,9 @@ while [ $# -gt 0 ]; do
 Colosseum uninstaller for Linux and macOS
 
 Options:
+  --server           Uninstall only the lightweight server-only build (colo-server)
   --dir <path>       Install directory to remove (default: ~/.local/lib/colosseum)
-  --bin-dir <path>   Bin directory containing 'colo' launcher (default: ~/.local/bin)
+  --bin-dir <path>   Bin directory containing launcher (default: ~/.local/bin)
   --purge            Also remove saved settings, providers, sessions, packs & themes
 EOF
       exit 0
@@ -44,15 +50,26 @@ done
 
 say() { printf '==> %s\n' "$*"; }
 
-LAUNCHER="${BIN_DIR}/colo"
-if [ -L "$LAUNCHER" ] || [ -f "$LAUNCHER" ]; then
-  rm -f "$LAUNCHER"
-  say "Removed launcher ${LAUNCHER}"
+if [ "$SERVER_ONLY" != "1" ]; then
+  LAUNCHER="${BIN_DIR}/colo"
+  if [ -L "$LAUNCHER" ] || [ -f "$LAUNCHER" ]; then
+    rm -f "$LAUNCHER"
+    say "Removed launcher ${LAUNCHER}"
+  fi
+  if [ -d "$INSTALL_DIR" ]; then
+    rm -rf "$INSTALL_DIR"
+    say "Removed runtime directory ${INSTALL_DIR}"
+  fi
 fi
 
-if [ -d "$INSTALL_DIR" ]; then
-  rm -rf "$INSTALL_DIR"
-  say "Removed runtime directory ${INSTALL_DIR}"
+SRV_LAUNCHER="${BIN_DIR}/colo-server"
+if [ -L "$SRV_LAUNCHER" ] || [ -f "$SRV_LAUNCHER" ]; then
+  rm -f "$SRV_LAUNCHER"
+  say "Removed launcher ${SRV_LAUNCHER}"
+fi
+if [ -d "$SERVER_INSTALL_DIR" ]; then
+  rm -rf "$SERVER_INSTALL_DIR"
+  say "Removed runtime directory ${SERVER_INSTALL_DIR}"
 fi
 
 clean_rc() {

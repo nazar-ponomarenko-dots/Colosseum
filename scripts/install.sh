@@ -18,8 +18,14 @@ INSTALL_DIR="${COLOSSEUM_INSTALL_DIR:-$HOME/.local/lib/colosseum}"
 BIN_DIR="${COLOSSEUM_BIN_DIR:-$HOME/.local/bin}"
 NO_PATH="${COLOSSEUM_NO_PATH:-0}"
 
+SERVER_ONLY="${COLOSSEUM_SERVER_ONLY:-0}"
+DIR_EXPLICIT=0
+
 while [ $# -gt 0 ]; do
   case "$1" in
+    --server|--server-only)
+      SERVER_ONLY=1
+      ;;
     --version|-v)
       shift
       VERSION="${1:-}"
@@ -27,6 +33,7 @@ while [ $# -gt 0 ]; do
     --dir)
       shift
       INSTALL_DIR="${1:-}"
+      DIR_EXPLICIT=1
       ;;
     --bin-dir)
       shift
@@ -40,9 +47,10 @@ while [ $# -gt 0 ]; do
 Colosseum installer for Linux and macOS (per-user, no sudo required)
 
 Options:
-  --version <tag>   Install a specific release tag (e.g. v1.5.0)
+  --server          Install lightweight headless server-only build (colo-server, no WebUI/TUI)
+  --version <tag>   Install a specific release tag (e.g. v1.6.4)
   --dir <path>      Install runtime files here (default: ~/.local/lib/colosseum)
-  --bin-dir <path>  Place 'colo' launcher here (default: ~/.local/bin)
+  --bin-dir <path>  Place launcher here (default: ~/.local/bin)
   --no-path         Do not modify shell profile files
 EOF
       exit 0
@@ -151,7 +159,18 @@ case "$VERSION" in
   *)  TAG="v$VERSION" ;;
 esac
 
-ARCHIVE="colosseum-${TAG}-${TARGET}.tar.gz"
+if [ "$SERVER_ONLY" = "1" ]; then
+  BIN_NAME="colo-server"
+  ARCHIVE_PREFIX="colosseum-server"
+  if [ "$DIR_EXPLICIT" = "0" ] && [ -z "${COLOSSEUM_INSTALL_DIR:-}" ]; then
+    INSTALL_DIR="${COLOSSEUM_SERVER_INSTALL_DIR:-$HOME/.local/lib/colosseum-server}"
+  fi
+else
+  BIN_NAME="colo"
+  ARCHIVE_PREFIX="colosseum"
+fi
+
+ARCHIVE="${ARCHIVE_PREFIX}-${TAG}-${TARGET}.tar.gz"
 BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
 ARCHIVE_URL="${BASE_URL}/${ARCHIVE}"
 SUMS_URL="${BASE_URL}/SHA256SUMS.txt"
@@ -160,7 +179,7 @@ TMPDIR_WORK="$(mktemp -d "${TMPDIR:-/tmp}/colosseum-install.XXXXXX")"
 cleanup() { rm -rf "$TMPDIR_WORK"; }
 trap cleanup EXIT INT TERM
 
-say "Downloading Colosseum ${TAG} (${TARGET})..."
+say "Downloading ${ARCHIVE_PREFIX} ${TAG} (${TARGET})..."
 download_file "$ARCHIVE_URL" "${TMPDIR_WORK}/${ARCHIVE}"
 
 # Verify SHA-256 checksum if SHA256SUMS.txt is published with the release
@@ -187,15 +206,15 @@ STAGE="${TMPDIR_WORK}/extract"
 mkdir -p "$STAGE"
 tar -xzf "${TMPDIR_WORK}/${ARCHIVE}" -C "$STAGE"
 
-SRC_ROOT="${STAGE}/colosseum-${TAG}-${TARGET}"
-if [ ! -f "${SRC_ROOT}/colo" ]; then
-  # Fallback: locate 'colo' inside extracted tree
-  FOUND_BIN="$(find "$STAGE" -maxdepth 3 -type f -name colo | head -n 1 || true)"
-  [ -n "$FOUND_BIN" ] || err "Downloaded archive did not contain the 'colo' binary."
+SRC_ROOT="${STAGE}/${ARCHIVE_PREFIX}-${TAG}-${TARGET}"
+if [ ! -f "${SRC_ROOT}/${BIN_NAME}" ]; then
+  # Fallback: locate binary inside extracted tree
+  FOUND_BIN="$(find "$STAGE" -maxdepth 3 -type f -name "$BIN_NAME" | head -n 1 || true)"
+  [ -n "$FOUND_BIN" ] || err "Downloaded archive did not contain the '${BIN_NAME}' binary."
   SRC_ROOT="$(dirname "$FOUND_BIN")"
 fi
 
-chmod +x "${SRC_ROOT}/colo"
+chmod +x "${SRC_ROOT}/${BIN_NAME}"
 
 if [ "$OS" = "macos" ] && command -v xattr >/dev/null 2>&1; then
   xattr -dr com.apple.quarantine "$SRC_ROOT" 2>/dev/null || true
@@ -207,7 +226,7 @@ NEW_DIR="${INSTALL_DIR}.new.$$"
 OLD_DIR="${INSTALL_DIR}.old.$$"
 rm -rf "$NEW_DIR" "$OLD_DIR"
 cp -R "$SRC_ROOT" "$NEW_DIR"
-chmod +x "${NEW_DIR}/colo"
+chmod +x "${NEW_DIR}/${BIN_NAME}"
 
 # Save a local copy of the uninstaller inside INSTALL_DIR for convenience
 if fetch_text "https://raw.githubusercontent.com/${REPO}/main/scripts/uninstall.sh" > "${NEW_DIR}/uninstall.sh" 2>/dev/null; then
@@ -222,11 +241,11 @@ rm -rf "$OLD_DIR"
 
 # Install launcher shim in BIN_DIR so $ORIGIN (Linux) and @executable_path/lib (macOS) always resolve cleanly.
 mkdir -p "$BIN_DIR"
-LAUNCHER="${BIN_DIR}/colo"
+LAUNCHER="${BIN_DIR}/${BIN_NAME}"
 cat > "$LAUNCHER" <<EOF
 #!/bin/sh
 # Colosseum launcher
-exec "${INSTALL_DIR}/colo" "\$@"
+exec "${INSTALL_DIR}/${BIN_NAME}" "\$@"
 EOF
 chmod +x "$LAUNCHER"
 
@@ -275,7 +294,7 @@ if [ "$NO_PATH" != "1" ]; then
   esac
 fi
 
-if ! VER_OUT="$("${INSTALL_DIR}/colo" --version 2>&1)"; then
+if ! VER_OUT="$("${INSTALL_DIR}/${BIN_NAME}" --version 2>&1)"; then
   err "Installed binary failed to start: ${VER_OUT}"
 fi
 printf '\n'
@@ -286,6 +305,12 @@ if [ "$PATH_UPDATED" = "1" ]; then
   printf '\nRestart your shell or run:\n  %sexport PATH="%s:$PATH"%s\n' "$C_BOLD" "$BIN_DIR" "$C_RST"
 fi
 printf '\n%sRun:%s\n' "$C_DIM" "$C_RST"
-printf '  %scolo%s            %s# Native terminal TUI%s\n' "$C_BOLD" "$C_RST" "$C_DIM" "$C_RST"
-printf '  %scolo web%s        %s# Local Web UI (http://127.0.0.1:4096)%s\n' "$C_BOLD" "$C_RST" "$C_DIM" "$C_RST"
-printf '  %scolo update%s     %s# Check and install updates%s\n' "$C_BOLD" "$C_RST" "$C_DIM" "$C_RST"
+if [ "$SERVER_ONLY" = "1" ]; then
+  printf '  %scolo-server --host 0.0.0.0 --port 4096 --access-key secret%s\n' "$C_BOLD" "$C_RST"
+  printf '  %scolo-server --persona <name> --port 8080 --no-auth%s\n' "$C_BOLD" "$C_RST"
+  printf '  %scolo-server update%s\n' "$C_BOLD" "$C_RST"
+else
+  printf '  %scolo%s            %s# Native terminal TUI%s\n' "$C_BOLD" "$C_RST" "$C_DIM" "$C_RST"
+  printf '  %scolo web%s        %s# Local Web UI (http://127.0.0.1:4096)%s\n' "$C_BOLD" "$C_RST" "$C_DIM" "$C_RST"
+  printf '  %scolo update%s     %s# Check and install updates%s\n' "$C_BOLD" "$C_RST" "$C_DIM" "$C_RST"
+fi

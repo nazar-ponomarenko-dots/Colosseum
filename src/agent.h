@@ -178,9 +178,10 @@ AgentOutcome agent_resume_ask(Agent *a, const char *question_title, const char *
 // fallback mechanical -> Phase 2 new epoch). Writes summary into *summary_out if non-NULL.
 bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char **summary_out);
 
-// Subagent telemetry & control for TUI/runtime.
+// Subagent telemetry & control for TUI/runtime/WebUI.
 void subagent_snapshot_free(gpointer data);
 GPtrArray *agent_snapshot_subagents(Agent *a);
+GPtrArray *agent_snapshot_subagents_full(Agent *a, Session *session);
 guint agent_working_subagent_count(Agent *a);
 bool agent_stop_subagent(Agent *a, const char *name, char **msg_out);
 
