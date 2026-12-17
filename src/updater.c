@@ -17,7 +17,7 @@
 #endif
 
 #ifndef COLOSSEUM_VERSION
-#define COLOSSEUM_VERSION "1.6.4"
+#define COLOSSEUM_VERSION "1.6.5"
 #endif
 
 #ifdef COLOSSEUM_SERVER_ONLY

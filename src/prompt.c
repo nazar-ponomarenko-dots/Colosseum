@@ -51,6 +51,8 @@ char *prompt_build(const ProtocolProfile *p) {
     GString *out = g_string_new(NULL);
     bool has_fs = profile_has_pack_enabled(p, PACK_FS);
     bool has_exec = profile_has_pack_enabled(p, PACK_EXEC);
+    bool has_web = profile_has_pack_enabled(p, PACK_WEB) || profile_has_command(p, "web") ||
+                   profile_has_command(p, "fetch");
     bool has_sub = profile_has_pack_enabled(p, PACK_SUBAGENTS);
     bool has_skills = profile_has_command(p, "skill");
     bool has_look = profile_has_command(p, "look");
@@ -168,7 +170,7 @@ char *prompt_build(const ProtocolProfile *p) {
     }
 
     // # Communication & work style
-    if (!replace_prompt && (p->enable_say || p->enable_status || p->enable_ask)) {
+    if (!replace_prompt && (p->enable_say || p->enable_status || p->enable_ask || has_web)) {
         g_string_append(out, "# Communication & work style\n");
         if (p->enable_say) {
             g_string_append_printf(
@@ -185,6 +187,22 @@ char *prompt_build(const ProtocolProfile *p) {
                     "entire request is genuinely complete.\n",
                     p->enable_status ? "Use `&status` for short progress labels. " : "");
             }
+        }
+        if (p->enable_ask) {
+            g_string_append(
+                out,
+                "- **Clarify missing details (`&ask`):** When important requirements, parameters, "
+                "or design choices are missing and the user has not explicitly given you "
+                "permission to decide or pick the best defaults yourself, use `&ask` to clarify "
+                "before guessing or implementing.\n");
+        }
+        if (has_web) {
+            g_string_append(
+                out,
+                "- **Search live sources (`&web` / `&fetch`):** Wherever information can change or "
+                "be updated over time (APIs, endpoints, library/framework versions, SDK syntax, "
+                "model names, pricing, docs, or current facts), do not rely blindly on prior "
+                "knowledge — verify with `&web` and `&fetch` first.\n");
         }
         g_string_append(
             out,

@@ -2,6 +2,16 @@
 
 All notable changes to Colosseum (`colo`) are documented in this file.
 
+## [1.6.5] - 2026-12-16
+
+### Added
+- **Live Web Research & Clarification Rules in System Prompt:** When the `web` pack is enabled, the composed system prompt now instructs the agent not to rely solely on prior knowledge for evolving or updatable information (APIs, SDKs, library versions, model names, docs, endpoints, current facts) and to verify via `&web` / `&fetch`. When `&ask` is enabled, the prompt instructs the agent to ask clarifying questions whenever important details are missing and the user has not explicitly authorized autonomous defaults.
+- **Web Search (`&web` / `&fetch`) & Interactive `&ask` in AI Pack Builder:** Enabled `&web`, `&fetch`, and `&ask` inside the sandboxed WebUI AI Pack & Persona Builder so it can look up live API docs/schemas and pause with interactive single/multi-select question cards (or free-text replies) inside the builder pane before writing code.
+- **Full-Featured Markdown Skills Editor in WebUI:** Upgraded the `SKILL.md` editor modal to the full code editor shell with a `⛶ Fullscreen` toggle (plus `Esc` exit), synced line-number gutter, Markdown + YAML frontmatter syntax highlighting (with nested fenced-code highlighting), live `SKILL.md` frontmatter validation badge, `Ln/Col` status bar, `Copy`/`Clear` buttons, `Tab`/`Shift+Tab` indent, `Ctrl+S` save, and drag-and-drop `.md` loading.
+
+### Fixed
+- **Skills Editor Modal Layout:** Fixed the misaligned `Filename` / `Scope` header row and clipped filename placeholder so both fields align cleanly on one baseline across desktop and narrow viewports.
+
 ## [1.6.4] - 2026-12-16
 
 ### Added

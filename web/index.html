@@ -721,7 +721,7 @@
             <div class="editor-ai-hdr">
               <div class="editor-ai-title-row">
                 <strong>AI Pack Builder</strong>
-                <span class="pack-kind">Sandboxed · Docs</span>
+                <span class="pack-kind">Sandboxed · Web · Docs</span>
               </div>
               <div class="editor-ai-model-row">
                 <span class="muted-text mono-tiny" id="pi-ai-model-badge">Active model</span>
@@ -731,7 +731,7 @@
             </div>
             <div class="editor-ai-log" id="pi-ai-log">
               <div class="editor-ai-empty" id="pi-ai-empty">
-                <p>Describe any Lua pack or persona you want. This scoped Colosseum agent has the full Addons documentation and a live LuaJIT validator — with zero host shell/FS access.</p>
+                <p>Describe any Lua pack or persona you want. This sandboxed agent has the Addons docs, live web search (<code>&amp;web</code>/<code>&amp;fetch</code>), clarifying questions (<code>&amp;ask</code>), and a LuaJIT validator — with zero host shell/FS access.</p>
                 <div class="editor-ai-ideas">
                   <button type="button" class="chip-btn" data-ai-idea="Create a Lua pack for checking GitHub repository issues and PRs using colo.http and JSON decoding">GitHub Issues Pack</button>
                   <button type="button" class="chip-btn" data-ai-idea="Create a Lua pack with &amp;price and &amp;convert commands that query live crypto prices via public API and cache state">Crypto Price Pack</button>
@@ -920,27 +920,57 @@
 
   <!-- Markdown Skill Editor Modal -->
   <div class="modal-backdrop" id="skill-editor-modal" hidden>
-    <div class="modal modal-wide">
+    <div class="modal modal-editor modal-skill-editor" id="skill-editor-dialog">
       <div class="modal-hdr">
-        <h3 id="skill-modal-title">New Global Skill</h3>
-        <button class="icon-btn" id="skill-modal-close">&times;</button>
+        <div class="editor-modal-title">
+          <h3 id="skill-modal-title">New Global Skill</h3>
+          <span class="pack-kind">SKILL.md</span>
+          <span class="pack-kind">MD</span>
+        </div>
+        <div class="editor-hdr-actions">
+          <button type="button" class="chip-btn" id="btn-sk-fullscreen" title="Toggle fullscreen editor">⛶ Fullscreen</button>
+          <button type="button" class="icon-btn" id="skill-modal-close">&times;</button>
+        </div>
       </div>
-      <form id="skill-editor-form" class="modal-body form-stack">
-        <div class="form-row">
-          <label>Filename <span class="muted-text" style="font-weight:400">(optional — auto from <code>name:</code>)</span>
+      <form id="skill-editor-form" class="modal-body editor-modal-body">
+        <div class="editor-meta-row skill-meta-row">
+          <label class="editor-fn-field">
+            <span class="editor-field-lbl">Filename <span class="muted-text field-hint-inline">(optional — auto from <code>name:</code>)</span></span>
             <input class="field-input mono-input" id="sk-filename" placeholder="auto from frontmatter name (e.g. frontend-design.md)">
           </label>
-          <label>Scope
+          <label class="editor-scope-field skill-scope-field">
+            <span class="editor-field-lbl">Scope</span>
             <select class="field-input" id="sk-scope">
               <option value="global">Global (available in every workspace)</option>
               <option value="workspace">Workspace (.colosseum/skills)</option>
             </select>
           </label>
         </div>
-        <label>Skill Markdown <span class="muted-text" style="font-weight:400">(Claude <code>SKILL.md</code> format: <code>name:</code> + <code>description:</code> YAML frontmatter + multi-line guide)</span>
-          <textarea class="field-input mono-textarea" id="sk-content" rows="16" spellcheck="false" placeholder="---&#10;name: frontend-design&#10;description: Create distinctive, production-grade frontend interfaces with high design quality.&#10;---&#10;&#10;# Frontend Design&#10;&#10;..."></textarea>
-        </label>
+        <div class="editor-toolbar">
+          <span class="muted-text" style="font-size:11.5px">Claude <code>SKILL.md</code> format: <code>name:</code> + <code>description:</code> YAML frontmatter + multi-line Markdown guide</span>
+          <div class="editor-toolbar-right">
+            <button type="button" class="chip-btn" id="btn-sk-copy" title="Copy skill Markdown">Copy</button>
+            <button type="button" class="chip-btn" id="btn-sk-clear" title="Clear editor">Clear</button>
+          </div>
+        </div>
+        <div class="editor-workspace">
+          <div class="code-editor-shell" id="skill-drop-zone" title="Drag & drop a .md or SKILL.md file here">
+            <div class="code-editor-gutter" id="sk-gutter" aria-hidden="true">1</div>
+            <div class="code-editor-stage">
+              <pre class="code-editor-pre" id="sk-pre" aria-hidden="true"><code id="sk-highlight"></code></pre>
+              <textarea class="code-editor-ta" id="sk-content" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" placeholder="---&#10;name: frontend-design&#10;description: Create distinctive, production-grade frontend interfaces with high design quality.&#10;---&#10;&#10;# Frontend Design&#10;&#10;..."></textarea>
+            </div>
+          </div>
+        </div>
+        <div class="code-editor-bar">
+          <div class="code-editor-bar-left">
+            <span class="code-editor-stat" id="sk-stat">Ln 1, Col 1 · 1 line · MD</span>
+            <span class="editor-val-badge" id="sk-val-status" hidden></span>
+          </div>
+          <span class="code-editor-ref">Frontmatter: --- name: &lt;slug&gt; / description: &lt;when to load&gt; ---</span>
+        </div>
         <div class="modal-footer">
+          <span class="muted-text" style="font-size:11.5px;margin-right:auto">Tab indents · Ctrl+S saves · Drop .md / SKILL.md onto editor</span>
           <button type="button" class="btn-ghost" id="skill-modal-cancel">Cancel</button>
           <button type="submit" class="btn-primary">Save Skill</button>
         </div>

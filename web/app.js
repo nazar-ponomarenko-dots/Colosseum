@@ -19,6 +19,7 @@
     skillsMeta: { skills_dir: "", workspace_skills_dir: "" },
     editorKind: "pack",
     editorFullscreen: false,
+    skillEditorFullscreen: false,
     aiBuilderOpen: false,
     aiBuilderBusy: false,
     aiBuilderHistory: [],
@@ -28,6 +29,7 @@
     aiBuilderTimer: null,
     aiBuilderLive: null,
     aiBuilderThinkOpen: false,
+    aiBuilderPendingAsk: null,
     mcpServers: [],
     mcpMeta: { user_path: "", workspace_path: "" },
     mcpToolsCache: new Map(),
@@ -240,6 +242,144 @@
       .join("\n");
   }
 
+  function highlightMdInline(text) {
+    // Strictly color-only tokens (no font-weight/size changes) so overlay caret stays 1:1 aligned.
+    const re =
+      /(`[^`\n]+`)|(\[[^\]\n]+\]\([^)\n]+\))|(\*\*[^*\n]+\*\*|__[^_\n]+__)|(\*[^*\n]+\*)|((?:^|\s)&[a-z_][a-z0-9_-]*)/g;
+    let out = "";
+    let last = 0;
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      if (m.index > last) out += esc(text.slice(last, m.index));
+      if (m[1]) {
+        out += `<span class="tok-str">${esc(m[1])}</span>`;
+      } else if (m[2]) {
+        const lm = m[2].match(/^(\[)([^\]]+)(\]\()([^)]+)(\))$/);
+        if (lm) {
+          out += `${esc(lm[1])}<span class="tok-fn">${esc(lm[2])}</span>${esc(lm[3])}<span class="tok-attr">${esc(lm[4])}</span>${esc(lm[5])}`;
+        } else {
+          out += `<span class="tok-fn">${esc(m[2])}</span>`;
+        }
+      } else if (m[3]) {
+        out += `<span class="tok-typ">${esc(m[3])}</span>`;
+      } else if (m[4]) {
+        out += `<span class="tok-attr">${esc(m[4])}</span>`;
+      } else if (m[5]) {
+        const lead = m[5].startsWith("&") ? "" : m[5][0];
+        const cmd = lead ? m[5].slice(1) : m[5];
+        out += `${esc(lead)}<span class="tok-cmd">${esc(cmd)}</span>`;
+      }
+      last = re.lastIndex;
+      if (m[0].length === 0) re.lastIndex++;
+    }
+    if (last < text.length) out += esc(text.slice(last));
+    return out;
+  }
+
+  function highlightMarkdown(code) {
+    const lines = String(code ?? "").split("\n");
+    const out = [];
+    let inFrontmatter = false;
+    let inFence = false;
+    let fenceLang = "";
+    let fenceBuf = [];
+
+    const flushFence = () => {
+      if (!fenceBuf.length) return;
+      const body = fenceBuf.join("\n");
+      const hl = fenceLang ? highlightCode(body, fenceLang) : `<span class="tok-str">${esc(body)}</span>`;
+      out.push(...splitHighlightedLines(hl));
+      fenceBuf = [];
+    };
+
+    for (let i = 0; i < lines.length; i++) {
+      const ln = lines[i];
+
+      // YAML frontmatter at top of SKILL.md
+      if (i === 0 && /^---\s*$/.test(ln)) {
+        inFrontmatter = true;
+        out.push(`<span class="tok-kw">${esc(ln)}</span>`);
+        continue;
+      }
+      if (inFrontmatter) {
+        if (/^(---|\.\.\.)\s*$/.test(ln)) {
+          inFrontmatter = false;
+          out.push(`<span class="tok-kw">${esc(ln)}</span>`);
+        } else if (/^\s*#/.test(ln)) {
+          out.push(`<span class="tok-com">${esc(ln)}</span>`);
+        } else {
+          const kv = ln.match(/^(\s*[\w.-]+)(\s*:\s*)(.*)$/);
+          if (kv) {
+            const val = kv[3];
+            let vHtml = esc(val);
+            if (/^[|>][-+]?\s*$/.test(val.trim())) {
+              vHtml = `<span class="tok-kw">${esc(val)}</span>`;
+            } else if (/^(true|false|yes|no|null)$/i.test(val.trim())) {
+              vHtml = `<span class="tok-kw">${esc(val)}</span>`;
+            } else if (/^-?\d+(?:\.\d+)?$/.test(val.trim())) {
+              vHtml = `<span class="tok-num">${esc(val)}</span>`;
+            } else if (val.trim()) {
+              vHtml = `<span class="tok-str">${esc(val)}</span>`;
+            }
+            out.push(`<span class="tok-fn">${esc(kv[1])}</span>${esc(kv[2])}${vHtml}`);
+          } else {
+            out.push(`<span class="tok-str">${esc(ln)}</span>`);
+          }
+        }
+        continue;
+      }
+
+      // Fenced code blocks
+      const fm = ln.match(/^(\s*```+|~~~+)(.*)$/);
+      if (fm) {
+        if (!inFence) {
+          inFence = true;
+          fenceLang = (fm[2] || "").trim().split(/\s+/)[0] || "";
+          fenceBuf = [];
+          out.push(`<span class="tok-kw">${esc(fm[1])}</span><span class="tok-typ">${esc(fm[2])}</span>`);
+        } else {
+          flushFence();
+          inFence = false;
+          fenceLang = "";
+          out.push(`<span class="tok-kw">${esc(ln)}</span>`);
+        }
+        continue;
+      }
+      if (inFence) {
+        fenceBuf.push(ln);
+        continue;
+      }
+
+      // Headings
+      const hm = ln.match(/^(\s*#{1,6})(\s+.*)$/);
+      if (hm) {
+        out.push(`<span class="tok-kw">${esc(hm[1])}</span><span class="tok-typ">${esc(hm[2])}</span>`);
+        continue;
+      }
+      // Horizontal rule
+      if (/^\s*([-*_])(?:\s*\1){2,}\s*$/.test(ln)) {
+        out.push(`<span class="tok-com">${esc(ln)}</span>`);
+        continue;
+      }
+      // Blockquote
+      const qm = ln.match(/^(\s*>\s?)(.*)$/);
+      if (qm) {
+        out.push(`<span class="tok-kw">${esc(qm[1])}</span><span class="tok-com">${highlightMdInline(qm[2])}</span>`);
+        continue;
+      }
+      // List item / task list
+      const lm = ln.match(/^(\s*(?:[-*+]|\d+\.)\s+)(\[[ xX~]\]\s+)?(.*)$/);
+      if (lm) {
+        const chk = lm[2] ? `<span class="tok-num">${esc(lm[2])}</span>` : "";
+        out.push(`<span class="tok-kw">${esc(lm[1])}</span>${chk}${highlightMdInline(lm[3])}`);
+        continue;
+      }
+      out.push(highlightMdInline(ln));
+    }
+    if (inFence) flushFence();
+    return out.join("\n");
+  }
+
   function highlightCode(code, langOrPath) {
     const src = String(code ?? "");
     if (!src) return "";
@@ -249,6 +389,7 @@
     if (lang === "json") return highlightJson(src);
     if (lang === "css") return highlightCss(src);
     if (lang === "ini") return highlightIniYaml(src);
+    if (lang === "md") return highlightMarkdown(src);
     if (lang === "diff") {
       return src
         .split("\n")
@@ -3112,6 +3253,78 @@
     });
   }
 
+  function setSkillEditorFullscreen(on) {
+    state.skillEditorFullscreen = !!on;
+    const dlg = $("skill-editor-dialog");
+    const bd = $("skill-editor-modal");
+    const btn = $("btn-sk-fullscreen");
+    if (dlg) dlg.classList.toggle("fullscreen", state.skillEditorFullscreen);
+    if (bd) bd.classList.toggle("editor-fullscreen", state.skillEditorFullscreen);
+    if (btn) {
+      btn.classList.toggle("active", state.skillEditorFullscreen);
+      btn.textContent = state.skillEditorFullscreen ? "⤡ Exit Fullscreen" : "⛶ Fullscreen";
+    }
+    requestAnimationFrame(syncSkillEditorView);
+  }
+
+  function syncSkillEditorView() {
+    const ta = $("sk-content");
+    const hi = $("sk-highlight");
+    const pre = $("sk-pre");
+    const gutter = $("sk-gutter");
+    if (!ta || !hi) return;
+    const text = ta.value || "";
+
+    const rendered = highlightCode(text, "md");
+    hi.innerHTML = text.endsWith("\n") ? rendered + " " : rendered || " ";
+
+    const lines = text.split("\n");
+    const nums = [];
+    for (let i = 1; i <= Math.max(1, lines.length); i++) nums.push(String(i));
+    if (gutter) gutter.textContent = nums.join("\n");
+
+    if (pre) {
+      pre.scrollTop = ta.scrollTop;
+      pre.scrollLeft = ta.scrollLeft;
+    }
+    if (gutter) gutter.scrollTop = ta.scrollTop;
+
+    const pos = ta.selectionStart || 0;
+    const before = text.slice(0, pos);
+    const ln = before.split("\n").length;
+    const col = pos - before.lastIndexOf("\n");
+    const stat = $("sk-stat");
+    if (stat) {
+      stat.textContent = `Ln ${ln}, Col ${col} · ${lines.length} line${lines.length === 1 ? "" : "s"} · MD`;
+    }
+
+    // Live Claude SKILL.md YAML frontmatter status badge
+    const valEl = $("sk-val-status");
+    if (valEl) {
+      const fm = text.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+      if (!text.trim()) {
+        valEl.hidden = true;
+      } else if (fm) {
+        const nm = fm[1].match(/^\s*name\s*:\s*(.+)$/m);
+        const dm = fm[1].match(/^\s*description\s*:\s*(.+)$/m);
+        const sname = nm ? nm[1].trim().replace(/^["']|["']$/g, "") : "";
+        if (sname && dm) {
+          valEl.hidden = false;
+          valEl.className = "editor-val-badge ok";
+          valEl.textContent = `✓ SKILL.md '${sname}'`;
+        } else {
+          valEl.hidden = false;
+          valEl.className = "editor-val-badge err";
+          valEl.textContent = !sname ? "Add name: in frontmatter" : "Add description: in frontmatter";
+        }
+      } else {
+        valEl.hidden = false;
+        valEl.className = "editor-val-badge";
+        valEl.textContent = "Tip: add --- name: / description: ---";
+      }
+    }
+  }
+
   function openSkillEditorModal(opts = {}) {
     const modal = $("skill-editor-modal");
     if (!modal) return;
@@ -3120,8 +3333,11 @@
     $("sk-filename").value = opts.filename || "";
     $("sk-scope").value = opts.scope || "global";
     $("sk-content").value = opts.content !== undefined ? opts.content : defaultSkillMd;
+    $("sk-content").scrollTop = 0;
+    setSkillEditorFullscreen(!!opts.fullscreen);
     modal.hidden = false;
-    setTimeout(() => $("sk-content").focus(), 30);
+    syncSkillEditorView();
+    requestAnimationFrame(() => $("sk-content").focus());
   }
 
   async function uploadSkillFiles(fileList) {
@@ -3445,23 +3661,90 @@ body = |
     if (empty) empty.hidden = true;
     const liveEl = log.querySelector(".editor-ai-live");
     log.querySelectorAll(".editor-ai-msg").forEach((n) => n.remove());
-    for (const m of items) {
+    for (let idx = 0; idx < items.length; idx++) {
+      const m = items[idx];
       const div = document.createElement("div");
-      div.className = `editor-ai-msg ${m.role === "user" ? "user" : m.isErr ? "ai err" : "ai"}`;
+      div.className = `editor-ai-msg ${m.role === "user" ? "user" : m.isErr ? "ai err" : m.ask ? "ai ask" : "ai"}`;
       if (m.meta) {
         const meta = document.createElement("div");
         meta.className = "editor-ai-meta";
         meta.innerHTML = m.meta;
         div.appendChild(meta);
       }
-      const body = document.createElement("div");
-      if (m.role === "assistant" && !m.isErr) {
-        body.className = "msg-body";
-        body.innerHTML = renderMarkdown(m.text || "");
-      } else {
-        body.textContent = m.text || "";
+      if (m.text) {
+        const body = document.createElement("div");
+        if (m.role === "assistant" && !m.isErr) {
+          body.className = "msg-body";
+          body.innerHTML = renderMarkdown(m.text || "");
+        } else {
+          body.textContent = m.text || "";
+        }
+        div.appendChild(body);
       }
-      div.appendChild(body);
+      if (m.ask && m.ask.question) {
+        const isActiveAsk =
+          !m.askAnswered &&
+          state.aiBuilderPendingAsk &&
+          state.aiBuilderPendingAsk === m.ask &&
+          !state.aiBuilderBusy;
+        const isMulti =
+          /\s\[multi\]\s*$/i.test(m.ask.question) || /\smulti\s*$/i.test(m.ask.question);
+        const cleanQ = m.ask.question.replace(/\s+\[?multi\]?\s*$/i, "");
+        const opts = (m.ask.body || "")
+          .split("\n")
+          .map((l) => l.trim())
+          .filter(Boolean);
+        const askWrap = document.createElement("div");
+        askWrap.className = "editor-ai-ask";
+        askWrap.innerHTML = `
+          <div class="editor-ai-ask-q"><strong>Question:</strong> ${esc(cleanQ)}${isMulti ? ` <span class="muted-text">(multi)</span>` : ""}</div>
+          <div class="editor-ai-ask-opts">
+            ${opts
+              .map((line) => {
+                const [lbl, desc] = line.split("|").map((x) => x.trim());
+                return `<button type="button" class="ask-opt-btn editor-ai-ask-btn" data-ai-ans="${esc(lbl)}" ${isActiveAsk ? "" : "disabled"}>${isMulti ? `<span class="ask-chk" aria-hidden="true">○</span> ` : ""}<strong>${esc(lbl)}</strong>${desc ? ` <span class="muted-text">— ${esc(desc)}</span>` : ""}</button>`;
+              })
+              .join("")}
+          </div>
+          ${isMulti && isActiveAsk ? `<div style="margin-top:6px"><button type="button" class="btn-primary btn-sm" data-ai-ask-submit disabled>Submit selection</button></div>` : ""}
+          ${isActiveAsk ? `<div class="muted-text" style="font-size:11px;margin-top:5px">Pick an option above or type a custom reply below.</div>` : ""}`;
+        if (isActiveAsk) {
+          const selected = new Set();
+          const submitMulti = askWrap.querySelector("[data-ai-ask-submit]");
+          askWrap.querySelectorAll("[data-ai-ans]").forEach((b) => {
+            b.addEventListener("click", () => {
+              const ans = b.dataset.aiAns || "";
+              if (isMulti) {
+                if (selected.has(ans)) {
+                  selected.delete(ans);
+                  b.classList.remove("selected");
+                  const chk = b.querySelector(".ask-chk");
+                  if (chk) chk.textContent = "○";
+                } else {
+                  selected.add(ans);
+                  b.classList.add("selected");
+                  const chk = b.querySelector(".ask-chk");
+                  if (chk) chk.textContent = "✓";
+                }
+                if (submitMulti) submitMulti.disabled = selected.size === 0;
+              } else {
+                m.askAnswered = true;
+                state.aiBuilderPendingAsk = null;
+                runAiPackBuilder(ans);
+              }
+            });
+          });
+          if (submitMulti) {
+            submitMulti.addEventListener("click", () => {
+              if (!selected.size) return;
+              m.askAnswered = true;
+              state.aiBuilderPendingAsk = null;
+              runAiPackBuilder(Array.from(selected).join(", "));
+            });
+          }
+        }
+        div.appendChild(askWrap);
+      }
       if (liveEl) {
         log.insertBefore(div, liveEl);
       } else {
@@ -3631,13 +3914,17 @@ body = |
     }
   }
 
-  async function runAiPackBuilder() {
+  async function runAiPackBuilder(overridePrompt = null) {
     if (state.aiBuilderBusy) {
       stopAiBuilderRun();
       return;
     }
     const promptEl = $("pi-ai-prompt");
-    const prompt = (promptEl && promptEl.value.trim()) || "";
+    const rawPrompt =
+      typeof overridePrompt === "string"
+        ? overridePrompt.trim()
+        : (promptEl && promptEl.value.trim()) || "";
+    const prompt = rawPrompt;
     if (!prompt) {
       toast("Describe the Lua pack or persona you want to build", "err");
       if (promptEl) promptEl.focus();
@@ -3646,6 +3933,14 @@ body = |
     if (!state.status || !state.status.connected) {
       toast("Connect a provider & model first in Providers & Models", "err");
       return;
+    }
+
+    // Clear any pending ask when the user replies via text box or option button
+    if (state.aiBuilderPendingAsk) {
+      state.aiBuilderHistory.forEach((h) => {
+        if (h.ask === state.aiBuilderPendingAsk) h.askAnswered = true;
+      });
+      state.aiBuilderPendingAsk = null;
     }
 
     state.aiBuilderBusy = true;
@@ -3661,7 +3956,12 @@ body = |
 
     const priorHistory = state.aiBuilderHistory
       .filter((x) => !x.isErr)
-      .map((x) => ({ role: x.role, text: x.text }));
+      .map((x) => ({
+        role: x.role,
+        text: x.ask
+          ? `${x.text ? x.text + "\n" : ""}[Asked user]: ${x.ask.question}${x.ask.body ? "\n" + x.ask.body : ""}`
+          : x.text,
+      }));
     state.aiBuilderHistory.push({ role: "user", text: prompt });
     state.aiBuilderLive = {
       startedAt: Date.now(),
@@ -3672,7 +3972,7 @@ body = |
       tools: [],
     };
     renderAiBuilderLog();
-    if (promptEl) promptEl.value = "";
+    if (promptEl && typeof overridePrompt !== "string") promptEl.value = "";
 
     if (state.aiBuilderTimer) clearInterval(state.aiBuilderTimer);
     state.aiBuilderTimer = setInterval(() => {
@@ -3776,6 +4076,10 @@ body = |
             const label =
               payload.name === "set_draft"
                 ? `Validating ${payload.argument || "draft"}`
+                : payload.name === "web"
+                ? `Searching web`
+                : payload.name === "fetch"
+                ? `Fetching docs`
                 : `Running &${payload.name}`;
             live.status = label;
             live.tools.push({
@@ -3804,7 +4108,14 @@ body = |
                 note,
               });
             }
-            live.status = ok ? "Draft validated" : "Fixing validation error";
+            live.status =
+              payload.name === "set_draft"
+                ? ok
+                  ? "Draft validated"
+                  : "Fixing validation error"
+                : payload.name === "web" || payload.name === "fetch"
+                ? "Analyzing web results"
+                : "Working";
             renderAiBuilderLiveCard();
           } else if (evName === "draft") {
             if (payload.valid && payload.code) {
@@ -3844,31 +4155,49 @@ body = |
       if (res.has_draft && res.code) {
         applyDraftToEditor(res);
       }
-      const badgeHtml = res.valid
-        ? `<span class="editor-val-badge ok">✓ Valid ${res.is_persona ? "persona" : "pack"}${res.pack_name ? ` '${esc(res.pack_name)}'` : ""}</span>`
-        : res.has_draft
-        ? `<span class="editor-val-badge err">✗ ${esc(res.validation_error || "Validation error")}</span>`
-        : `<span class="editor-val-badge err">No draft emitted</span>`;
-      const timing = res.elapsed_ms ? `<span class="muted-text">${(res.elapsed_ms / 1000).toFixed(1)}s</span>` : "";
-      const cmds = (res.commands || []).map((c) => `<code>&amp;${esc(c)}</code>`).join(" ");
-      setEditorValStatus(
-        res.valid ? "ok" : "err",
-        res.valid
-          ? `✓ Valid ${res.is_persona ? "persona" : "pack"} '${res.pack_name || ""}'`
-          : `✗ ${res.validation_error || res.error || "Check code"}`
-      );
-      state.aiBuilderLive = null;
-      state.aiBuilderHistory.push({
-        role: "assistant",
-        text: res.message || (res.valid ? "Generated and validated draft in editor." : res.error || "Failed to generate draft."),
-        meta: `${badgeHtml} ${cmds} ${timing}`,
-        isErr: !res.has_draft && !res.ok,
-      });
-      renderAiBuilderLog();
-      if (res.valid) {
-        toast(`AI built valid ${res.is_persona ? "persona" : "pack"} '${res.pack_name || res.filename}'`);
-      } else if (res.error) {
-        toast(res.error, "err");
+      if (res.outcome === "ask" && res.ask && res.ask.question) {
+        const timing = res.elapsed_ms
+          ? `<span class="muted-text">${(res.elapsed_ms / 1000).toFixed(1)}s</span>`
+          : "";
+        state.aiBuilderLive = null;
+        state.aiBuilderPendingAsk = res.ask;
+        state.aiBuilderHistory.push({
+          role: "assistant",
+          text: res.message || "",
+          ask: res.ask,
+          askAnswered: false,
+          meta: `<span class="editor-val-badge">? Clarification needed</span> ${timing}`,
+          isErr: false,
+        });
+        renderAiBuilderLog();
+        if (promptEl) promptEl.focus();
+      } else {
+        const badgeHtml = res.valid
+          ? `<span class="editor-val-badge ok">✓ Valid ${res.is_persona ? "persona" : "pack"}${res.pack_name ? ` '${esc(res.pack_name)}'` : ""}</span>`
+          : res.has_draft
+          ? `<span class="editor-val-badge err">✗ ${esc(res.validation_error || "Validation error")}</span>`
+          : `<span class="editor-val-badge err">No draft emitted</span>`;
+        const timing = res.elapsed_ms ? `<span class="muted-text">${(res.elapsed_ms / 1000).toFixed(1)}s</span>` : "";
+        const cmds = (res.commands || []).map((c) => `<code>&amp;${esc(c)}</code>`).join(" ");
+        setEditorValStatus(
+          res.valid ? "ok" : "err",
+          res.valid
+            ? `✓ Valid ${res.is_persona ? "persona" : "pack"} '${res.pack_name || ""}'`
+            : `✗ ${res.validation_error || res.error || "Check code"}`
+        );
+        state.aiBuilderLive = null;
+        state.aiBuilderHistory.push({
+          role: "assistant",
+          text: res.message || (res.valid ? "Generated and validated draft in editor." : res.error || "Failed to generate draft."),
+          meta: `${badgeHtml} ${cmds} ${timing}`,
+          isErr: !res.has_draft && !res.ok,
+        });
+        renderAiBuilderLog();
+        if (res.valid) {
+          toast(`AI built valid ${res.is_persona ? "persona" : "pack"} '${res.pack_name || res.filename}'`);
+        } else if (res.error) {
+          toast(res.error, "err");
+        }
       }
     } catch (err) {
       state.aiBuilderLive = null;
@@ -3962,6 +4291,7 @@ body = |
     // Start EMPTY for new packs/personas so template buttons appear safely and never overwrite code!
     $("pi-content").value = opts.content !== undefined ? opts.content : "";
     state.aiBuilderHistory = [];
+    state.aiBuilderPendingAsk = null;
     state.aiBuilderPrevCode = null;
     state.aiBuilderPrevFn = null;
     if ($("btn-pi-ai-undo")) $("btn-pi-ai-undo").hidden = true;
@@ -5633,10 +5963,97 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       $("btn-skill-new").addEventListener("click", () => openSkillEditorModal());
     }
     const closeSkillModal = () => {
+      setSkillEditorFullscreen(false);
       if ($("skill-editor-modal")) $("skill-editor-modal").hidden = true;
     };
     if ($("skill-modal-close")) $("skill-modal-close").addEventListener("click", closeSkillModal);
     if ($("skill-modal-cancel")) $("skill-modal-cancel").addEventListener("click", closeSkillModal);
+    if ($("btn-sk-fullscreen")) {
+      $("btn-sk-fullscreen").addEventListener("click", () =>
+        setSkillEditorFullscreen(!state.skillEditorFullscreen)
+      );
+    }
+    if ($("btn-sk-copy")) {
+      $("btn-sk-copy").addEventListener("click", async () => {
+        const txt = $("sk-content") ? $("sk-content").value : "";
+        if (!txt) {
+          toast("Editor is empty");
+          return;
+        }
+        await copyText(txt);
+        toast("Copied skill Markdown");
+      });
+    }
+    if ($("btn-sk-clear")) {
+      $("btn-sk-clear").addEventListener("click", () => {
+        if ($("sk-content")) {
+          $("sk-content").value = "";
+          syncSkillEditorView();
+          $("sk-content").focus();
+        }
+      });
+    }
+    const skTa = $("sk-content");
+    if (skTa) {
+      skTa.addEventListener("input", syncSkillEditorView);
+      skTa.addEventListener("keyup", syncSkillEditorView);
+      skTa.addEventListener("click", syncSkillEditorView);
+      skTa.addEventListener("scroll", () => {
+        if ($("sk-pre")) {
+          $("sk-pre").scrollTop = skTa.scrollTop;
+          $("sk-pre").scrollLeft = skTa.scrollLeft;
+        }
+        if ($("sk-gutter")) $("sk-gutter").scrollTop = skTa.scrollTop;
+      });
+      skTa.addEventListener("keydown", (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+          e.preventDefault();
+          if ($("skill-editor-form")) $("skill-editor-form").requestSubmit();
+          return;
+        }
+        if (e.key === "Tab") {
+          e.preventDefault();
+          const s = skTa.selectionStart;
+          const end = skTa.selectionEnd;
+          const v = skTa.value;
+          if (e.shiftKey) {
+            const lineStart = v.lastIndexOf("\n", s - 1) + 1;
+            const rm = v.slice(lineStart, lineStart + 2) === "  " ? 2 : v[lineStart] === "\t" ? 1 : 0;
+            if (rm > 0) {
+              skTa.value = v.slice(0, lineStart) + v.slice(lineStart + rm);
+              skTa.selectionStart = Math.max(lineStart, s - rm);
+              skTa.selectionEnd = Math.max(lineStart, end - rm);
+              syncSkillEditorView();
+            }
+          } else {
+            skTa.value = v.slice(0, s) + "  " + v.slice(end);
+            skTa.selectionStart = skTa.selectionEnd = s + 2;
+            syncSkillEditorView();
+          }
+        }
+      });
+    }
+    const skDrop = $("skill-drop-zone");
+    if (skDrop) {
+      skDrop.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        skDrop.classList.add("dragover");
+      });
+      skDrop.addEventListener("dragleave", () => skDrop.classList.remove("dragover"));
+      skDrop.addEventListener("drop", async (e) => {
+        e.preventDefault();
+        skDrop.classList.remove("dragover");
+        const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+        if (!f) return;
+        const txt = await f.text();
+        if ($("sk-filename") && f.name) $("sk-filename").value = f.name;
+        if ($("sk-content")) {
+          $("sk-content").value = txt;
+          $("sk-content").scrollTop = 0;
+          syncSkillEditorView();
+        }
+      });
+    }
     if ($("skill-editor-modal")) {
       $("skill-editor-modal").addEventListener("click", (e) => {
         if (e.target === $("skill-editor-modal")) closeSkillModal();
@@ -5725,7 +6142,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       });
     }
     if ($("btn-pi-ai-send")) {
-      $("btn-pi-ai-send").addEventListener("click", runAiPackBuilder);
+      $("btn-pi-ai-send").addEventListener("click", () => runAiPackBuilder());
     }
     if ($("pi-ai-prompt")) {
       $("pi-ai-prompt").addEventListener("keydown", (e) => {
@@ -5751,6 +6168,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     if ($("btn-pi-ai-reset")) {
       $("btn-pi-ai-reset").addEventListener("click", () => {
         state.aiBuilderHistory = [];
+        state.aiBuilderPendingAsk = null;
         renderAiBuilderLog();
       });
     }
@@ -5932,6 +6350,10 @@ webhook = http://127.0.0.1:9000/ops/notify`,
         if ($("prov-model-menu")) $("prov-model-menu").hidden = true;
         if (!$("pack-install-modal").hidden && state.editorFullscreen) {
           setEditorFullscreen(false);
+          return;
+        }
+        if ($("skill-editor-modal") && !$("skill-editor-modal").hidden && state.skillEditorFullscreen) {
+          setSkillEditorFullscreen(false);
           return;
         }
         for (const mid of [

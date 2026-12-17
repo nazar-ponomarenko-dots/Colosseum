@@ -3026,6 +3026,27 @@ details.act-cmd[open] > summary.act-cmd-head .chev { transform: rotate(90deg); }
   align-items: end;
   flex-shrink: 0;
 }
+.editor-meta-row.skill-meta-row {
+  grid-template-columns: minmax(0, 1fr) 260px;
+}
+.editor-meta-row label {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+.editor-field-lbl {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.field-hint-inline {
+  font-weight: 400;
+  font-size: 11px;
+}
 .editor-fmt-field {
   display: flex;
   flex-direction: column;
@@ -3153,6 +3174,10 @@ details.act-cmd[open] > summary.act-cmd-head .chev { transform: rotate(90deg); }
   line-height: inherit;
   background: transparent;
   padding: 0;
+}
+.code-editor-pre span {
+  font-weight: 400 !important;
+  font-style: normal !important;
 }
 .code-editor-ta {
   resize: none;
@@ -3297,6 +3322,34 @@ details.act-cmd[open] > summary.act-cmd-head .chev { transform: rotate(90deg); }
 .editor-ai-msg.err {
   border-color: color-mix(in srgb, var(--removed) 40%, transparent);
   color: var(--removed);
+}
+.editor-ai-msg.ask {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--hairline));
+  background: color-mix(in srgb, var(--panel) 88%, var(--accent) 5%);
+}
+.editor-ai-ask {
+  margin-top: 6px;
+}
+.editor-ai-ask-q {
+  font-size: 12px;
+  color: var(--text);
+  margin-bottom: 7px;
+  line-height: 1.4;
+}
+.editor-ai-ask-opts {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.editor-ai-ask-btn {
+  width: 100%;
+  text-align: left;
+  font-size: 11.5px;
+  padding: 6px 9px;
+}
+.editor-ai-ask-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 .editor-ai-meta {
   display: flex;
@@ -3720,6 +3773,7 @@ details.act-cmd[open] > summary.act-cmd-head .chev { transform: rotate(90deg); }
   .editor-ai-pane { width: 100%; height: 280px; }
 }
 @media (max-width: 680px) {
-  .editor-meta-row { grid-template-columns: 1fr; }
+  .editor-meta-row,
+  .editor-meta-row.skill-meta-row { grid-template-columns: 1fr; }
 }
 

@@ -2514,7 +2514,8 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
     }
     g_mutex_unlock(&srv->lock);
 
-    // Construct a strictly sandboxed Colosseum agent with ZERO host FS/exec/web/subagent tools.
+    // Construct a sandboxed Colosseum agent with ZERO host FS/exec/subagent tools,
+    // plus live &web / &fetch research and interactive &ask clarification.
     ProtocolProfile *prof = profile_new_minimal(
         "Colosseum Pack Studio", "a sandboxed Lua/INI pack and persona builder assistant");
     profile_set_say(prof, true, true);
@@ -2522,8 +2523,10 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
     prof->thoughts = run_cfg.thoughts_protocol ? THOUGHTS_OPTIONAL : THOUGHTS_OFF;
     prof->enable_plan = false;
     prof->enable_todo = false;
-    prof->enable_ask = false;
+    prof->enable_ask = true;
     prof->enable_scratch = false;
+    profile_set_command_enabled(prof, "ask", true);
+    profile_set_pack_enabled(prof, "web", true);
 
     profile_add_pack_command(
         prof, "builder", "set_draft", "&set_draft <filename.lua|filename.ini>",
@@ -2545,22 +2548,29 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
         "You are Colosseum Pack Studio, a dedicated sandboxed builder that writes clean, "
         "idiomatic, ready-to-run Colosseum %s files in %s.\n\n"
         "## Rules\n"
-        "1. You have NO shell, filesystem, or web access — only `&set_draft`, `&get_draft`, "
-        "`&list_installed`, and `&final`.\n"
-        "2. Always call `&set_draft <slug.%s>` with the COMPLETE file body (never partial diffs "
+        "1. You have NO host shell or filesystem access — only `&set_draft`, `&get_draft`, "
+        "`&list_installed`, `&web`, `&fetch`, `&ask`, and `&final`.\n"
+        "2. Use `&web` and `&fetch` to verify up-to-date external APIs, endpoints, auth headers, "
+        "payload schemas, library/service docs, or anything that may have changed instead of "
+        "guessing from memory.\n"
+        "3. Use `&ask` when important requirements (service/API choice, auth method, desired "
+        "commands, behavior, or persona constraints) are missing and the user has not explicitly "
+        "asked you to decide or pick the best defaults yourself. Do not re-ask questions already "
+        "answered in the conversation history.\n"
+        "4. Always call `&set_draft <slug.%s>` with the COMPLETE file body (never partial diffs "
         "or placeholders). Do NOT escape Lua code with markdown code fences inside `&set_draft` — "
         "put raw %s directly in the `&set_draft` body.\n"
-        "3. `&set_draft` validates your code immediately with Colosseum's real LuaJIT/INI loader. "
+        "5. `&set_draft` validates your code immediately with Colosseum's real LuaJIT/INI loader. "
         "If it returns `§err`, read the exact error, fix the code, and call `&set_draft` again "
         "until it returns `§out valid:`.\n"
-        "4. Never run HTTP calls, shell commands, or file I/O at top-level of a `.lua` file — "
+        "6. Never run HTTP calls, shell commands, or file I/O at top-level of a `.lua` file — "
         "top-level code must only define local helpers and return the manifest table. Put all "
         "runtime logic inside `commands.<name>.run(ctx)` or `watch(ctx)`.\n"
-        "5. Never collide with built-in command names (`read`, `write`, `edit`, `patch`, `find`, "
+        "7. Never collide with built-in command names (`read`, `write`, `edit`, `patch`, `find`, "
         "`grep`, `mv`, `rm`, `bash`, `bg`, `bglog`, `bgkill`, `timer`, `wait`, `web`, `fetch`, "
         "`look`, `digest`, `skill`, `mcp`, `sub`, `submsg`, `subfree`, `report`, `say`, `final`, "
         "`status`, `plan`, `todo`, `ask`, `thoughts`, `handover`, `end`).\n"
-        "6. Packs and Personas are separate concepts:\n"
+        "8. Packs and Personas are separate concepts:\n"
         "   - A **Pack** (`persona = false` or omitted) provides reusable `&commands`, optional "
         "`instructions`, and optional `skills`.\n"
         "   - A **Persona** (`persona = true`) defines agent identity (`agent_name`, `role`), "
@@ -2568,12 +2578,12 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
         "packs ON (`enable_packs = { ... }`) and/or OFF (`disable_packs = { ... }`) — both "
         "built-in (`core`, `fs`, `exec`, `web`, `vision`, `subagents`, `skills`, `mcp`) and "
         "installed custom pack names.\n"
-        "7. Always write bundled `skills` in the unified Claude SKILL.md format (YAML frontmatter "
+        "9. Always write bundled `skills` in the unified Claude SKILL.md format (YAML frontmatter "
         "`---\\nname: <slug>\\ndescription: <when to load>\\n---\\n\\n# Title\\n...`) as rich, "
         "multi-line Markdown: use `skills = { [[ ... ]] }` in `.lua`, or `[skill.<slug>]` with "
         "`body = |` followed by indented lines (or `file = ./guide.md`) in `.ini`. Skills exist "
         "specifically to hold large, thorough multi-line guides off-prompt until loaded via `&skill <name>`.\n"
-        "8. After `&set_draft` succeeds, reply with `&final` (in the user's language) briefly "
+        "10. After `&set_draft` succeeds, reply with `&final` (in the user's language) briefly "
         "summarizing what you created, its `&commands` / `skills` / pack rules, and any env vars "
         "or setup notes, followed by `&end`.\n\n"
         "## Official Colosseum Addons Documentation\n%s\n",
@@ -2700,6 +2710,7 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
         }
     }
 
+    tmp_s.interactive = true;
     Agent *ag = agent_new(&tmp_s, &run_cfg, prof);
     bctx.agent = ag;
     agent_set_external_tool_hook(ag, pack_builder_tool_hook, &bctx);
@@ -2716,10 +2727,25 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
     AgentOutcome out = bctx.client_gone ? AGENT_CANCELLED : agent_run_user(ag, msg->str, &cb);
     gint64 elapsed_ms = (g_get_monotonic_time() - t0) / 1000;
     g_autofree char *say = session_latest(&tmp_s, "say");
+    g_autofree char *ask_question = NULL;
+    g_autofree char *ask_body = NULL;
+    if (out == AGENT_WAITING_ASK) {
+        g_autoptr(GPtrArray) tevs = session_turn_events(&tmp_s);
+        for (guint i = 0; tevs && i < tevs->len; i++) {
+            const Event *e = tevs->pdata[i];
+            if (e->kind && g_str_equal(e->kind, "ask") && e->body && *e->body) {
+                const char *nl = strchr(e->body, '\n');
+                ask_question =
+                    nl ? g_strndup(e->body, (size_t)(nl - e->body)) : g_strdup(e->body);
+                ask_body = nl ? g_strdup(nl + 1) : g_strdup("");
+                break;
+            }
+        }
+    }
 
     // Fallback: if the model emitted a fenced Lua/INI code block inside &final instead of calling
     // &set_draft, extract and validate it automatically so the user still gets working code.
-    if (!bctx.has_draft && say && *say) {
+    if (out != AGENT_WAITING_ASK && !bctx.has_draft && say && *say) {
         g_autofree char *fb = extract_fenced_code_fallback(say, prefer_ini);
         if (fb && *fb) {
             pack_builder_validate_draft(&bctx, bctx.filename, fb);
@@ -2729,11 +2755,21 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
     g_autoptr(JsonBuilder) b = json_builder_new();
     json_builder_begin_object(b);
     json_builder_set_member_name(b, "ok");
-    json_builder_add_boolean_value(b, out == AGENT_DONE && bctx.has_draft);
+    json_builder_add_boolean_value(b, out == AGENT_WAITING_ASK || (out == AGENT_DONE && bctx.has_draft));
     json_builder_set_member_name(b, "outcome");
-    json_builder_add_string_value(b, out == AGENT_DONE        ? "done"
-                                     : out == AGENT_CANCELLED ? "cancelled"
-                                                              : "error");
+    json_builder_add_string_value(b, out == AGENT_DONE          ? "done"
+                                     : out == AGENT_WAITING_ASK ? "ask"
+                                     : out == AGENT_CANCELLED   ? "cancelled"
+                                                                : "error");
+    if (out == AGENT_WAITING_ASK && ask_question && *ask_question) {
+        json_builder_set_member_name(b, "ask");
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "question");
+        json_builder_add_string_value(b, ask_question);
+        json_builder_set_member_name(b, "body");
+        json_builder_add_string_value(b, ask_body ? ask_body : "");
+        json_builder_end_object(b);
+    }
     json_builder_set_member_name(b, "has_draft");
     json_builder_add_boolean_value(b, bctx.has_draft);
     json_builder_set_member_name(b, "filename");
@@ -2771,7 +2807,7 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
     if (out == AGENT_ERROR && ag->last_error) {
         json_builder_set_member_name(b, "error");
         json_builder_add_string_value(b, ag->last_error);
-    } else if (!bctx.has_draft) {
+    } else if (out != AGENT_WAITING_ASK && !bctx.has_draft) {
         json_builder_set_member_name(b, "error");
         json_builder_add_string_value(
             b, (say && *say) ? say : "Builder finished without producing draft code");
