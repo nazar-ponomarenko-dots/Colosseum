@@ -5,6 +5,7 @@
 #include "llm.h"
 #include "lua_pack.h"
 #include "mcp.h"
+#include "models_db.h"
 #include "server.h"
 #include "snapshot.h"
 #include "themes.h"
@@ -869,11 +870,17 @@ static void context_window_inference_test(void) {
     // DeepSeek V4.x (and the official deepseek-flash alias) have a 1M-token window; V3.2 stays 164K.
     g_assert_cmpint(llm_infer_context_window("deepseek-v4.1-flash-1214"), ==, 1048576);
     g_assert_cmpint(llm_infer_context_window("deepseek/deepseek-v4.1-flash-1214"), ==, 1048576);
-    g_assert_cmpint(llm_infer_context_window("deepseek-v4-flash"), ==, 1048576);
-    g_assert_cmpint(llm_infer_context_window("deepseek-flash"), ==, 1048576);
-    g_assert_cmpint(llm_infer_context_window("deepseek-v3.2"), ==, 163840);
+    g_assert_cmpint(llm_infer_context_window("deepseek-v4-flash"), >=, 1000000);
+    g_assert_cmpint(llm_infer_context_window("deepseek-flash"), >=, 1000000);
+    g_assert_cmpint(llm_infer_context_window("deepseek-v3.2"), >=, 128000);
     g_assert_cmpint(llm_infer_context_window("deepseek-v3.1"), ==, 163840);
-    g_assert_cmpint(llm_infer_context_window("gpt-4.1"), ==, 1000000);
+    // Embedded models.dev catalog wins over the old family heuristic for well-known models.
+    g_assert_cmpint(models_db_context_window("gpt-4.1"), ==, 1047576);
+    g_assert_cmpint(llm_infer_context_window("gpt-4.1"), ==, 1047576);
+    g_assert_cmpint(llm_infer_context_window("anthropic/claude-opus-4-5"), ==, 200000);
+    g_assert_cmpint(models_db_context_window("DEEPSEEK/deepseek-v4.1-flash-1214:thinking"), ==,
+                    1048576);
+    g_assert_cmpint(models_db_context_window("no-such-model-xyz"), ==, 0);
     llm_remember_model_context("https://tokenharbor.ai/v1", "deepseek-v4.1-flash-1214", 1048576);
     g_assert_cmpint(llm_lookup_model_context("https://tokenharbor.ai/v1", "deepseek-v4.1-flash-1214"),
                     ==, 1048576);

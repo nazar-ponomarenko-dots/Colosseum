@@ -2,6 +2,11 @@
 
 All notable changes to Colosseum (`colo`) are documented in this file.
 
+## [1.6.9] - 2026-12-16
+
+### Added
+- **Embedded models.dev Model Catalog Fallback:** Added a compact embedded context-window catalog generated from the MIT-licensed [models.dev](https://models.dev) database (4,946 normalized model IDs, snapshot 2026-12-17) and used it in `llm_infer_context_window()` after provider `/models` metadata and explicit model-name size tags, before the family heuristics. This gives accurate context windows for thousands of models (e.g. `deepseek-v4.1-flash-1214` → `1,048,576`, `gpt-4.1` → `1,047,576`, `anthropic/claude-opus-4-5` → `200,000`) even when the router/provider omits `context_length`; matching is case-insensitive and supports provider prefixes and `:variant` suffixes. Added `scripts/update-models-db.mjs` to refresh `src/models_db.c` from `https://models.dev/api.json`, `THIRD_PARTY_NOTICES.md` with the models.dev MIT license, and catalog lookup tests.
+
 ## [1.6.8] - 2026-12-16
 
 ### Fixed

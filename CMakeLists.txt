@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(Colosseum VERSION 1.6.8 LANGUAGES C)
+project(Colosseum VERSION 1.6.9 LANGUAGES C)
 set(CMAKE_C_STANDARD 23)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
@@ -39,6 +39,7 @@ add_library(arena_core_base
   src/tools.c
   src/gladius.c
   src/llm.c
+  src/models_db.c
   src/session.c
   src/agent.c
   src/themes.c)

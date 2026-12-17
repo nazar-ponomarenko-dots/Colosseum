@@ -1,4 +1,5 @@
 #include "llm.h"
+#include "models_db.h"
 #include "gladius.h"
 #include <curl/curl.h>
 #include <json-glib/json-glib.h>
@@ -2418,7 +2419,14 @@ int llm_infer_context_window(const char *model_id) {
         }
     }
 
-    // 2. Known model families
+    // 2. Embedded models.dev catalog (current model metadata; used when the provider's
+    //    /models endpoint does not report a context window).
+    int db_ctx = models_db_context_window(model_id);
+    if (db_ctx >= 4096) {
+        return db_ctx;
+    }
+
+    // 3. Known model families (fallback when not present in the catalog)
     if (strstr(name, "gemini-1.5-pro")) {
         return 2000000;
     }
