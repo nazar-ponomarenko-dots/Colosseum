@@ -2444,8 +2444,10 @@ int llm_infer_context_window(const char *model_id) {
     if (strstr(name, "gpt-3.5")) {
         return 16385;
     }
-    if (strstr(name, "deepseek-v4") || strstr(name, "deepseek-v3.2") ||
-        strstr(name, "deepseek-v3.1")) {
+    if (strstr(name, "deepseek-v4") || strstr(name, "deepseek-flash")) {
+        return 1048576;
+    }
+    if (strstr(name, "deepseek-v3.2") || strstr(name, "deepseek-v3.1")) {
         return 163840;
     }
     if (strstr(name, "deepseek")) {
@@ -2565,16 +2567,16 @@ void llm_probe_model_context_async(const ColoConfig *cfg) {
     if (llm_lookup_model_context(cfg->base_url, cfg->model) >= 4096) {
         return;
     }
-    g_autofree char *ukey = g_ascii_strdown(cfg->base_url, -1);
+    g_autofree char *pkey = ctx_cache_key(cfg->base_url, cfg->model);
     g_mutex_lock(&g_ctx_cache_lock);
     if (!g_ctx_probed_urls) {
         g_ctx_probed_urls = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     }
-    if (g_hash_table_contains(g_ctx_probed_urls, ukey)) {
+    if (g_hash_table_contains(g_ctx_probed_urls, pkey)) {
         g_mutex_unlock(&g_ctx_cache_lock);
         return;
     }
-    g_hash_table_add(g_ctx_probed_urls, g_strdup(ukey));
+    g_hash_table_add(g_ctx_probed_urls, g_strdup(pkey));
     g_mutex_unlock(&g_ctx_cache_lock);
 
     ColoConfig *snap = g_new0(ColoConfig, 1);

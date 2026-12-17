@@ -865,6 +865,20 @@ static void swarm_and_spec(void) {
     session_close(&s);
 }
 
+static void context_window_inference_test(void) {
+    // DeepSeek V4.x (and the official deepseek-flash alias) have a 1M-token window; V3.2 stays 164K.
+    g_assert_cmpint(llm_infer_context_window("deepseek-v4.1-flash-1214"), ==, 1048576);
+    g_assert_cmpint(llm_infer_context_window("deepseek/deepseek-v4.1-flash-1214"), ==, 1048576);
+    g_assert_cmpint(llm_infer_context_window("deepseek-v4-flash"), ==, 1048576);
+    g_assert_cmpint(llm_infer_context_window("deepseek-flash"), ==, 1048576);
+    g_assert_cmpint(llm_infer_context_window("deepseek-v3.2"), ==, 163840);
+    g_assert_cmpint(llm_infer_context_window("deepseek-v3.1"), ==, 163840);
+    g_assert_cmpint(llm_infer_context_window("gpt-4.1"), ==, 1000000);
+    llm_remember_model_context("https://tokenharbor.ai/v1", "deepseek-v4.1-flash-1214", 1048576);
+    g_assert_cmpint(llm_lookup_model_context("https://tokenharbor.ai/v1", "deepseek-v4.1-flash-1214"),
+                    ==, 1048576);
+}
+
 static void llm_error_classification(void) {
     // 1. JSON & HTML error message extraction (OpenCode priority order)
     g_autofree char *m1 =
@@ -4355,6 +4369,7 @@ int main(int argc, char **argv) {
     g_test_add_func("/workspace/read", reader);
     g_test_add_func("/workspace/scratch-and-sketchpad", scratch_and_sketchpad);
     g_test_add_func("/config/persistence", config_persistence);
+    g_test_add_func("/llm/context-window-inference", context_window_inference_test);
     g_test_add_func("/llm/error-classification", llm_error_classification);
     g_test_add_func("/llm/thinking-unsupported-fallback", llm_thinking_unsupported_fallback);
     g_test_add_func("/llm/anthropic-and-google-native", llm_anthropic_and_google_native);

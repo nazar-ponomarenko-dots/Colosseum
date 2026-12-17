@@ -55,7 +55,7 @@ typedef int srv_sock_t;
 #endif
 
 #ifndef COLOSSEUM_VERSION
-#define COLOSSEUM_VERSION "1.6.7"
+#define COLOSSEUM_VERSION "1.6.8"
 #endif
 
 #define MAX_HTTP_HEADER (64 * 1024)
@@ -1745,6 +1745,8 @@ static gpointer srv_update_apply_thread(gpointer data) {
 
 static void handle_api_status(ColoServer *srv, srv_sock_t fd) {
     g_mutex_lock(&srv->lock);
+    // Kick off a one-shot /models metadata probe so the WebUI learns context_length promptly.
+    llm_probe_model_context_async(srv->cfg);
     g_autoptr(JsonBuilder) b = json_builder_new();
     json_builder_begin_object(b);
     json_builder_set_member_name(b, "ok");

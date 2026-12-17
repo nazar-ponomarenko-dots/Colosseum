@@ -2,6 +2,11 @@
 
 All notable changes to Colosseum (`colo`) are documented in this file.
 
+## [1.6.8] - 2026-12-16
+
+### Fixed
+- **DeepSeek V4.x Context Window Detection:** Corrected the model-name fallback to `1,048,576` (1M) tokens for `deepseek-v4*` (including `deepseek-v4.1-flash-1214`) and the official `deepseek-flash` alias; DeepSeek V3.2/V3.1 remain at `163,840`. Previously `deepseek-v4*` was misclassified as `163,840` until the background `/models` metadata probe completed. The probe dedup key now includes the model ID (so switching models on the same router re-probes), and `GET /api/status` triggers the one-shot metadata probe so the WebUI learns provider `context_length` promptly. Added `/llm/context-window-inference` tests.
+
 ## [1.6.7] - 2026-12-16
 
 ### Added
